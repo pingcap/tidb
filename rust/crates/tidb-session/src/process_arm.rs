@@ -72,6 +72,7 @@ impl Session {
                 .get_system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE)
                 .unwrap_or_default(),
             ddl_job_history_store: self.ddl_job_history_store.clone(),
+            ddl: self.domain_services().map(|services| std::sync::Arc::clone(&services.ddl)),
             store: self.store.clone(),
             analyze_stats_handle: self.analyze_stats_handle(),
             data_lock_waits: self.data_lock_waits.clone(),

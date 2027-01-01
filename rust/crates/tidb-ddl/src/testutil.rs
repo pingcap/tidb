@@ -4,7 +4,7 @@
 use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::proc::JoinHandle;
 
-use operator::{Operator, OperatorError, SimpleDataChannel, WithSink, WithSource};
+use tidb_dxf_operator::{Operator, OperatorError, SimpleDataChannel, WithSink, WithSource};
 
 /// Go `OperatorTestSource`: sends its values, then closes the channel.
 pub struct OperatorTestSource<T: Send + 'static> {

@@ -400,6 +400,17 @@ impl ViewerState {
         if table_name.eq_ignore_ascii_case("TIFLASH_REPLICA") {
             return crate::infoschema_reader::data_for_table_tiflash_replica(catalog, &self.visibility);
         }
+        if table_name.eq_ignore_ascii_case(tidb_infoschema::infoschema_meta::TABLE_STORAGE_CLASS_TRANSITIONS) {
+            let ddl = self
+                .ddl
+                .as_ref()
+                .ok_or_else(|| DriverError::unsupported("storage class transitions are read on a session of the domain"))?;
+            return Ok(crate::storage_class_transition::storage_class_transition_rows(
+                ddl.storage_class_transition_manager().storage_class_transition_statuses(),
+                &self.visibility,
+                zone,
+            ));
+        }
         let source = tidb_infoschema::infoschema_meta::cluster_table_source(table_name)
             .ok_or_else(|| DriverError::unsupported("unsupported TiDB cluster table"))?;
         let mut rows = match source {
@@ -1153,8 +1164,8 @@ impl crate::mem_table_retrieval::MemTableRetriever for ClusterTablesRetriever {
             return false;
         }
         tidb_infoschema::infoschema_meta::cluster_table_source(&read.table_name).is_some()
-            // Go `TIFLASH_REPLICA`'s reader on the DDL owner.
-            || (read.cop_destination.is_some() && read.table_name.go_lower_eq("TIFLASH_REPLICA"))
+            // Go `memTableToDDLOwnerClusterTables`'s reader on the DDL owner.
+            || read.cop_destination.is_some()
             || (!read.is_cluster_scan
                 && [
                     "TIDB_TRX",

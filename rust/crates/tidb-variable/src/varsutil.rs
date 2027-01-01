@@ -261,54 +261,20 @@ pub fn parse_memory_limit(
     })
 }
 
-/// Go `GAFunction4ExpressionIndex`: the functions GA for expression indexes,
-/// spelled as `pkg/parser/ast` spells their names.
-pub const GA_FUNCTION_4_EXPRESSION_INDEX: [&str; 30] = [
-    "lower",
-    "upper",
-    "md5",
-    "reverse",
-    "vitess_hash",
-    "tidb_shard",
-    // JSON functions.
-    "json_type",
-    "json_extract",
-    "json_unquote",
-    "json_array",
-    "json_object",
-    "json_set",
-    "json_insert",
-    "json_replace",
-    "json_remove",
-    "json_contains",
-    "json_contains_path",
-    "json_valid",
-    "json_array_append",
-    "json_array_insert",
-    "json_merge_patch",
-    "json_merge_preserve",
-    "json_pretty",
-    "json_quote",
-    "json_schema_valid",
-    "json_search",
-    "json_storage_size",
-    "json_depth",
-    "json_keys",
-    "json_length",
-];
+/// Go `GAFunction4ExpressionIndex`: the functions an expression index may
+/// use, sorted and joined as Go's `collectAllowFuncName4ExpressionIndex`
+/// shows them in `tidb_allow_function_for_expression_index`.
+pub const GA_FUNCTION_4_EXPRESSION_INDEX: &str = "json_array, json_array_append, json_array_insert, json_contains, json_contains_path, \
+     json_depth, json_extract, json_insert, json_keys, json_length, \
+     json_merge_patch, json_merge_preserve, json_object, json_pretty, json_quote, \
+     json_remove, json_replace, json_schema_valid, json_search, json_set, \
+     json_storage_size, json_type, json_unquote, json_valid, lower, \
+     md5, reverse, tidb_shard, upper, vitess_hash";
 
 /// Whether a function is GA for expression indexes.
 #[must_use]
 pub fn is_ga_function_4_expression_index(func_name: &str) -> bool {
-    GA_FUNCTION_4_EXPRESSION_INDEX.contains(&func_name)
-}
-
-/// Go's private `collectAllowFuncName4ExpressionIndex`: the sorted,
-/// comma-joined allowlist used in error messages.
-#[must_use]
-pub fn collect_allow_func_name_4_expression_index() -> String {
-    let sorted: BTreeSet<&str> = GA_FUNCTION_4_EXPRESSION_INDEX.iter().copied().collect();
-    sorted.into_iter().collect::<Vec<_>>().join(", ")
+    GA_FUNCTION_4_EXPRESSION_INDEX.split(", ").any(|name| name == func_name)
 }
 
 /// Go's private `analyzeSkipAllowedTypes`.
@@ -492,15 +458,16 @@ mod tests {
 
     // The GA allowlist and its error-message rendering.
     #[test]
-    fn the_expression_index_allowlist_is_sorted_when_collected() {
+    fn the_expression_index_allowlist_is_sorted() {
         assert!(is_ga_function_4_expression_index("lower"));
         assert!(is_ga_function_4_expression_index("json_length"));
         assert!(!is_ga_function_4_expression_index("rand"));
 
-        let collected = collect_allow_func_name_4_expression_index();
+        let collected = GA_FUNCTION_4_EXPRESSION_INDEX;
         assert!(collected.starts_with("json_array, "));
         assert!(collected.ends_with("upper, vitess_hash"));
         assert_eq!(collected.matches(", ").count(), 29);
+        assert!(collected.split(", ").is_sorted());
     }
 
     // Go `ValidAnalyzeSkipColumnTypes` / `ParseAnalyzeSkipColumnTypes`.

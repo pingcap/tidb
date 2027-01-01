@@ -22,6 +22,7 @@ use tidb_jemalloc as _;
 
 use std::time::Duration;
 
+use tidb_goruntime::sync::Mutex;
 use tidb_kv::driver::tikv_store::{cluster_security, TikvStore};
 use tidb_log::Field;
 
@@ -61,6 +62,49 @@ pub fn init_storage(
     keyspace_name: &str,
 ) -> Result<TikvStore, String> {
     init_storage_with_context(&tidb_gocontext::Context::background(), pd_endpoints, security, keyspace_name)
+}
+
+/// The store of the SYSTEM keyspace beside a user keyspace's (Go
+/// `systemStore`).
+static SYSTEM_STORE: Mutex<Option<TikvStore>> = Mutex::new(None);
+
+/// Go `MustInitStorage`: the node's store; a user keyspace's node opens the
+/// SYSTEM keyspace's too. Go's ends the process on a failure, as the caller
+/// of this does.
+///
+/// # Errors
+/// See [`init_storage_with_context`].
+pub fn must_init_storage(
+    pd_endpoints: &[String],
+    security: &tidb_pd_client::ClusterSecurity,
+    keyspace_name: &str,
+) -> Result<TikvStore, String> {
+    let default_store = init_storage(pd_endpoints, security, keyspace_name)?;
+    if tidb_kv::is_user_ks(default_store.get_keyspace()) {
+        let system = init_storage(pd_endpoints, security, tidb_keyspace::SYSTEM)?;
+        *SYSTEM_STORE.lock().unwrap() = Some(system);
+    }
+    Ok(default_store)
+}
+
+/// Go `GetSystemStorage`, for a user keyspace's node: a SYSTEM node's own
+/// store is the SYSTEM keyspace's, and a clone kept here would outlive its
+/// close.
+#[must_use]
+pub fn get_system_storage() -> Option<TikvStore> {
+    SYSTEM_STORE.lock().unwrap().clone()
+}
+
+/// Go `closeDDLOwnerMgrDomainAndStorage`'s `GetSystemStorage().Close()` of a
+/// user keyspace's node.
+pub fn close_system_storage() {
+    let Some(store) = SYSTEM_STORE.lock().unwrap().take() else {
+        return;
+    };
+    let native = store.store().clone();
+    if let Err(error) = store.block_on(native.close()) {
+        tidb_logutil::terror_log(&format!("close system storage: {error}"));
+    }
 }
 
 /// Go `InitStorageWithContext`: [`init_storage`] that observes cancellation

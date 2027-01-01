@@ -12,8 +12,10 @@ workspace = true
 
 [dependencies]
 tidb-util-engine = { path = "../tidb-util-engine" }
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-go-net = { path = "../tidb-go-net" }
+tidb-go-url = { path = "../tidb-go-url" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-log = { path = "../tidb-log" }
@@ -30,6 +32,7 @@ tikv-client.workspace = true
 tidb-model = { path = "../tidb-model" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-ast = { path = "../tidb-ast" }
+serde.workspace = true
 serde_json.workspace = true
 tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-placement = { path = "../tidb-placement" }

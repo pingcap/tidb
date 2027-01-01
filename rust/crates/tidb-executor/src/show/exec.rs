@@ -201,6 +201,37 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         filters: &[tidb_planner::memtable_predicate_extractor::ClusterTableFilter],
     ) -> Result<Vec<Vec<Datum>>, DriverError>;
 
+    /// Go `GetRestrictedSQLExecutor().ExecRestrictedSQL` under `source`.
+    fn show_exec_restricted_sql(
+        &mut self,
+        source: &str,
+        options: &[tidb_sqlexec::OptionFuncAlias],
+        sql: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError>;
+
+    /// Go `ShowExec.fetchShowStorageClassTransitions`: the DDL owner's active
+    /// operations, in this session's time zone, on the tables its user may
+    /// see.
+    fn fetch_show_storage_class_transitions(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let location = self.session_vars().session_time_zone();
+        let time_zone_setup = tidb_sqlexec::exec_option_with_session_vars_setup(
+            crate::storage_class_transition::storage_class_transition_time_zone_setup(location),
+        );
+        let mut rows = self.show_exec_restricted_sql(
+            tidb_kv::INTERNAL_TXN_META,
+            &[time_zone_setup],
+            "SELECT * FROM information_schema.tikv_storage_class_transitions",
+        )?;
+        rows.retain(|row| {
+            self.has_any_scoped_privilege(
+                &row[0].get_string(),
+                &row[1].get_string(),
+                tidb_privilege::all_priv_mask(),
+            )
+        });
+        Ok(rows)
+    }
+
     /// Go `buildShow`'s selections over a virtual SHOW result: `LIKE`
     /// matches the first column and `WHERE` is a `LogicalSelection` over the
     /// result's own columns. A `WHERE` that reads a subquery is planned as
@@ -697,6 +728,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 &self.session_vars().logger(),
             ),
             T::Affinity => self.fetch_show_affinity(extractor),
+            T::StorageClassTransitions => self.fetch_show_storage_class_transitions(),
             other => Err(DriverError::unsupported(format!("SHOW {other:?} is not planned"))),
         }
     }

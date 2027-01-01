@@ -104,6 +104,15 @@ impl From<f64> for SqlArg<'_> {
     }
 }
 
+/// Go's `time.Time` argument, which reads its own zone's clock, and whose zero
+/// (January 1, year 1, UTC) is [`SqlArg::Time`]'s `None`.
+impl<Tz: chrono::TimeZone> From<chrono::DateTime<Tz>> for SqlArg<'_> {
+    fn from(value: chrono::DateTime<Tz>) -> Self {
+        let zero = chrono::NaiveDate::from_ymd_opt(1, 1, 1).and_then(|date| date.and_hms_opt(0, 0, 0));
+        Self::Time((Some(value.naive_utc()) != zero).then(|| value.naive_local()))
+    }
+}
+
 impl<'a> From<&'a str> for SqlArg<'a> {
     fn from(value: &'a str) -> Self {
         Self::string(value.as_bytes())
@@ -330,64 +339,22 @@ fn format_go_float32(value: f32) -> String {
     tidb_go_strconv::format_float(f64::from(value), b'g', -1, 32)
 }
 
+/// Go `v.Format("2006-01-02 15:04:05.999999")`, or the zero date.
 fn append_time(buffer: &mut Vec<u8>, value: Option<NaiveDateTime>) {
     let Some(value) = value else {
         buffer.extend_from_slice(b"'0000-00-00'");
         return;
     };
-    let year = value.year();
-    let micros = value.nanosecond() / 1_000;
-    if !(0..=9999).contains(&year) || micros >= 1_000_000 {
-        append_extended_time(buffer, value, micros);
-        return;
-    }
-
-    let mut text = *b"'0000-00-00 00:00:00.000000'";
-    let year = year as u32;
-    text[1..3].copy_from_slice(&decimal_pair(year / 100));
-    text[3..5].copy_from_slice(&decimal_pair(year % 100));
-    text[6..8].copy_from_slice(&decimal_pair(value.month()));
-    text[9..11].copy_from_slice(&decimal_pair(value.day()));
-    text[12..14].copy_from_slice(&decimal_pair(value.hour()));
-    text[15..17].copy_from_slice(&decimal_pair(value.minute()));
-    text[18..20].copy_from_slice(&decimal_pair(value.second()));
-
-    let mut end = 20;
+    const WRITTEN: &str = "a Vec takes every write";
+    let (date, time) = (value.date(), value.time());
+    write!(buffer, "'{:04}-{:02}-{:02} ", date.year(), date.month(), date.day()).expect(WRITTEN);
+    write!(buffer, "{:02}:{:02}:{:02}", time.hour(), time.minute(), time.second()).expect(WRITTEN);
+    let micros = time.nanosecond() / 1_000;
     if micros != 0 {
-        text[21..23].copy_from_slice(&decimal_pair(micros / 10_000));
-        text[23..25].copy_from_slice(&decimal_pair(micros / 100 % 100));
-        text[25..27].copy_from_slice(&decimal_pair(micros % 100));
-        end = 27;
-        while text[end - 1] == b'0' {
-            end -= 1;
+        write!(buffer, ".{micros:06}").expect(WRITTEN);
+        while buffer.ends_with(b"0") {
+            buffer.pop();
         }
-    }
-    text[end] = b'\'';
-    buffer.extend_from_slice(&text[..=end]);
-}
-
-fn decimal_pair(value: u32) -> [u8; 2] {
-    [b'0' + (value / 10) as u8, b'0' + (value % 10) as u8]
-}
-
-#[cold]
-fn append_extended_time(buffer: &mut Vec<u8>, value: NaiveDateTime, micros: u32) {
-    buffer.extend_from_slice(
-        format!(
-            "'{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            value.year(),
-            value.month(),
-            value.day(),
-            value.hour(),
-            value.minute(),
-            value.second()
-        )
-        .as_bytes(),
-    );
-    if micros != 0 {
-        let fraction = format!("{micros:06}");
-        buffer.push(b'.');
-        buffer.extend_from_slice(fraction.trim_end_matches('0').as_bytes());
     }
     buffer.push(b'\'');
 }
@@ -1225,6 +1192,24 @@ mod tests {
         );
         must_format_sql(&mut output, "t", &[]);
         assert_eq!(must_escape_sql("tt", &[]), b"tt");
+    }
+
+    /// Go's `time.Time` case: the zero instant in any zone is `0000-00-00`,
+    /// another one reads its own zone's clock.
+    #[test]
+    fn a_time_argument_reads_its_own_zone_and_zero_is_the_zero_date() {
+        use chrono::{DateTime, FixedOffset, TimeZone, Utc};
+        let text = |arg: SqlArg<'_>| escape_sql_text("%?", &[arg]).unwrap();
+        let zero = DateTime::<Utc>::from_naive_utc_and_offset(
+            chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
+            Utc,
+        );
+        let east = FixedOffset::east_opt(8 * 3600).unwrap();
+        assert_eq!(text(zero.into()), "'0000-00-00'");
+        assert_eq!(text(zero.with_timezone(&east).into()), "'0000-00-00'");
+        let time = Utc.with_ymd_and_hms(2026, 11, 5, 20, 2, 3).unwrap();
+        assert_eq!(text(time.into()), "'2026-11-05 20:02:03'");
+        assert_eq!(text(time.with_timezone(&east).into()), "'2026-11-06 04:02:03'");
     }
 
     #[test]

@@ -1,15 +1,15 @@
 # Go functions and tests that no Rust source names: kind, package, count. Only shrinks.
 func	pkg/bindinfo	6
 func	pkg/config/deploymode	1
-func	pkg/ddl	203
+func	pkg/ddl	171
 func	pkg/ddl/ingest	5
 func	pkg/ddl/jobsubmit	2
 func	pkg/ddl/notifier	1
 func	pkg/ddl/schematracker	18
 func	pkg/distsql	8
-func	pkg/domain	20
+func	pkg/domain	18
 func	pkg/domain/crossks	1
-func	pkg/domain/infosync	12
+func	pkg/domain/infosync	11
 func	pkg/domain/serverinfo	6
 func	pkg/dumpformat/csvfile	2
 func	pkg/dumpformat/parquetfile	40
@@ -23,7 +23,7 @@ func	pkg/dxf/importinto/taskinfo	3
 func	pkg/dxf/operator	1
 func	pkg/errctx	1
 func	pkg/errno	1
-func	pkg/executor	221
+func	pkg/executor	215
 func	pkg/executor/aggfuncs	59
 func	pkg/executor/aggregate	4
 func	pkg/executor/importer	8
@@ -84,7 +84,7 @@ func	pkg/planner	1
 func	pkg/planner/cardinality	6
 func	pkg/planner/cascades/memo	1
 func	pkg/planner/cascades/old	114
-func	pkg/planner/core	177
+func	pkg/planner/core	176
 func	pkg/planner/core/constraint	1
 func	pkg/planner/core/generator/hash64_equals	5
 func	pkg/planner/core/generator/plan_cache	3
@@ -116,7 +116,7 @@ func	pkg/server/internal/packetio	8
 func	pkg/server/internal/resultset	2
 func	pkg/server/internal/testserverclient	9
 func	pkg/server/internal/util	3
-func	pkg/session	33
+func	pkg/session	32
 func	pkg/session/syssession	3
 func	pkg/session/txninfo	4
 func	pkg/sessionctx/slowlogrule	1
@@ -143,7 +143,7 @@ func	pkg/store	2
 func	pkg/store/copr	24
 func	pkg/store/driver	2
 func	pkg/store/driver/txn	5
-func	pkg/store/helper	3
+func	pkg/store/helper	2
 func	pkg/structure	5
 func	pkg/table	13
 func	pkg/table/tables	43
@@ -219,7 +219,7 @@ test	pkg/config/configtypes	1
 test	pkg/config/deploymode	3
 test	pkg/config/diagnosticmode	4
 test	pkg/config/kerneltype	2
-test	pkg/ddl	474
+test	pkg/ddl	456
 test	pkg/ddl/ingest	2
 test	pkg/ddl/jobsubmit	6
 test	pkg/ddl/notifier	12
@@ -232,7 +232,7 @@ test	pkg/distsql	5
 test	pkg/domain	31
 test	pkg/domain/affinity	1
 test	pkg/domain/crossks	2
-test	pkg/domain/infosync	6
+test	pkg/domain/infosync	5
 test	pkg/domain/serverinfo	3
 test	pkg/dumpformat/csvfile	11
 test	pkg/dumpformat/parquetfile	25
@@ -247,7 +247,7 @@ test	pkg/dxf/importinto/conflictedkv	2
 test	pkg/dxf/importinto/taskinfo	6
 test	pkg/dxf/operator	1
 test	pkg/errno	3
-test	pkg/executor	343
+test	pkg/executor	340
 test	pkg/executor/aggfuncs	44
 test	pkg/executor/importer	26
 test	pkg/executor/internal/applycache	1
@@ -279,7 +279,7 @@ test	pkg/inference/embedding/jina	7
 test	pkg/inference/embedding/nvidia	11
 test	pkg/inference/embedding/openai	8
 test	pkg/inference/embedding/tidbcloud	8
-test	pkg/infoschema	26
+test	pkg/infoschema	25
 test	pkg/infoschema/internal	1
 test	pkg/infoschema/issyncer	4
 test	pkg/infoschema/isvalidator	1
@@ -377,7 +377,7 @@ test	pkg/server/internal/dump	1
 test	pkg/server/internal/packetio	24
 test	pkg/server/internal/parse	2
 test	pkg/server/internal/util	12
-test	pkg/session	63
+test	pkg/session	62
 test	pkg/session/sessmgr	1
 test	pkg/session/syssession	19
 test	pkg/sessionctx	1
@@ -417,7 +417,7 @@ test	pkg/store/copr	34
 test	pkg/store/copr/copr_test	14
 test	pkg/store/driver	11
 test	pkg/store/driver/txn	4
-test	pkg/store/helper	9
+test	pkg/store/helper	7
 test	pkg/table/tables	24
 test	pkg/table/tblctx	5
 test	pkg/table/tblsession	1

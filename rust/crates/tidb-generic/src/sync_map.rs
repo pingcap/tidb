@@ -81,6 +81,12 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
     }
 }
 
+impl<K: Eq + Hash, V> Default for SyncMap<K, V> {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SyncMap;

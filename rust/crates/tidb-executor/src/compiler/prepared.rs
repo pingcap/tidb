@@ -146,7 +146,7 @@ pub trait PrepareExec: super::CompilerSession {
         }
         let cacheable = self.prepared_statement_cacheable(statement, catalog);
         if let Err(reason) = &cacheable {
-            let message = format!("skip prepared plan-cache: {reason}");
+            let message = tidb_context::PlanCacheType::SessionPrepared.skip_message(reason);
             self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, message));
         }
         cacheable

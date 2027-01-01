@@ -1818,9 +1818,7 @@ mod tests {
             ..Default::default()
         };
         let index = |id: i64| {
-            tbl.indices
-                .iter_deref()
-                .find(|i| i.read().id == id)
+            tbl.find_index_by_id(id)
                 .unwrap()
         };
 

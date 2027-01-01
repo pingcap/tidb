@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use tidb_datatype::DatumRow as _;
 use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
@@ -36,12 +36,6 @@ pub fn null_time() -> DateTime<Utc> {
         chrono::NaiveDate::from_ymd_opt(1, 1, 1).expect("year 1").and_hms_opt(0, 0, 0).expect("midnight"),
         Utc,
     )
-}
-
-/// A `time.Time` parameter, which is written as its own zone's clock reads;
-/// [`null_time`] is Go's zero time.
-pub(crate) fn time_arg(value: NaiveDateTime) -> SqlArg<'static> {
-    SqlArg::Time((value != null_time().naive_utc()).then_some(value))
 }
 
 /// Go `Record`: one row of `mysql.tidb_runaway_queries`.
@@ -85,7 +79,7 @@ pub fn gen_runaway_queries_stmt<'a>(records: impl IntoIterator<Item = &'a Record
         builder.push_str("(%?, %?, %?, %?, %?, %?, %?, %?, %?, %?)");
         params.extend([
             SqlArg::from(r.resource_group_name.clone()),
-            time_arg(r.start_time.naive_local()),
+            SqlArg::from(r.start_time),
             SqlArg::from(r.match_type.clone()),
             SqlArg::from(r.action.clone()),
             SqlArg::from(r.sample_text.clone()),
@@ -165,7 +159,7 @@ impl QuarantineRecord {
         if self.end_time == null_time() {
             SqlArg::Null
         } else {
-            time_arg(self.end_time.naive_utc())
+            SqlArg::from(self.end_time)
         }
     }
 
@@ -173,7 +167,7 @@ impl QuarantineRecord {
     fn watch_params(&self) -> [SqlArg<'static>; 9] {
         [
             SqlArg::from(self.resource_group_name.clone()),
-            time_arg(self.start_time.naive_utc()),
+            SqlArg::from(self.start_time),
             self.end_time_param(),
             SqlArg::Signed(self.watch as i64),
             SqlArg::from(self.watch_text.clone()),
@@ -199,7 +193,7 @@ impl QuarantineRecord {
         builder.push_str("(null, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?)");
         let mut params = vec![SqlArg::Signed(self.id)];
         params.extend(self.watch_params());
-        params.push(time_arg(Utc::now().naive_utc()));
+        params.push(SqlArg::from(Utc::now()));
         (builder, params)
     }
 

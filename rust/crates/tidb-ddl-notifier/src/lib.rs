@@ -26,7 +26,7 @@ pub use event::{
     MiniDbInfoForSchemaEvent, MiniPartitionInfoForSchemaEvent, MiniTableInfoForSchemaEvent,
     SchemaChangeEvent,
 };
-pub use store::TABLE_STORE_INSERT;
+pub use store::table_store_insert;
 pub use subscribe::{
     pub_scheme_change_to_store, DdlNotifier, Handler, HandlerId, ListResult, NotifierError,
     MV_SERVICE_HANDLER_ID, NotifierSession, SchemaChange, SessionPool, Store, PRIORITY_QUEUE_HANDLER_ID,

@@ -132,6 +132,8 @@ tidb-deadlockhistory = { path = "../tidb-deadlockhistory" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-telemetry = { path = "../tidb-telemetry" }
 tidb-keyspace = { path = "../tidb-keyspace" }
+tidb-backoff = { path = "../tidb-backoff" }
+tidb-extworkload = { path = "../tidb-extworkload" }
 tidb-bindinfo = { path = "../tidb-bindinfo" }
 tidb-stats-handle = { path = "../tidb-stats-handle" }
 tidb-privilege = { path = "../tidb-privilege" }

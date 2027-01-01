@@ -40,7 +40,7 @@ PARTITION BY RANGE COLUMNS (dt) (
 	PARTITION pmax VALUES LESS THAN (MAXVALUE))"#;
 
 /// Go `config.RestoreFunc()` with `EnableStorageClass = true`.
-struct StorageClassConfig(Box<dyn Fn()>);
+pub(super) struct StorageClassConfig(Box<dyn Fn()>);
 
 impl Drop for StorageClassConfig {
     fn drop(&mut self) {
@@ -48,17 +48,17 @@ impl Drop for StorageClassConfig {
     }
 }
 
-fn enable_storage_class() -> StorageClassConfig {
+pub(super) fn enable_storage_class() -> StorageClassConfig {
     let restore = StorageClassConfig(Box::new(tidb_config::config_tree::config::restore_func()));
     set_enable_storage_class(true);
     restore
 }
 
-fn set_enable_storage_class(enabled: bool) {
+pub(super) fn set_enable_storage_class(enabled: bool) {
     tidb_config::config_tree::config::update_global(|conf| conf.enable_storage_class = enabled);
 }
 
-fn new_tk(stack: &UnistoreClusterStack, id: u64) -> crate::testkit::TestKit {
+pub(super) fn new_tk(stack: &UnistoreClusterStack, id: u64) -> crate::testkit::TestKit {
     let mut tk = testkit(stack, id);
     tk.must_exec("create database if not exists test");
     tk.must_exec("use test");

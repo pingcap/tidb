@@ -31,7 +31,7 @@ use tidb_table::tables::TableHandle;
 
 use crate::admin_check::{kv_handle_of, AdminCheckError, ReportContext};
 use crate::{DriverError, StmtContext};
-use operator::{AsyncOperator, Operator as _, SimpleDataChannel, WithSource as _};
+use tidb_dxf_operator::{AsyncOperator, Operator as _, SimpleDataChannel, WithSource as _};
 use tidb_resourcemanager_pool_workerpool::{NoResult, TaskMayPanic, Worker, WorkerPool};
 use tidb_sqlexec::{ExecutionContext, SqlExecutor};
 use tikv_client::trace::TraceContext;
@@ -145,7 +145,7 @@ impl FastCheckTableExec {
             return Ok(());
         }
         let ch = SimpleDataChannel::new();
-        let wctx = Arc::new(operator::Context::new());
+        let wctx = Arc::new(tidb_dxf_operator::Context::new());
         let worker = CheckIndexWorker { e: Arc::clone(&self), get_sys_session };
         let op = AsyncOperator::new(
             Arc::clone(&wctx),
@@ -177,7 +177,7 @@ pub type GetSysSession = Arc<dyn Fn() -> Result<Box<dyn SysSession>, DriverError
 pub(crate) const FAST_CHECK_TABLE_INDEX_CONCURRENCY: usize = 3;
 
 /// The error a worker answered.
-fn operator_error(error: operator::OperatorError) -> DriverError {
+fn operator_error(error: tidb_dxf_operator::OperatorError) -> DriverError {
     match error.cause().downcast_ref::<DriverError>() {
         Some(error) => error.clone(),
         None => DriverError::from(tidb_terror::MysqlError::unknown(error.to_string())),
@@ -189,9 +189,9 @@ struct CheckIndexTask {
     index_offset: usize,
 }
 
-impl TaskMayPanic<operator::OperatorError> for CheckIndexTask {
+impl TaskMayPanic<tidb_dxf_operator::OperatorError> for CheckIndexTask {
     /// Go `RecoverArgs`.
-    fn recover_args(&self) -> (String, String, Option<operator::OperatorError>) {
+    fn recover_args(&self) -> (String, String, Option<tidb_dxf_operator::OperatorError>) {
         ("fast_check_table".to_owned(), "checkIndexTask".to_owned(), None)
     }
 }
@@ -203,13 +203,13 @@ struct CheckIndexWorker {
     get_sys_session: GetSysSession,
 }
 
-impl Worker<CheckIndexTask, NoResult, operator::OperatorError> for CheckIndexWorker {
-    fn handle_task(&mut self, task: CheckIndexTask, _: &mut dyn FnMut(NoResult)) -> Result<(), operator::OperatorError> {
+impl Worker<CheckIndexTask, NoResult, tidb_dxf_operator::OperatorError> for CheckIndexWorker {
+    fn handle_task(&mut self, task: CheckIndexTask, _: &mut dyn FnMut(NoResult)) -> Result<(), tidb_dxf_operator::OperatorError> {
         handle_task(&self.e, &*self.get_sys_session, &self.e.index_infos[task.index_offset])
-            .map_err(operator::OperatorError::from_error)
+            .map_err(tidb_dxf_operator::OperatorError::from_error)
     }
 
-    fn close(&mut self) -> Result<(), operator::OperatorError> {
+    fn close(&mut self) -> Result<(), tidb_dxf_operator::OperatorError> {
         Ok(())
     }
 }

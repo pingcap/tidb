@@ -345,7 +345,7 @@ impl BatchPointGetExec {
                 Ok(handles) => handles,
                 Err(error) => return ExecError::unsupported(format!("{error:?}")),
             };
-        let Some(index) = self.output.table.plan_indexes().find(|index| index.read().id == index_id) else {
+        let Some(index) = self.output.table.index_by_id(index_id) else {
             return ExecError::internal("a unique-index batch point get lost its index");
         };
         let tbl = self.output.table.read_meta().clone();
@@ -464,8 +464,7 @@ pub(crate) fn batch_partition_routes(
     let offsets = match batch.index_id {
         Some(index_id) => {
             let index = table
-                .plan_indexes()
-                .find(|index| index.read().id == index_id)
+                .index_by_id(index_id)
                 .ok_or_else(|| DriverError::unsupported("batch point partition index is absent"))?;
             if index.read().global {
                 return Ok(None);

@@ -576,6 +576,15 @@ fn init_table_indices(kv_table: &mut TableCommon, table: &TableInfo) -> Result<(
     Ok(())
 }
 
+/// Go `MockTableFromMeta`: [`table_from_meta`] of a test's table, whose state
+/// may be unset, without auto IDs.
+///
+/// # Errors
+/// The metadata is invalid.
+pub fn mock_table_from_meta(table: &TableInfo) -> Result<TableCommon, MysqlError> {
+    build_table(table, &AutoIdSource::Unavailable, None)
+}
+
 fn table_from_meta_impl(
     table: &TableInfo,
     auto: &AutoIdSource<'_>,
@@ -587,6 +596,15 @@ fn table_from_meta_impl(
                 .gen_with_stack_by_args(&[table.name.original().into()]),
         ));
     }
+    build_table(table, auto, source)
+}
+
+/// What Go's `TableFromMeta` and `MockTableFromMeta` share.
+fn build_table(
+    table: &TableInfo,
+    auto: &AutoIdSource<'_>,
+    source: Option<&GoShared<TableInfo>>,
+) -> Result<TableCommon, MysqlError> {
     if table.is_view() {
         return Err(MysqlError::unknown("it is a view"));
     }

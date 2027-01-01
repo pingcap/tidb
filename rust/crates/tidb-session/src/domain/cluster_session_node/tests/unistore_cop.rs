@@ -169,6 +169,7 @@ mod fix_a90;
 mod fix_a91;
 mod fix_a92;
 mod fix_a93;
+mod external_workload_ttl_test;
 mod fix_a94;
 mod split_policy;
 mod schema_diffs;
@@ -218,6 +219,7 @@ mod repair_table;
 mod schema_in_transaction;
 mod schema_read_only;
 mod storage_class_interval;
+mod storage_class_transition_test;
 mod plan_answers;
 mod plan_replayer;
 mod plan_costs;
@@ -254,7 +256,7 @@ mod upgrade;
 
 /// Go `rowcodec.RemoveKeyspacePrefix`: the native RPC hook observes physical keys.
 fn logical_rpc_key(key: &[u8]) -> &[u8] {
-    tidb_rowcodec::remove_keyspace_prefix(key, tidb_config_kerneltype::is_classic(), true, false)
+    tidb_rowcodec::remove_keyspace_prefix(key)
 }
 
 /// Go `testkit.NewTestKit(t, store)` on the cop-backed stack.

@@ -3061,7 +3061,7 @@ impl TableCommon {
     /// replaces the one [`Self::set_common_handle_offsets`] recorded for it.
     fn record_fixture_index(&mut self, index: &Index) {
         let meta = self.meta.read();
-        if meta.indices.iter_deref().any(|info| info.read().id == index.read().id) {
+        if meta.find_index_by_id(index.read().id).is_some() {
             return;
         }
         let recorded_primary = index
@@ -3105,7 +3105,7 @@ impl TableCommon {
                 let info = self
                     .public_columns
                     .get(*offset)
-                    .and_then(|column| meta.columns.iter_deref().find(|info| info.read().id == column.read().id));
+                    .and_then(|column| meta.find_column_by_id(column.read().id));
                 tidb_model::IndexColumn {
                     name: info.as_ref().map(|info| info.read().name.clone()).unwrap_or_default(),
                     offset: info.as_ref().map_or(*offset as i64, |info| info.read().offset),
@@ -3211,6 +3211,13 @@ impl TableCommon {
     #[must_use]
     pub fn indexes(&self) -> &[Index] {
         &self.indexes
+    }
+
+    /// Go `model.FindIndexInfoByID(t.Meta().Indices, id)`: the index, visible
+    /// or not.
+    #[must_use]
+    pub fn index_by_id(&self, id: i64) -> Option<&Index> {
+        self.indexes.iter().find(|index| index.read().id == id)
     }
 
     /// Go `IndexInfo.ConditionExprString`: the partial-index predicate as

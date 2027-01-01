@@ -281,6 +281,7 @@ fn served_information_schema_columns_are_go_tables_go() {
         ("TableTiDBMLogs", "TIDB_MLOGS"),
         ("TableTiDBTableMViewDependencies", "TIDB_TABLE_MVIEW_DEPENDENCIES"),
         ("TableSchemataExtensions", "SCHEMATA_EXTENSIONS"),
+        ("TableStorageClassTransitions", "TIKV_STORAGE_CLASS_TRANSITIONS"),
     ] {
         constants.insert(constant.to_owned(), name.to_owned());
     }

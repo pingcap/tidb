@@ -108,20 +108,9 @@ fn row_to_map(
 fn test_remove_keyspace_prefix() {
     let nextgen = hex("78000001748000fffffffffffe5f728000000000000002");
     let classic = &nextgen[4..];
-    assert_eq!(remove_keyspace_prefix(&nextgen, true, true, false), nextgen);
-    assert_eq!(
-        remove_keyspace_prefix(&nextgen, false, true, false),
-        classic
-    );
-    assert_eq!(
-        remove_keyspace_prefix(&nextgen, false, false, false),
-        nextgen
-    );
-    assert_eq!(
-        remove_keyspace_prefix(&nextgen, false, false, true),
-        classic
-    );
-    assert_eq!(remove_keyspace_prefix(classic, false, true, false), classic);
+    assert_eq!(remove_keyspace_prefix(&nextgen), classic);
+    assert_eq!(remove_keyspace_prefix(classic), classic);
+    assert_eq!(remove_keyspace_prefix(&nextgen[..4]), &nextgen[..4]);
 }
 
 /// Source: `rowcodec_test.go::TestEncodeLargeSmallReuseBug`.

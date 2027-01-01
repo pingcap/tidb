@@ -6,7 +6,7 @@
 //! writers, and the result sink imports the engines as their quota fills.
 use super::*;
 use super::ingest::{expected_ingest_worker_cnt, PipelineError};
-use operator::{
+use tidb_dxf_operator::{
     compose, AsyncOperator, AsyncPipeline, Context, Operator, OperatorError, SimpleDataChannel,
     TunableOperator, WithSink, WithSource,
 };

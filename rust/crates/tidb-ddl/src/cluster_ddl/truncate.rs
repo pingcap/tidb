@@ -152,6 +152,7 @@ pub(super) fn on_truncate_table(
     }
     let old_table_id = stored.id;
     let new_table_id = args.read().new_table_id.get();
+    super::ttl::truncate_ttl_table_in_external_workload(active, &stored, new_table_id)?;
     // Go: `DropTableOrView` and `GetAutoIDAccessors(...).Del()` of the old
     // id; a failure cancels.
     {

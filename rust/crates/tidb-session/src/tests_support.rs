@@ -84,9 +84,7 @@ pub(crate) fn store_requests<R>(
         let any = request.as_any();
         // Go `rowcodec.RemoveKeyspacePrefix`: the transport hook sees API V2 wire keys.
         let table_key = |key: &[u8]| {
-            let key = tidb_rowcodec::remove_keyspace_prefix(
-                key, tidb_config_kerneltype::is_classic(), true, false,
-            );
+            let key = tidb_rowcodec::remove_keyspace_prefix(key);
             key.first() == Some(&b't')
                 && !catalog
                     .table_by_id(tidb_tablecodec::table_key::decode_table_id(key))

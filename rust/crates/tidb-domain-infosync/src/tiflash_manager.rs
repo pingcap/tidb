@@ -316,18 +316,57 @@ struct MockTiFlashState {
 /// `httptest.Server`).
 pub struct MockTiFlash {
     state: Arc<Mutex<MockTiFlashState>>,
-    server: Mutex<Option<MockTiFlashStatusServer>>,
+    server: Mutex<Option<MockStatusServer>>,
 }
 
-/// Go `MockTiFlash.StatusServer`: a listener on a local port, served by one
-/// thread until closed.
-struct MockTiFlashStatusServer {
+/// Go `httptest.NewServer`: a status server on a local port, each connection
+/// served by a goroutine until closed.
+pub struct MockStatusServer {
     addr: std::net::SocketAddr,
     closed: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
-impl MockTiFlashStatusServer {
+impl MockStatusServer {
+    /// Serves `route`, which answers a request's target with a status and a
+    /// body.
+    ///
+    /// # Errors
+    /// The listener's error.
+    pub fn new(route: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> std::io::Result<Self> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::clone(&closed);
+        let route = Arc::new(route);
+        let thread = tidb_goruntime::proc::spawn_thread(
+            std::thread::Builder::new().name("mock-status-server".to_owned()),
+            move || {
+                for stream in listener.incoming() {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Ok(stream) = stream {
+                        let route = Arc::clone(&route);
+                        // A thread per connection: these sockets block, which on a
+                        // goroutine would hold up the worker its client may run on.
+                        let _ = tidb_goruntime::proc::spawn_thread(
+                            std::thread::Builder::new().name("mock-status-conn".to_owned()),
+                            move || serve_mock_status(stream, &*route),
+                        );
+                    }
+                }
+            },
+        )?;
+        Ok(Self { addr, closed, thread: Some(thread) })
+    }
+
+    /// The host and port it listens on.
+    #[must_use]
+    pub fn addr(&self) -> String {
+        self.addr.to_string()
+    }
+
     fn close(&mut self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         // Wake the accept loop.
@@ -338,7 +377,7 @@ impl MockTiFlashStatusServer {
     }
 }
 
-impl Drop for MockTiFlashStatusServer {
+impl Drop for MockStatusServer {
     fn drop(&mut self) {
         self.close();
     }
@@ -373,31 +412,12 @@ impl MockTiFlash {
 
     /// Go `setUpMockTiFlashHTTPServer`.
     fn set_up_mock_tiflash_http_server(&self) {
-        let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
-            return;
-        };
-        let Ok(addr) = listener.local_addr() else {
-            return;
-        };
-        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let state = Arc::clone(&self.state);
-        let stop = Arc::clone(&closed);
-        let status_port = addr.port();
-        let thread = tidb_goruntime::proc::spawn_thread(std::thread::Builder::new()
-            .name("mock-tiflash-status".to_owned()), move || {
-                for stream in listener.incoming() {
-                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        return;
-                    }
-                    if let Ok(stream) = stream {
-                        serve_mock_tiflash_status(stream, &state, status_port);
-                    }
-                }
-            })
-            .ok();
-        self.lock().status_addr = addr.to_string();
-        *self.server.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(MockTiFlashStatusServer { addr, closed, thread });
+        let Ok(server) = MockStatusServer::new(move |path| mock_tiflash_route(path, &state)) else {
+            return;
+        };
+        self.lock().status_addr = server.addr();
+        *self.server.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
     }
 
     /// Go `MockTiFlash.StatusAddr`.
@@ -502,6 +522,17 @@ impl MockTiFlash {
     #[must_use]
     pub fn handle_get_pd_region_record_stats(&self, _table_id: i64) -> i64 {
         1
+    }
+
+    /// Go `MockTiFlash{StoreInfo: ...}`: one TiKV store, whose status address
+    /// is `status_address`.
+    #[must_use]
+    pub fn with_tikv_store(status_address: &str) -> Self {
+        let tiflash = Self::new();
+        let store = mock_tiflash_store(1, status_address, &tiflash.lock());
+        let store = pd_http::MetaStore { status_address: status_address.to_owned(), labels: Vec::new(), ..store };
+        tiflash.lock().store_info.insert(1, store);
+        tiflash
     }
 
     /// Go `AddStore`.
@@ -637,7 +668,7 @@ fn is_rule_match(rule: &pd_http::Rule, start_key: &[u8], end_key: &[u8], count: 
 }
 
 /// One request to Go's mock TiFlash status router.
-fn serve_mock_tiflash_status(mut stream: std::net::TcpStream, state: &Mutex<MockTiFlashState>, status_port: u16) {
+fn serve_mock_status(mut stream: std::net::TcpStream, route: &(impl Fn(&str) -> (u16, String) + ?Sized)) {
     use std::io::{BufRead, Write};
     let mut reader = std::io::BufReader::new(match stream.try_clone() {
         Ok(stream) => stream,
@@ -657,8 +688,8 @@ fn serve_mock_tiflash_status(mut stream: std::net::TcpStream, state: &Mutex<Mock
         }
     }
     let path = request_line.split_whitespace().nth(1).unwrap_or("");
-    let (status, body) = mock_tiflash_route(path, state, status_port);
-    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let (status, body) = route(path);
+    let reason = if status == 200 { "OK" } else { "Error" };
     let _ = write!(
         stream,
         "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{body}",
@@ -668,7 +699,7 @@ fn serve_mock_tiflash_status(mut stream: std::net::TcpStream, state: &Mutex<Mock
 }
 
 /// Go `setUpMockTiFlashHTTPServer`'s two routes.
-fn mock_tiflash_route(path: &str, state: &Mutex<MockTiFlashState>, status_port: u16) -> (u16, String) {
+fn mock_tiflash_route(path: &str, state: &Mutex<MockTiFlashState>) -> (u16, String) {
     let state = state.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(rest) = path.strip_prefix("/tiflash/sync-status/keyspace/") {
         if state.network_error {
@@ -695,6 +726,7 @@ fn mock_tiflash_route(path: &str, state: &Mutex<MockTiFlashState>, status_port: 
         return (200, table.to_string());
     }
     if path == "/config" {
+        let status_port = state.status_addr.rsplit(':').next().unwrap_or_default();
         return (200, format!("{{\n    \"engine-store\": {{\n        \"http_port\": {status_port}\n    }}\n}}"));
     }
     (404, String::new())
@@ -935,6 +967,112 @@ pub fn collect_columnar_status(
         );
     }
     Ok(columnar_status)
+}
+
+/// Go `helper.StorageClassStatusResp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageClassStatusResp {
+    /// `ready`.
+    pub ready: u64,
+    /// `total`.
+    pub total: u64,
+}
+
+/// Go `helper.CollectStorageClassStatusWithCtx`: collects a physical table's
+/// status from one TiKV store.
+pub fn collect_storage_class_status_with_ctx(
+    security: &tidb_pd_client::ClusterSecurity,
+    timeout: std::time::Duration,
+    status_address: &str,
+    keyspace_id: u32,
+    table_id: i64,
+    target: &str,
+) -> Result<StorageClassStatusResp, String> {
+    let schema = tidb_store_driver_txn::cluster_http::internal_http_schema(security);
+    let stat_url = format!(
+        "{schema}://{status_address}/kvengine/storage_class_status?keyspace_id={keyspace_id}&table_id={table_id}&target={target}",
+    );
+    let client = tidb_store_driver_txn::cluster_http::internal_http_client(security)?;
+    let resp = client.get(stat_url).timeout(timeout).send().map_err(|error| error.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp.text().map_err(|error| error.to_string())?;
+    if status != 200 {
+        return Err(format!("TiKV storage class status API returned status {status}: {body}"));
+    }
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct WireStatus {
+        ready: Option<u64>,
+        total: Option<u64>,
+    }
+    let wire_status =
+        serde_json::from_str::<Option<WireStatus>>(&body).map_err(|error| error.to_string())?.unwrap_or_default();
+    let (Some(ready), Some(total)) = (wire_status.ready, wire_status.total) else {
+        return Err("TiKV storage class status response must contain ready and total".to_owned());
+    };
+    if ready > total {
+        return Err(format!("TiKV storage class status response has ready {ready} greater than total {total}"));
+    }
+    Ok(StorageClassStatusResp { ready, total })
+}
+
+/// Go `infosync.StorageClassStoreStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageClassStoreStatus {
+    /// The TiKV store.
+    pub store_id: i64,
+    /// Its replicas that reached the target.
+    pub ready: u64,
+    /// Its replicas.
+    pub total: u64,
+}
+
+/// Go `infosync.CollectStorageClassStatus`: fans out requests to all TiKV
+/// stores. Any failed non-tombstone store makes the whole observation
+/// unusable.
+pub fn collect_storage_class_status(
+    ctx: &tidb_gocontext::Context,
+    timeout: std::time::Duration,
+    table_id: i64,
+    target: &str,
+    tikv_stores: &[pd_http::StoreInfo],
+) -> Result<Vec<StorageClassStoreStatus>, String> {
+    use tidb_gocontext::GoContext as _;
+
+    let target = target.to_uppercase();
+    if target != tidb_model::engine_attribute::STORAGE_CLASS_TIER_IA && target != tidb_model::engine_attribute::STORAGE_CLASS_TIER_STANDARD {
+        return Err(format!("invalid storage class target {target:?}"));
+    }
+    let manager = tiflash_replica_manager();
+    let (security, keyspace_id) = (manager.security(), manager.keyspace_id());
+    let stores = tikv_stores.iter().filter(|store| store.store.state_name != "Tombstone").collect::<Vec<_>>();
+    let (result_tx, result_rx) = tidb_goruntime::chan::bounded(stores.len());
+    for store in &stores {
+        let (security, target, result_tx) = (security.clone(), target.clone(), result_tx.clone());
+        let (store_id, address) = (store.store.id, store.store.status_address.clone());
+        let state_name = store.store.state_name.clone();
+        tidb_goruntime::go::spawn(move || {
+            let status = collect_storage_class_status_with_ctx(
+                &security, timeout, &address, keyspace_id, table_id, &target,
+            )
+            .map(|status| StorageClassStoreStatus { store_id, ready: status.ready, total: status.total })
+            .map_err(|error| {
+                format!("failed to get storage class status from TiKV store {address} in state {state_name}: {error}")
+            });
+            let _ = result_tx.send(status);
+        });
+    }
+    let mut statuses = Vec::with_capacity(stores.len());
+    for _ in &stores {
+        tidb_goruntime::select! {
+            recv(result_rx) -> status => statuses.push(status.map_err(|error| error.to_string())??),
+            recv(ctx.done()) -> _ => {
+                return Err(ctx.err().map_or_else(|| "context canceled".to_owned(), |error| error.to_string()));
+            }
+        }
+    }
+    statuses.sort_by_key(|status| status.store_id);
+    Ok(statuses)
 }
 
 /// The loop Go's `calculateColumnarProgressWithCtx` and
@@ -1404,6 +1542,117 @@ mod tests {
         tiflash.set_network_error(true);
         assert!(super::collect_tiflash_status_with_ctx(&security, &addr, tikv_client::tikv::NULLSPACE_ID, 61).is_err());
         tiflash.close_status_server();
+    }
+
+    fn storage_class_status(route: impl Fn(&str) -> (u16, String) + Send + Sync + 'static, keyspace: u32, target: &str) -> Result<StorageClassStatusResp, String> {
+        let server = MockStatusServer::new(route).unwrap();
+        collect_storage_class_status_with_ctx(
+            &tidb_pd_client::ClusterSecurity::default(), std::time::Duration::from_secs(30), &server.addr(), keyspace, 123, target,
+        )
+    }
+
+    /// Go `TestCollectStorageClassStatusWithCtx`.
+    #[test]
+    fn test_collect_storage_class_status_with_ctx() {
+        for (body, ready, total) in [
+            (r#"{"ready":7,"total":9}"#, 7, 9),
+            (r#"{"ready":1,"total":1}"#, 1, 1),
+            (r#"{"ready":0,"total":0}"#, 0, 0),
+            (r#"{"ready":0,"total":1}"#, 0, 1),
+        ] {
+            let got = Arc::new(Mutex::new(String::new()));
+            let seen = Arc::clone(&got);
+            let status = storage_class_status(
+                move |target| {
+                    *seen.lock().unwrap() = target.to_owned();
+                    (200, body.to_owned())
+                },
+                42,
+                "STANDARD",
+            );
+            assert_eq!(status, Ok(StorageClassStatusResp { ready, total }), "{body}");
+            assert_eq!(*got.lock().unwrap(), "/kvengine/storage_class_status?keyspace_id=42&table_id=123&target=STANDARD");
+        }
+    }
+
+    /// Go `TestCollectStorageClassStatusWithCtxRejectsBadResponse`.
+    #[test]
+    fn test_collect_storage_class_status_with_ctx_rejects_bad_response() {
+        let error = |status: u16, body: &'static str| {
+            storage_class_status(move |_| (status, body.to_owned()), 1, "IA").expect_err(body)
+        };
+        assert!(error(503, "not ready").contains("status 503"));
+        error(200, r#"{"ready":"#);
+        for body in ["{}", "null", r#"{"ready":0}"#, r#"{"total":0}"#, r#"{"ready":null,"total":0}"#, r#"{"ready":0,"total":null}"#] {
+            assert!(error(200, body).contains("must contain ready and total"), "{body}");
+        }
+        for body in [
+            r#"{"ready":-1,"total":1}"#,
+            r#"{"ready":0,"total":-1}"#,
+            r#"{"ready":"1","total":1}"#,
+            r#"{"ready":0,"total":"1"}"#,
+            r#"{"ready":0.5,"total":1}"#,
+            r#"{"ready":0,"total":1.5}"#,
+        ] {
+            error(200, body);
+        }
+        assert!(error(200, r#"{"ready":2,"total":1}"#).contains("ready 2 greater than total 1"));
+    }
+
+    fn tikv_store(id: i64, status_address: &str, state_name: &str) -> pd_http::StoreInfo {
+        let mut store = pd_http::StoreInfo::default();
+        store.store.id = id;
+        store.store.status_address = status_address.to_owned();
+        store.store.state_name = state_name.to_owned();
+        store
+    }
+
+    /// Go `TestTiFlashManager`'s `storageClassStatusCollectsCounters`.
+    #[test]
+    fn storage_class_status_collects_counters() {
+        let server = MockStatusServer::new(|_| (200, r#"{"ready":2,"total":3}"#.to_owned())).unwrap();
+        let stores = [
+            tikv_store(3, &server.addr(), "Up"),
+            tikv_store(1, &server.addr(), "Offline"),
+            tikv_store(2, "127.0.0.1:1", "Tombstone"),
+        ];
+        let statuses =
+            collect_storage_class_status(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(30), 1024, "IA", &stores);
+        assert_eq!(
+            statuses,
+            Ok(vec![
+                StorageClassStoreStatus { store_id: 1, ready: 2, total: 3 },
+                StorageClassStoreStatus { store_id: 3, ready: 2, total: 3 },
+            ])
+        );
+    }
+
+    /// Go `TestTiFlashManager`'s `storageClassStatusCancelsPendingRequests`:
+    /// a failed store's error is answered without waiting for the others.
+    #[test]
+    fn storage_class_status_does_not_wait_for_pending_requests() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, release_rx) = (std::sync::Mutex::new(started_tx), std::sync::Mutex::new(release_rx));
+        let started_rx = std::sync::Mutex::new(started_rx);
+        let blocking = MockStatusServer::new(move |_| {
+            let _ = started_tx.lock().unwrap().send(());
+            let _ = release_rx.lock().unwrap().recv();
+            (200, r#"{"ready":2,"total":3}"#.to_owned())
+        })
+        .unwrap();
+        let failed = MockStatusServer::new(move |target| {
+            let _ = started_rx.lock().unwrap().recv();
+            assert!(!target.contains("schema_version"), "{target}");
+            (503, "unavailable".to_owned())
+        })
+        .unwrap();
+        let stores = [tikv_store(1, &failed.addr(), "Up"), tikv_store(2, &blocking.addr(), "Up")];
+        let error =
+            collect_storage_class_status(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(300), 1024, "IA", &stores)
+                .unwrap_err();
+        assert!(error.contains("status 503"), "{error}");
+        drop(release_tx);
     }
 
     use super::*;

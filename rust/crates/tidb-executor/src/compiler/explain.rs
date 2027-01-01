@@ -517,7 +517,7 @@ pub trait ExplainCompile: super::CompilerSession {
             session.append_sql_warning(tidb_context::SqlWarn::with_code(
                 tidb_context::WarningLevel::Warning,
                 1105,
-                format!("skip non-prepared plan-cache: {reason}"),
+                tidb_context::PlanCacheType::SessionNonPrepared.skip_message(reason),
             ));
         };
         if self.hint_only_refuses_plan_cache(target, None) {

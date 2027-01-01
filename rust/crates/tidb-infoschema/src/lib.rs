@@ -1140,13 +1140,30 @@ impl SessionExtendedInfoSchema {
             ),
         ];
         let mut databases = CatalogMap::default();
-        for (id, key, display, tables) in schemas {
+        let enable_storage_class = tidb_config::config_tree::config::get_global_config().enable_storage_class;
+        for (id, key, display, mut tables) in schemas {
             // Go `initVirtualTables` adds the driver's `DBInfo`, whose
             // `Deprecated.Tables` lists the schema's tables (registered when
             // they were built above), so `TableInfoByName` finds them.
             let info = crate::virtual_tables::virtual_schema(key).unwrap_or_else(|| {
                 tidb_model::GoShared::new(db_info(id, display, TableCharset::default()))
             });
+            let hidden = crate::infoschema_meta::TABLE_STORAGE_CLASS_TRANSITIONS;
+            let info = if !enable_storage_class && tables.remove(&hidden.to_lowercase()).is_some() {
+                // Filter after startup configuration is loaded, without
+                // changing the shared driver.
+                let mut info = info.read().copy_like_go();
+                info.deprecated_tables = tidb_model::GoSharedPointerSlice::from_handles(
+                    info.deprecated_tables
+                        .iter_deref()
+                        .filter(|table| table.read().name.original() != hidden)
+                        .map(Some)
+                        .collect(),
+                );
+                tidb_model::GoShared::new(info)
+            } else {
+                info
+            };
             databases.insert(key.to_owned(), Arc::new(Database {
                 info,
                 tables: tables.into_iter().collect(),
@@ -2972,6 +2989,72 @@ pub fn register_performance_schema(tables: fn() -> HashMap<String, Arc<TableEntr
 }
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
+/// Go `infoschema.MockInfoSchema`: `tables` in the schema `test`, and a system
+/// table.
+///
+/// # Panics
+/// A table's metadata is invalid.
+#[must_use]
+pub fn mock_info_schema(tables: &[&tidb_model::TableInfo]) -> SessionExtendedInfoSchema {
+    let stats_meta = tidb_model::TableInfo {
+        // Use a very big ID to avoid conflict with normal tables.
+        id: 9999,
+        name: tidb_ast::CiString::new("stats_meta"),
+        columns: vec![tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("a"),
+            state: tidb_model::SchemaState::PUBLIC,
+            ..Default::default()
+        }]
+        .into(),
+        state: tidb_model::SchemaState::PUBLIC,
+        ..Default::default()
+    };
+    mock_schemas(&[("test", tables), ("mysql", &[&stats_meta])], 0)
+}
+
+/// Go `infoschema.MockInfoSchemaWithSchemaVer`.
+///
+/// # Panics
+/// A table's metadata is invalid.
+#[must_use]
+pub fn mock_info_schema_with_schema_ver(tables: &[&tidb_model::TableInfo], schema_version: i64) -> SessionExtendedInfoSchema {
+    mock_schemas(&[("test", tables)], schema_version)
+}
+
+/// What Go's two mocks share: each schema, its ID one-based, with its tables.
+fn mock_schemas(schemas: &[(&str, &[&tidb_model::TableInfo])], schema_version: i64) -> SessionExtendedInfoSchema {
+    let databases = schemas
+        .iter()
+        .zip(1..)
+        .map(|((name, tables), id)| {
+            let mut database = tidb_model::db::DBInfo {
+                id,
+                name: tidb_ast::CiString::new(*name),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..Default::default()
+            };
+            for table in *tables {
+                let mut table = table.clone_like_go();
+                table.db_id = id;
+                database.deprecated_tables.push_go(table);
+            }
+            tidb_model::GoShared::new(database)
+        })
+        .collect::<Vec<_>>();
+    let mut schema = SessionExtendedInfoSchema::init_with_db_infos(databases.clone(), Vec::new(), Vec::new(), schema_version);
+    for database in &databases {
+        let database = database.read();
+        for table in database.deprecated_tables.iter_deref() {
+            let table = table.read();
+            let kv = tidb_table::table_from_meta::mock_table_from_meta(&table).expect("a mock table's metadata is valid");
+            schema.register_kv_in(database.name.lowercase(), table.name.original(), kv).expect("a mock table is registered");
+        }
+    }
+    schema.set_schema_meta_version(schema_version);
+    schema
+}
+
 #[cfg(test)]
 tidb_planner_init::link!();
 

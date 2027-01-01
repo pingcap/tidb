@@ -178,7 +178,7 @@ pub(crate) fn submit_job_without_waiting(
     tidb_goruntime::select! {
         recv(result) -> answer => {
             let answer = answer.map_err(|_| stopped())??;
-            let done = ddl_job_done_ch_map.load(answer.job_id).ok_or_else(|| {
+            let done = ddl_job_done_ch_map.load(&answer.job_id).ok_or_else(|| {
                 ClusterDdlError::NotCommitted(format!(
                     "done channel of DDL job {} is not registered",
                     answer.job_id
@@ -193,7 +193,7 @@ pub(crate) fn submit_job_without_waiting(
                 tidb_goruntime::select! {
                     recv(result) -> answer => {
                         if let Ok(Ok(answer)) = answer {
-                            ddl_job_done_ch_map.delete(answer.job_id);
+                            ddl_job_done_ch_map.delete(&answer.job_id);
                         }
                     }
                     recv(executor_ctx.done()) -> _ => {}
@@ -301,6 +301,21 @@ impl<S: StoreClient> SubmitLoop<S> {
         }
     }
 
+    /// Go `JobSubmitter.registerJobDoneChannels`: a signal per job, which must
+    /// exist before the scheduler can see the jobs, and the cleanup that drops
+    /// them when the insert fails.
+    fn register_job_done_channels(&self, specs: &[JobSpec]) -> impl FnOnce() + '_ {
+        let current_job_ids: Vec<i64> = specs.iter().map(|spec| spec.job.id).collect();
+        for job_id in &current_job_ids {
+            self.ddl_job_done_ch_map.store(*job_id, Arc::default());
+        }
+        move || {
+            for job_id in &current_job_ids {
+                self.ddl_job_done_ch_map.delete(job_id);
+            }
+        }
+    }
+
     /// Go `addBatchDDLJobs2Table`: gets global job IDs and puts the DDL jobs
     /// in the DDL job table.
     fn add_batch_ddl_jobs_2_table(&self, job_ws: &mut [JobWrapper]) -> Result<(), ClusterDdlError> {
@@ -314,7 +329,7 @@ impl<S: StoreClient> SubmitLoop<S> {
                 server_state_syncer: self.server_state_syncer.as_ref(),
             },
             &mut specs,
-            |specs| Some(self.ddl_job_done_ch_map.register_job_done_channels(specs)),
+            |specs| Some(self.register_job_done_channels(specs)),
         );
         for (job_w, spec) in job_ws.iter_mut().zip(specs) {
             job_w.spec = spec;
@@ -740,7 +755,7 @@ mod tests {
         cancel.cancel();
         assert!(submitted.join().unwrap().is_some(), "the cancelled caller gets an error");
         // The submitter writes the job and registers its done signal afterwards.
-        let _keep = done_map.register_job_done_channels(&[recalc_spec(1)]);
+        done_map.store(1, Arc::default());
         job_w.result_ch[0]
             .send(Ok(JobSubmitResult {
                 job_id: 1,
@@ -749,7 +764,7 @@ mod tests {
                 merged_table_id: None,
             }))
             .unwrap();
-        tidb_goruntime::testify::eventuallyf(|| !done_map.load(1).is_some(), std::time::Duration::from_secs(10), std::time::Duration::from_millis(1), "the late acknowledgement removes the done signal");
+        tidb_goruntime::testify::eventuallyf(|| !done_map.load(&1).is_some(), std::time::Duration::from_secs(10), std::time::Duration::from_millis(1), "the late acknowledgement removes the done signal");
     }
 
     /// Go master `splitStorageClassIntervalRecalcJobs` (74567244061): BDR

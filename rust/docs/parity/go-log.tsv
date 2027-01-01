@@ -34,7 +34,6 @@ pkg/ddl	cluster.go	Warn	flashback miss resp body
 pkg/ddl	cluster.go	Warn	prepare flashback miss resp body
 pkg/ddl	column.go	Debug	txn fetches handle info
 pkg/ddl	column.go	Error	Element type for updateColumnWorker incorrect
-pkg/ddl	create_table.go	Warn	failed to roll back TTL table registration in external workload controller
 pkg/ddl	ddl_history.go	Info	failpoint history-ddl-jobs-limit
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get session for pollTiFlashReplicaStatus
 pkg/ddl	ddl_tiflash_api.go	Error	failed to get sessionPool for refreshTiFlashTicker
@@ -68,19 +67,10 @@ pkg/ddl	partition.go	Warn	reorg partition job failed, RemoveDDLReorgHandle faile
 pkg/ddl	reorg.go	Warn	owner ts mismatch, return timeout error and retry
 pkg/ddl	reorg_util.go	Warn	store does not implement helper.Storage interface
 pkg/ddl	rollingback.go	Info	run the cancelling DDL job
-pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
 pkg/ddl	storage_class_interval_recalc.go	Warn	storage class interval recalculation skipped, information schema is unavailable
-pkg/ddl	storage_class_transition.go	Warn	complete storage class transition failed
-pkg/ddl	storage_class_transition.go	Warn	get session for storage class transition poll failed
-pkg/ddl	storage_class_transition.go	Warn	prune storage class transition history failed
-pkg/ddl	storage_class_transition.go	Warn	reconcile storage class transition topology failed
 pkg/ddl	storage_class_transition.go	Warn	session pool is unavailable for storage class transition poll
-pkg/ddl	storage_class_transition.go	Warn	storage class transition poll failed
-pkg/ddl	storage_class_transition.go	Warn	storage class transition status poll failed
-pkg/ddl	storage_class_transition.go	Warn	supersede orphaned storage class transition failed
 pkg/ddl	table.go	Error	DeleteTiFlashTableSyncProgress fails
 pkg/ddl	table.go	Warn	failed to delete retired table TiFlash sync progress after materialized view cutover
-pkg/ddl	table.go	Warn	truncate TTL external workload compensation failed
 pkg/ddl/ingest	disk_root.go	Info	local sort disk space check passed
 pkg/ddl/ingest	mock.go	Info	mock backend context close
 pkg/ddl/ingest	mock.go	Info	mock backend ctx collect remote duplicate rows
@@ -100,7 +90,6 @@ pkg/domain	domain.go	Debug	loadSigningCertLoop exited.
 pkg/domain	domain.go	Debug	tiflash_compute store cache invalied, will update next query
 pkg/domain	domain.go	Error	WatchTiFlashComputeNodeChange watch channel closed
 pkg/domain	domain.go	Error	retrieveServerIDSession.NewSession fail
-pkg/domain	domain.go	Info	don't run ttl job manager
 pkg/domain	domain.go	Info	global_kill_test is enabled
 pkg/domain	domain.go	Info	instance plan eviction
 pkg/domain	domain.go	Info	loading system keyspace info schema
@@ -185,9 +174,6 @@ pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to restore tidb_mem_qu
 pkg/executor	prepared.go	Warn	rebuild plan in EXECUTE statement failed
 pkg/executor	select.go	Warn	ResetContextOfStmt panicked
 pkg/executor	set.go	Info	load snapshot info schema
-pkg/executor	set.go	Warn	failed to load effective external workload GC life time
-pkg/executor	set.go	Warn	failed to parse effective external workload GC life time
-pkg/executor	set.go	Warn	failed to update external workload GC life time
 pkg/executor	simple.go	Error	Failed to format flush stats delta statement
 pkg/executor	simple.go	Error	Failed to format refresh stats statement
 pkg/executor	slow_query.go	Error	close slow log file failed.
@@ -588,15 +574,10 @@ pkg/session	session.go	Error	GetStartTSFromSession failed, can't transform to se
 pkg/session	session.go	Error	close EXPLAIN ANALYZE DML record set after commit error failed
 pkg/session	session.go	Error	set system variable max_allowed_packet error
 pkg/session	session.go	Error	set tidbSnapshot error
-pkg/session	session.go	Fatal	GCV2 worker aborted before bootstrap upgrade
-pkg/session	session.go	Fatal	SYSTEM keyspace is not bootstrapped
-pkg/session	session.go	Fatal	abort GCV2 worker failed
-pkg/session	session.go	Fatal	bootstrap version of user keyspace must be smaller or equal to that of SYSTEM keyspace. if you are upgrading user keyspace, please make sure to upgrade SYSTEM keyspace first
 pkg/session	session.go	Fatal	createSession error
 pkg/session	session.go	Fatal	start domain error
 pkg/session	session.go	Info	sysvar does not exist. sysvar cache may be stale
 pkg/session	session.go	Info	use snapshot schema
-pkg/session	session.go	Info	waiting for the SYSTEM keyspace bootstrap to complete
 pkg/session	session.go	Warn	clean cached plan failed
 pkg/session	session.go	Warn	prepare stmt dedup cache rebuild failed, fallback to full prepare
 pkg/session	tidb.go	Error	init domain failed
@@ -827,9 +808,6 @@ pkg/util/keydecoder	keydecoder.go	Warn	Unexpected kv.Handle type
 pkg/util/keydecoder	keydecoder.go	Warn	decode record key failed
 pkg/util/keydecoder	keydecoder.go	Warn	no schema associated with table found in infoschema
 pkg/util/keydecoder	keydecoder.go	Warn	no table found in infoschema
-pkg/util/memory	meminfo.go	Info	use cgroup memory hook
-pkg/util/memory	meminfo.go	Info	use cgroup memory hook because TiDB is in the container
-pkg/util/memory	meminfo.go	Info	use physical memory hook
 pkg/util/memoryusagealarm	memoryusagealarm.go	Error	close oom record file fail
 pkg/util/signal	exit.go	Error	failed to send signal
 pkg/util/signal	signal_posix.go	Info	got signal to exit

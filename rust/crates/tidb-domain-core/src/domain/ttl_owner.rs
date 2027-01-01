@@ -23,6 +23,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tidb_config::external_workload::{ExternalWorkloadRole, ROLE_MASTER, ROLE_TTL_TASK_WORKER};
 use tidb_ttl_ttlworker::JobManager;
 
 use super::Domain;
@@ -69,16 +70,24 @@ impl Domain {
         if self.ttl_job_manager.get().is_some() {
             return None;
         }
+        let ext_workload = tidb_extworkload::get_manager_from_store();
+        let role = ttl_external_workload_role(ext_workload.as_deref());
+        if !should_start_ttl_job_manager(ext_workload.as_deref(), role.as_ref()) {
+            let role = role.map(|role| tidb_log::Field::string("role", role.0));
+            tidb_logutil::bg_logger().info("don't run ttl job manager", role.as_slice());
+            return None;
+        }
         let id = self.ddl_id();
         let ddl = Arc::clone(&self.ddl);
         let pool: Arc<dyn tidb_syssession::Pool<dyn crate::sys_session::DomainSysSession>> =
             self.advanced_sys_session_pool();
-        let manager = JobManager::new(
+        let manager = JobManager::new_with_external_workload_manager(
             &id,
             pool,
             self.region_store.clone(),
             self.etcd_client(),
             Box::new(move || ddl.is_owner()),
+            ext_workload,
         );
         if self.ttl_job_manager.set(Arc::clone(&manager)).is_err() {
             return None;
@@ -91,4 +100,33 @@ impl Domain {
     pub fn ttl_job_manager(&self) -> Option<Arc<JobManager>> {
         self.ttl_job_manager.get().cloned()
     }
+}
+
+/// Go `Domain.ttlExternalWorkloadRole`: this node's role, `None` when no
+/// external workload is configured.
+fn ttl_external_workload_role(manager: Option<&dyn tidb_extworkload::Manager>) -> Option<ExternalWorkloadRole> {
+    if let Some(manager) = manager {
+        return Some(manager.role());
+    }
+    let cfg = tidb_config::config_tree::config::get_global_config().external_workload.clone();
+    if !cfg.enable {
+        return None;
+    }
+    if cfg.role.0.is_empty() {
+        return Some(ExternalWorkloadRole(ROLE_MASTER.to_owned()));
+    }
+    Some(cfg.role)
+}
+
+/// Go `Domain.shouldStartTTLJobManager`.
+///
+/// Once external workload is configured, TTL jobs must run only on the
+/// dedicated TTL task worker with a live controller manager. Falling back to
+/// local TTL scheduling when controller coordination is unavailable can cause
+/// split-brain ownership with externally assigned TTL tasks.
+fn should_start_ttl_job_manager(
+    manager: Option<&dyn tidb_extworkload::Manager>,
+    role: Option<&ExternalWorkloadRole>,
+) -> bool {
+    role.is_none_or(|role| manager.is_some() && role.0 == ROLE_TTL_TASK_WORKER)
 }

@@ -979,6 +979,7 @@ pub(super) fn on_drop_table_or_view(
             if matches!(action, ActionType::ACTION_DROP_TABLE | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG) {
                 materialized_view::check_drop_materialized_view_log_has_no_dependent_mvs(txn, active, &info)?;
             }
+            super::ttl::drop_ttl_table_from_external_workload(active, &info)?;
             info.state = SchemaState::WRITE_ONLY;
             update_version_and_table_info(txn, active, &mut info, original_state != SchemaState::WRITE_ONLY)?
         }

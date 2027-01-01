@@ -1278,7 +1278,7 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
             conflict_counter: counters.conflict,
         });
         // Go `workerpool.NewContext(ctx)` and `mergeTempIndexCollector`.
-        let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
+        let wctx = Arc::new(tidb_dxf_operator::Context::with_parent(ctx.done()));
         let collector = Arc::new(MergeTempIndexCollector::default());
         let pipe = super::operators::new_merge_temp_index_pipeline(
             &wctx,
@@ -1426,7 +1426,7 @@ impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S
         let ddl = self.ddl.for_task(self.base.param.task_runtime.as_ref())?;
         let table = get_tbl_info(&ddl, &meta.job)?;
         for id in meta.ele_ids.as_deref().unwrap_or_default() {
-            if !table.indices.iter_deref().any(|i| i.read().id == *id) {
+            if table.find_index_by_id(*id).is_none() {
                 return Err(Arc::new(IndexInfoNotFound {
                     index_id: *id,
                     table_id: table.id,
@@ -1550,7 +1550,7 @@ struct ReadIndexStepExecutor<S: StoreClient> {
     backend: Mutex<Option<Arc<tidb_ingestor_ingestctrl::local::Backend>>>,
     /// Go `metric`: the job's registered ingest metrics.
     metrics: Mutex<Option<Arc<tidb_lightning_metric::Common>>>,
-    curr_pipe: Mutex<Option<Arc<operator::AsyncPipeline>>>,
+    curr_pipe: Mutex<Option<Arc<tidb_dxf_operator::AsyncPipeline>>>,
     summary: Arc<SubtaskSummary>,
 }
 impl<S: StoreClient> ReadIndexStepExecutor<S> {
@@ -1605,7 +1605,7 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
     fn run_global_pipeline(
         &self,
         ctx: &Context,
-        wctx: &Arc<operator::Context>,
+        wctx: &Arc<tidb_dxf_operator::Context>,
         subtask: &mut Subtask,
         sm: &mut BackfillSubTaskMeta,
         reorg: AddIndexReorg,
@@ -1732,7 +1732,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         reorg.concurrency = self.get_resource().cpu.capacity() as usize;
         if let Some(recorded) = &recorded {
             // Go `workerpool.NewContext(ctx)` over the subtask's context.
-            let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
+            let wctx = Arc::new(tidb_dxf_operator::Context::with_parent(ctx.done()));
             let result =
                 self.run_global_pipeline(ctx, &wctx, subtask, &mut sm, reorg, Arc::clone(&recorded.store));
             wctx.cancel();
@@ -1804,7 +1804,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             })?;
             let row_cnt_collector = Arc::new(DistTaskRowCntCollector::new(&self.summary, &reorg, sm.physical_table_id));
             // Go `workerpool.NewContext(ctx)` over the subtask's context.
-            let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
+            let wctx = Arc::new(tidb_dxf_operator::Context::with_parent(ctx.done()));
             let scan = super::operators::ScanContext::of_reorg(
                 self.ddl.new_backfiller().shared(),
                 Arc::new(reorg.clone()),

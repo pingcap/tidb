@@ -676,6 +676,68 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// Go `storageClassTransitionRetriever` and `fetchShowStorageClassTransitions`:
+    /// the DDL owner's operations, which a statement asks of the owner's status
+    /// port, in the session's time zone and for the tables its user may see.
+    #[test]
+    fn storage_class_transitions_are_read_on_the_ddl_owner() {
+        use tidb_domain_infosync::tiflash_manager::{set_mock_tiflash, MockStatusServer, MockTiFlash};
+        use tidb_session::domain::cluster_session_node::DomainSessions as _;
+        if !tidb_config_kerneltype::is_next_gen() {
+            return; // the classic kernel records no transition
+        }
+        struct Restore<F: Fn()>(F);
+        impl<F: Fn()> Drop for Restore<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let _config = Restore(tidb_config::config_tree::config::restore_func());
+        let (stack, _status) = served_stack();
+        tidb_config::config_tree::config::update_global(|config| config.enable_storage_class = true);
+        let open = |id| {
+            let session = stack.factory.open_session(crate::domain_test_support::session_context(id)).unwrap();
+            tidb_session::testkit::TestKit::from_session(session)
+        };
+        let mut tk = open(3280);
+        tk.must_exec("USE test");
+        tk.must_exec("CREATE TABLE t (id INT PRIMARY KEY)");
+        tk.must_exec("ALTER TABLE t STORAGE_CLASS IA");
+        let tikv = MockStatusServer::new(|_| (200, r#"{"ready":3,"total":4}"#.to_owned())).unwrap();
+        set_mock_tiflash(Arc::new(MockTiFlash::with_tikv_store(&tikv.addr())));
+        let pool = tidb_session::ddl_session_pool::NodeDdlSessionPool::default();
+        pool.bind(&stack.factory);
+        let ddl = Arc::clone(&tk.session().domain_services().unwrap().ddl);
+        ddl.storage_class_transition_manager()
+            .poll(&tidb_gocontext::Context::background(), &tidb_ddl_build::session_pool::pooled_session(&pool).unwrap().session(), false)
+            .1
+            .unwrap();
+
+        const ROW: &str = "test t <nil> <nil> TO_IA 4 3 0.75";
+        tk.must_query("SELECT table_schema, table_name, partition_name, partition_id, direction, total_replicas, completed_replicas, progress FROM information_schema.tikv_storage_class_transitions")
+            .check([ROW]);
+        let shown = tk.must_query("SHOW STORAGE_CLASS TRANSITIONS").rows().to_vec();
+        assert_eq!(shown.len(), 1);
+        assert_eq!([&shown[0][..2], &shown[0][3..9]].concat().join(" "), ROW);
+        for (filter, rows) in [("LIKE 't%'", 1), ("LIKE 'other%'", 0), ("WHERE direction = 'TO_STANDARD'", 0)] {
+            assert_eq!(tk.must_query(&format!("SHOW STORAGE_CLASS TRANSITIONS {filter}")).rows().len(), rows, "{filter}");
+        }
+        // Its times are in the session's time zone.
+        let mut start_time = |zone: &str| {
+            tk.must_exec(&format!("SET time_zone = '{zone}'"));
+            let shown = tk.must_query("SHOW STORAGE_CLASS TRANSITIONS").rows()[0][9].clone();
+            tk.must_query("SELECT start_time FROM information_schema.tikv_storage_class_transitions").check([&shown]);
+            chrono::NaiveDateTime::parse_from_str(&shown, "%Y-%m-%d %H:%M:%S%.f").unwrap()
+        };
+        assert_eq!(start_time("+09:00") - start_time("+00:00"), chrono::Duration::hours(9));
+        // A user without a privilege on the table sees no row of it.
+        tk.must_exec("CREATE USER storage_class_reader");
+        let mut reader = open(3281);
+        reader.session().set_user(tidb_parser::auth::UserIdentity::authenticated("storage_class_reader", "%", "storage_class_reader", "%"));
+        reader.must_query("SHOW STORAGE_CLASS TRANSITIONS").check_empty();
+        reader.must_query("SELECT * FROM information_schema.tikv_storage_class_transitions").check_empty();
+    }
+
     /// `CREATE BINDING FROM HISTORY USING PLAN DIGEST` builds each binding from the
     /// statement the summary recorded under that plan digest and the plan hint it
     /// captured (Go `constructSQLBindOPFromPlanDigest`). Expected rows: Go 1.27 on

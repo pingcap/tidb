@@ -147,7 +147,7 @@ fn index_access(
     };
     // The plan's index, visible or not: `tidb_opt_use_invisible_indexes`
     // lets a plan read an invisible one.
-    let stored = table.and_then(|table| table.indexes().iter().find(|index| index.read().id == index_id));
+    let stored = table.and_then(|table| table.index_by_id(index_id));
     let Some((table, index)) =
         table.and_then(|table| Some((table, stored.cloned().or_else(|| hypo_index(table))?)))
     else {
@@ -897,9 +897,7 @@ pub fn collect_executor_process_fields(
             if let Some(index_id) = point.index_id {
                 if let Some(table) = catalog.physical_kv_table_by_id(point.table_id) {
                     if let Some(index) = table
-                        .indexes()
-                        .iter()
-                        .find(|index| index.read().id == index_id)
+                        .index_by_id(index_id)
                     {
                         index_names.push(format!("{}:{}", table.name(), index.read().name));
                     }
@@ -910,9 +908,7 @@ pub fn collect_executor_process_fields(
             if let Some(index_id) = point.index_id {
                 if let Some(table) = catalog.physical_kv_table_by_id(point.table_id) {
                     if let Some(index) = table
-                        .indexes()
-                        .iter()
-                        .find(|index| index.read().id == index_id)
+                        .index_by_id(index_id)
                     {
                         index_names.push(format!("{}:{}", table.name(), index.read().name));
                     }

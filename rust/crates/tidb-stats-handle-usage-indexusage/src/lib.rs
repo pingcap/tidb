@@ -220,9 +220,7 @@ impl Collector {
             .retain(|id, _| {
                 table_meta_lookup(id.table_id).is_some_and(|table| {
                     table
-                        .indices
-                        .iter_deref()
-                        .any(|index| index.read().id == id.index_id)
+                        .find_index_by_id(id.index_id).is_some()
                 })
             });
     }

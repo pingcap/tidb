@@ -655,6 +655,7 @@ pub fn fetch_region_table_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_infoschema::mock_info_schema_with_schema_ver;
 
     /// Go `GetPDRegionStats` asks for the range `Store.GetCodec()` encodes: a
     /// keyspace's keys are not the bare table's.
@@ -693,18 +694,6 @@ mod tests {
         }
     }
 
-    /// Go `infoschema.MockInfoSchema`: `tables` in the schema `test`.
-    fn schema(tables: Vec<tidb_model::TableInfo>) -> SessionExtendedInfoSchema {
-        let test = DBInfo {
-            id: 1,
-            name: tidb_ast::CiString::new("test"),
-            state: tidb_model::SchemaState::PUBLIC,
-            deprecated_tables: tables.into(),
-            ..DBInfo::default()
-        };
-        SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(test)], Vec::new(), Vec::new(), 1)
-    }
-
     fn table(id: i64, name: &str, indices: &[(i64, &str)]) -> tidb_model::TableInfo {
         tidb_model::TableInfo {
             id,
@@ -716,6 +705,7 @@ mod tests {
                     id: *id,
                     name: tidb_ast::CiString::new(*name),
                     global: name.starts_with("global"),
+                    state: tidb_model::SchemaState::PUBLIC,
                     ..IndexInfo::default()
                 })
                 .collect::<Vec<_>>()
@@ -734,7 +724,7 @@ mod tests {
     /// first region (empty start key) sees the first table.
     #[test]
     fn parse_regions_table_infos_attributes_ranges() {
-        let schemas = schema(vec![table(100, "t1", &[(1, "idx")]), table(102, "t2", &[])]);
+        let schemas = mock_info_schema_with_schema_ver(&[&table(100, "t1", &[(1, "idx")]), &table(102, "t2", &[])], 1);
         let tables = get_tables_info_with_key_range(Keyspace::Disable, &schemas, Some(filter_mem_dbs));
         // t100 index range sorts before its record range ('_i' < '_r').
         assert_eq!(tables.len(), 3);
@@ -797,7 +787,7 @@ mod tests {
             ..tidb_model::PartitionInfo::default()
         }));
         let tables =
-            get_tables_info_with_key_range(Keyspace::Disable, &schema(vec![partitioned]), Some(filter_mem_dbs));
+            get_tables_info_with_key_range(Keyspace::Disable, &mock_info_schema_with_schema_ver(&[&partitioned], 1), Some(filter_mem_dbs));
         let described = tables
             .iter()
             .map(|range| {
@@ -824,7 +814,7 @@ mod tests {
     /// the same ID is not this table's.
     #[test]
     fn table_ranges_are_in_the_stores_keyspace() {
-        let schemas = schema(vec![table(100, "t", &[])]);
+        let schemas = mock_info_schema_with_schema_ver(&[&table(100, "t", &[])], 1);
         let of = |keyspace| get_tables_info_with_key_range(keyspace, &schemas, Some(filter_mem_dbs));
         let tables = of(Keyspace::Enable { keyspace_id: 42 });
         let codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
@@ -851,7 +841,7 @@ mod tests {
         assert_eq!(hot_range.first.index_id, 1);
         assert!(!hot_range.first.is_record);
         assert_eq!(hot_range.last.table_id, 102);
-        let schemas = schema(vec![table(100, "t1", &[(1, "idx")]), table(102, "t2", &[])]);
+        let schemas = mock_info_schema_with_schema_ver(&[&table(100, "t1", &[(1, "idx")]), &table(102, "t2", &[])], 1);
         let frame = find_table_index_of_region(&schemas, &mut hot_range).unwrap();
         // t1's record range follows its index range inside the region.
         assert_eq!(frame.table_name, "t1");

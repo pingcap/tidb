@@ -50,7 +50,7 @@ use crate::error::{MetaError, Result};
 use crate::{key, value};
 use tidb_structure::transaction::{owned_reverse_iterator, RawRangeVisitor, RawTransaction};
 use tidb_structure::{HashPair, TxStructure};
-use tidb_tablecodec::table_key::{encode_meta_key, encode_meta_key_prefix, META_PREFIX};
+use tidb_tablecodec::table_key::META_PREFIX;
 
 // Go's three package-global ID mutexes serialize ID allocation across every
 // Mutator, not merely clones of one transaction handle.
@@ -561,15 +561,23 @@ pub trait LastJobIterator<J> {
     fn get_last_jobs(&mut self, count: i32, jobs: &mut Vec<J>) -> Result<()>;
 }
 
-/// Reverse DDL-history iterator returned by Go's three iterator constructors.
-pub struct HistoryDdlJobIterator<J> {
-    iterator: Box<dyn tidb_kv::KvIterator<Error = MetaError>>,
+/// Go `HLastJobIterator`, which the three iterator constructors return.
+pub struct HLastJobIterator<J> {
+    iterator: tidb_structure::ReverseHashIterator<MetaError>,
     schema_names: BTreeSet<String>,
     table_names: BTreeSet<String>,
     marker: std::marker::PhantomData<J>,
 }
 
-impl<J: DdlJobCodec> HistoryDdlJobIterator<J> {
+impl<J: DdlJobCodec> HLastJobIterator<J> {
+    fn new(
+        iterator: tidb_structure::ReverseHashIterator<MetaError>,
+        schema_names: BTreeSet<String>,
+        table_names: BTreeSet<String>,
+    ) -> Self {
+        Self { iterator, schema_names, table_names, marker: std::marker::PhantomData }
+    }
+
     /// Go `HLastJobIterator.GetLastJobs`.
     pub fn get_last_jobs(&mut self, count: i32, jobs: &mut Vec<J>) -> Result<()> {
         if count <= 0 {
@@ -616,9 +624,9 @@ impl<J: DdlJobCodec> HistoryDdlJobIterator<J> {
     }
 }
 
-impl<J: DdlJobCodec> LastJobIterator<J> for HistoryDdlJobIterator<J> {
+impl<J: DdlJobCodec> LastJobIterator<J> for HLastJobIterator<J> {
     fn get_last_jobs(&mut self, count: i32, jobs: &mut Vec<J>) -> Result<()> {
-        HistoryDdlJobIterator::get_last_jobs(self, count, jobs)
+        HLastJobIterator::get_last_jobs(self, count, jobs)
     }
 }
 
@@ -1925,64 +1933,39 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetLastHistoryDDLJobsIterator`.
-    pub fn get_last_history_ddl_jobs_iterator<J: DdlJobCodec>(&self) -> Result<HistoryDdlJobIterator<J>> {
-        self.history_ddl_jobs_from_field(None, BTreeSet::new(), BTreeSet::new())
+    pub fn get_last_history_ddl_jobs_iterator<J: DdlJobCodec>(&self) -> Result<HLastJobIterator<J>> {
+        let mut transaction = self.lock()?;
+        let iter = meta_structure(&mut *transaction).new_hash_reverse_iter(key::DDL_JOB_HISTORY)?;
+        Ok(HLastJobIterator::new(iter, BTreeSet::new(), BTreeSet::new()))
     }
 
     /// Go `Mutator.GetLastHistoryDDLJobsIteratorWithFilter` (5f929142dfb): a
-    /// positive `min_job_id` bounds the reverse scan
-    /// (`NewHashReverseIterWithLowerBound`), so older history is never read.
+    /// positive `min_job_id` bounds the reverse scan, so older history is
+    /// never read.
     pub fn get_last_history_ddl_jobs_iterator_with_filter<J: DdlJobCodec>(
         &self,
         schema_names: BTreeSet<String>,
         table_names: BTreeSet<String>,
         min_job_id: i64,
-    ) -> Result<HistoryDdlJobIterator<J>> {
-        if min_job_id <= 0 {
-            return self.history_ddl_jobs_from_field(None, schema_names, table_names);
-        }
+    ) -> Result<HLastJobIterator<J>> {
+        let lower_bound = (min_job_id > 0).then(|| key::job_id_key(min_job_id));
         let mut transaction = self.lock()?;
-        let prefix = encode_meta_key_prefix(key::DDL_JOB_HISTORY);
-        let lower = encode_meta_key(key::DDL_JOB_HISTORY, &key::job_id_key(min_job_id));
-        let iterator = transaction.reverse_scan_prefix_with_lower_bound(&prefix, Some(&lower))?;
-        Ok(HistoryDdlJobIterator {
-            iterator,
-            schema_names,
-            table_names,
-            marker: std::marker::PhantomData,
-        })
+        let iter = meta_structure(&mut *transaction).new_hash_reverse_iter_with_lower_bound(
+            key::DDL_JOB_HISTORY,
+            lower_bound.as_ref().map_or(&[], |field| field.as_slice()),
+        )?;
+        Ok(HLastJobIterator::new(iter, schema_names, table_names))
     }
 
     /// Go `Mutator.GetHistoryDDLJobsIterator`, inclusive of `start_job_id`.
     pub fn get_history_ddl_jobs_iterator<J: DdlJobCodec>(
         &self,
         start_job_id: i64,
-    ) -> Result<HistoryDdlJobIterator<J>> {
-        self.history_ddl_jobs_from_field(
-            Some(key::job_id_key(start_job_id)),
-            BTreeSet::new(),
-            BTreeSet::new(),
-        )
-    }
-
-    fn history_ddl_jobs_from_field<J: DdlJobCodec>(
-        &self,
-        start_field: Option<[u8; 8]>,
-        schema_names: BTreeSet<String>,
-        table_names: BTreeSet<String>,
-    ) -> Result<HistoryDdlJobIterator<J>> {
+    ) -> Result<HLastJobIterator<J>> {
         let mut transaction = self.lock()?;
-        let prefix = encode_meta_key_prefix(key::DDL_JOB_HISTORY);
-        let upper = start_field
-            .as_ref()
-            .map(|field| encode_meta_key(key::DDL_JOB_HISTORY, field));
-        let iterator = transaction.reverse_scan_prefix(&prefix, upper.as_deref())?;
-        Ok(HistoryDdlJobIterator {
-            iterator,
-            schema_names,
-            table_names,
-            marker: std::marker::PhantomData,
-        })
+        let iter = meta_structure(&mut *transaction)
+            .new_hash_reverse_iter_begin_with_field(key::DDL_JOB_HISTORY, &key::job_id_key(start_job_id))?;
+        Ok(HLastJobIterator::new(iter, BTreeSet::new(), BTreeSet::new()))
     }
 
     /// Increments one row-ID allocator field. This is the source operation

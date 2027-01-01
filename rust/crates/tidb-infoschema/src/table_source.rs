@@ -138,20 +138,6 @@ impl SourceTable {
             .is_some_and(|info| info.read().get_partition_info().is_some())
     }
 
-    /// Gives a copy of `TableInfo` a `PartitionInfo`, or removes it (fixtures).
-    pub fn set_is_partitioned(&mut self, value: bool) {
-        self.update_table_info(|info| {
-            if !value {
-                info.partition = None;
-            } else if info.partition.is_none() {
-                info.partition = Some(tidb_model::GoShared::new(tidb_model::PartitionInfo {
-                    enable: true,
-                    ..tidb_model::PartitionInfo::default()
-                }));
-            }
-        });
-    }
-
     /// Go `buildDataSource`'s handle columns, as offsets: the `PKIsHandle`
     /// column, else the clustered PRIMARY KEY's columns
     /// (`tables.FindPrimaryIndex`); empty for a `_tidb_rowid` table.

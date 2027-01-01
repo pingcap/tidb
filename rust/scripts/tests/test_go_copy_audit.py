@@ -630,6 +630,12 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         rust["a/src/lib.rs"] = "use other::second as shared;\npub fn run() { second(1); }\n" + function("second", "shared")
         self.assertEqual(dead(rust), set())
         rust["a/src/lib.rs"] = "pub fn run() { other::second(1); }\n" + function("second", "open")
+        # Of two types of one name, a path means the one that is elsewhere.
+        named = {"c/src/lib.rs": "pub struct Meter;\nimpl Meter {\n    " + function("second", "open") + "}\n",
+                 "b/src/main.rs": "trait Meter { fn read(&self); }\nfn main() { c::Meter::second(1); }\n"}
+        self.assertEqual(dead(named), set())
+        named["b/src/main.rs"] = "struct Meter;\nfn main() { Meter::second(1); let _ = c::LIMIT; }\n"
+        self.assertEqual(dead(named), {"c::second"})
         # A file for tests.
         rust["a/src/more.rs"] = "#![cfg(test)]\n" + function("fourth", "close")
         self.assertEqual(dead(rust), set())

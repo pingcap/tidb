@@ -2688,7 +2688,7 @@ pub(crate) fn table_with_plan_index<'a>(
     let Some(index_id) = index_id else {
         return Ok(table);
     };
-    if table.indexes().iter().any(|index| index.read().id == index_id) {
+    if table.index_by_id(index_id).is_some() {
         return Ok(table);
     }
     let Some(hypo) = ctx.hypo_indexes().and_then(|hypo| hypo.index_by_id(index_id)) else {
@@ -3352,7 +3352,7 @@ impl DataReaderBuilder {
             .or_else(|| tidb_executor_internal_exec::index_usage_reporter::get_cluster_index_id(&table));
         let table_info = table.read_meta();
         let global_index = usage_index_id.is_some_and(|index_id| {
-            table_info.indices.iter_deref().any(|index| index.read().id == index_id && index.read().global)
+            table_info.find_index_by_id(index_id).is_some_and(|index| index.read().global)
         });
         // Go `tbInfo.GetPartitionInfo() != nil && UseDynamicPartitionPrune()`.
         let partitioned =
@@ -5052,7 +5052,7 @@ fn build_union_scan_from_reader(
     let need_extra_sorting = !reader.by_item_columns.is_empty();
     let used_index = reader
         .index_id
-        .and_then(|index_id| table.indexes().iter().find(|index| index.read().id == index_id))
+        .and_then(|index_id| table.index_by_id(index_id))
         .map(|index| {
             index
                 .column_offsets

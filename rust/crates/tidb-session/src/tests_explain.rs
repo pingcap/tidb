@@ -12371,3 +12371,29 @@ fn an_enum_constant_of_the_outer_side_reaches_the_join_condition() {
         assert_eq!(selection[0][4], filter, "{plan:?}");
     }
 }
+
+/// Go's `PointGetPlan` and `BatchPointGetPlan` hold the index they read, so
+/// under `tidb_opt_use_invisible_indexes` they read an invisible one.
+#[test]
+fn a_point_get_reads_an_invisible_index_it_was_planned_on() {
+    for partition in ["", "PARTITION BY HASH(a) PARTITIONS 2"] {
+        let mut session = Session::new();
+        for sql in [
+            &*format!("CREATE TABLE t (a INT, b INT, UNIQUE KEY ua (a) INVISIBLE) {partition}"),
+            "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+            "SET tidb_opt_use_invisible_indexes = ON",
+        ] {
+            session.run(sql).unwrap();
+        }
+        for (sql, operator, want) in [
+            ("SELECT b FROM t WHERE a = 2", "Point_Get", vec![["20"]]),
+            ("SELECT b FROM t WHERE a IN (1, 3)", "Batch_Point_Get", vec![["10"], ["30"]]),
+        ] {
+            let plan = row_text(session.run(&format!("EXPLAIN FORMAT = 'brief' {sql}")));
+            assert!(plan.iter().any(|row| row[0].contains(operator)), "{partition} {sql}: {plan:?}");
+            let mut rows = row_text(session.run(sql));
+            rows.sort();
+            assert_eq!(rows, want, "{partition} {sql}");
+        }
+    }
+}

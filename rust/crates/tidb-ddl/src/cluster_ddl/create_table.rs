@@ -616,6 +616,7 @@ pub(super) fn on_create_table(
     let mut step = publish_new_object(txn, active, &info)?;
     step.write.placement_bundles = bundles;
     async_notify_event(txn, SchemaChangeEvent::new_create_table_event(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
+    super::ttl::register_ttl_tables_to_external_workload(active, std::slice::from_ref(&info))?;
     Ok(step)
 }
 
@@ -647,6 +648,7 @@ fn create_table_with_foreign_keys(
             handle.write().state = info.state;
             let write = update_version_and_table_info(txn, active, &mut info, true)?;
             async_notify_event(txn, SchemaChangeEvent::new_create_table_event(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
+            super::ttl::register_ttl_tables_to_external_workload(active, std::slice::from_ref(&info))?;
             finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info.clone())
         }
         state => {
@@ -694,6 +696,7 @@ pub(super) fn on_create_tables(
     for (position, info) in table_infos.iter().enumerate() {
         async_notify_event(txn, SchemaChangeEvent::new_create_table_event(info.clone_like_go()), &active.job, position as i64)?;
     }
+    super::ttl::register_ttl_tables_to_external_workload(active, &table_infos)?;
 
     active.job.state = JobState::DONE;
     active.job.schema_state = SchemaState::PUBLIC;

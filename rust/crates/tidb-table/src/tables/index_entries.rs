@@ -228,6 +228,10 @@ pub(crate) struct UniquePointRead {
     encoded: Vec<u8>,
 }
 
+fn no_such_index() -> KvTableError {
+    KvTableError::Decode("no such index".to_owned())
+}
+
 impl UniquePointRead {
     /// The entry's handle and the partition a GLOBAL index entry records for
     /// its row (Go `tablecodec.SplitIndexValue(value).PartitionID`).
@@ -343,7 +347,7 @@ impl TableCommon {
         store: &dyn TableStorage,
         index_id: i64,
     ) -> Result<Vec<(Vec<u8>, TableHandle)>, KvTableError> {
-        let index = self.index_by_id(index_id)?.clone();
+        let index = self.index_by_id(index_id).ok_or_else(no_such_index)?.clone();
         let common = !self.common_handle_offsets().is_empty();
         let mut entries = Vec::new();
         for physical_id in self.index_physical_ids(&index) {
@@ -360,14 +364,6 @@ impl TableCommon {
             iterator.close();
         }
         Ok(entries)
-    }
-
-    /// The index `index_id` names.
-    fn index_by_id(&self, index_id: i64) -> Result<&Index, KvTableError> {
-        self.indexes
-            .iter()
-            .find(|index| index.read().id == index_id)
-            .ok_or_else(|| KvTableError::Decode("no such index".to_owned()))
     }
 
     /// The physical tables whose key ranges hold `index`'s entries.
@@ -670,14 +666,10 @@ impl TableCommon {
     ) -> Result<(Vec<u8>, bool), KvTableError> {
         // Go `tables.NewIndex` takes any `IndexInfo` of `tblInfo.Indices`,
         // a DDL's non-public index included.
-        let Some(index) = self
-            .indexes
-            .iter()
-            .find(|index| index.read().id == index_id)
+        let index = self
+            .index_by_id(index_id)
             .or_else(|| self.nonpublic_indexes.iter().map(|nonpublic| &nonpublic.index).find(|index| index.read().id == index_id))
-        else {
-            return Err(KvTableError::Decode("no such index".to_owned()));
-        };
+            .ok_or_else(no_such_index)?;
         self.index_key_of_values(index, values, handle, physical_id, zone, false)
     }
 
@@ -1563,7 +1555,7 @@ impl TableCommon {
         values: &[Datum],
         zone: &SessionTimeZone,
     ) -> Result<Option<UniquePointRead>, KvTableError> {
-        let index = self.index_by_id(index_id)?;
+        let index = self.index_by_id(index_id).ok_or_else(no_such_index)?;
         if !index.read().unique || values.contains(&Datum::Null) {
             // Only a distinct entry stores the handle in its value.
             return Ok(None);
@@ -1623,7 +1615,7 @@ impl TableCommon {
         zone: &SessionTimeZone,
         route_ctx: Option<&dyn tidb_exprctx::Columns>,
     ) -> Result<Vec<Option<(Key, Option<i64>)>>, KvTableError> {
-        let index = self.index_by_id(index_id)?.clone();
+        let index = self.index_by_id(index_id).ok_or_else(no_such_index)?.clone();
         if !index.read().unique || index.read().has_prefix_index() {
             return Err(KvTableError::Decode(
                 "batch point lookup requires a non-prefix unique index".to_owned(),

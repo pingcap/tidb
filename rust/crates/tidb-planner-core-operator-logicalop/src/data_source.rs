@@ -1225,15 +1225,17 @@ impl DataSource {
         emptied
     }
 
-    /// The column description of a table column or of the row id.
-    fn stored_column_info(&self, column: &Column) -> DataSourceColumn {
+    /// The `*model.ColumnInfo` of a scan's column: the table's own, the row
+    /// id's (`NewExtraHandleColInfo`), or Go `Column.ToInfo`.
+    #[must_use]
+    pub fn stored_column_info(&self, column: &Column) -> DataSourceColumn {
+        if column.id == EXTRA_HANDLE_ID {
+            return tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info());
+        }
         self.table_info
             .as_ref()
             .and_then(|table| table.read().find_column_by_id(column.id))
-            .unwrap_or_else(|| {
-                assert_eq!(column.id, EXTRA_HANDLE_ID, "a stored column is the table's or its row id");
-                tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info())
-            })
+            .unwrap_or_else(|| tidb_model::GoShared::new(column.to_info()))
     }
 
     /// Go `UnMutableHandleCols` of an integer handle: the integer primary key

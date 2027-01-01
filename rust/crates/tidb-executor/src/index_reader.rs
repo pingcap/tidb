@@ -172,7 +172,7 @@ impl IndexReaderExecutor {
             return Ok(Box::new(self));
         }
         let pids = get_partition_ids_after_pruning(is, &table_info, plan_part_info, ctx)?;
-        if table_info.indices.iter_deref().any(|index| index.read().id == self.index_id && index.read().global) {
+        if table_info.find_index_by_id(self.index_id).is_some_and(|index| index.read().global) {
             self.partition_id_map = pids.into_iter().collect();
         } else if pids.is_empty() {
             return Ok(Box::new(crate::table_dual::TableDualExec::new(self.meta, 0)));

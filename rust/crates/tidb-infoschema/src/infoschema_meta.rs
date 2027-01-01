@@ -1855,6 +1855,118 @@ const TIFLASH_REPLICA_COLUMNS: &[InfoColumn] = &[
     },
 ];
 
+/// Go `tableStorageClassTransitionsCols`.
+const STORAGE_CLASS_TRANSITIONS_COLUMNS: &[InfoColumn] = &[
+    InfoColumn {
+        name: "TABLE_SCHEMA",
+        tp: FieldTypeCode::Varchar,
+        size: 64,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "TABLE_NAME",
+        tp: FieldTypeCode::Varchar,
+        size: 64,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "TABLE_ID",
+        tp: FieldTypeCode::LongLong,
+        size: 21,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "PARTITION_NAME",
+        tp: FieldTypeCode::Varchar,
+        size: 64,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "PARTITION_ID",
+        tp: FieldTypeCode::LongLong,
+        size: 21,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "DIRECTION",
+        tp: FieldTypeCode::Varchar,
+        size: 16,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "TOTAL_REPLICAS",
+        tp: FieldTypeCode::LongLong,
+        size: 21,
+        decimal: 0,
+        flag: UNSIGNED_FLAG,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "COMPLETED_REPLICAS",
+        tp: FieldTypeCode::LongLong,
+        size: 21,
+        decimal: 0,
+        flag: UNSIGNED_FLAG,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "PROGRESS",
+        tp: FieldTypeCode::Double,
+        size: 22,
+        decimal: 0,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "START_TIME",
+        tp: FieldTypeCode::Datetime,
+        size: 26,
+        decimal: 6,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "DURATION",
+        tp: FieldTypeCode::LongLong,
+        size: 21,
+        decimal: 0,
+        flag: UNSIGNED_FLAG,
+        deflt: None,
+        comment: None,
+    },
+    InfoColumn {
+        name: "LAST_UPDATE_TIME",
+        tp: FieldTypeCode::Datetime,
+        size: 26,
+        decimal: 6,
+        flag: 0,
+        deflt: None,
+        comment: None,
+    },
+];
+
 const CLUSTER_INFO_COLUMNS: &[InfoColumn] = &[
     InfoColumn {
         name: "TYPE",
@@ -8911,22 +9023,33 @@ pub enum ClusterTableCopDestination {
     DdlOwner,
 }
 
-/// Go `infoschema.GetClusterTableCopDestination`: `TIFLASH_REPLICA` (Go's
-/// `memTableToDDLOwnerClusterTables`) goes to the DDL owner, every other
+/// Go `infoschema.TableStorageClassTransitions`: the active storage class
+/// transitions table.
+pub const TABLE_STORAGE_CLASS_TRANSITIONS: &str = "TIKV_STORAGE_CLASS_TRANSITIONS";
+
+/// Go `memTableToDDLOwnerClusterTables`.
+const MEM_TABLE_TO_DDL_OWNER_CLUSTER_TABLES: &[&str] = &["TIFLASH_REPLICA", TABLE_STORAGE_CLASS_TRANSITIONS];
+
+fn is_ddl_owner_cluster_table(name: &str) -> bool {
+    MEM_TABLE_TO_DDL_OWNER_CLUSTER_TABLES.iter().any(|table| name.go_lower_eq(table))
+}
+
+/// Go `infoschema.GetClusterTableCopDestination`: a
+/// `memTableToDDLOwnerClusterTables` table goes to the DDL owner, every other
 /// cluster table to every TiDB.
 #[must_use]
 pub fn get_cluster_table_cop_destination(table_name: &str) -> ClusterTableCopDestination {
-    if table_name.eq_ignore_ascii_case("TIFLASH_REPLICA") {
+    if is_ddl_owner_cluster_table(table_name) {
         ClusterTableCopDestination::DdlOwner
     } else {
         ClusterTableCopDestination::AllTiDb
     }
 }
 
-/// Go `infoschema.IsClusterTableByName`: the CLUSTER_* tables plus
-/// `TIFLASH_REPLICA`, whose cop request goes to the DDL owner.
+/// Go `infoschema.IsClusterTableByName`: the CLUSTER_* tables plus those
+/// whose cop request goes to the DDL owner.
 pub fn is_cluster_table_by_name(name: &str) -> bool {
-    cluster_table_source(name).is_some() || name.go_lower_eq("TIFLASH_REPLICA")
+    cluster_table_source(name).is_some() || is_ddl_owner_cluster_table(name)
 }
 
 /// The local source of a composed cluster memory table.
@@ -9020,6 +9143,7 @@ const SERVED_TABLES: &[(&str, &[InfoColumn])] = &[
     ),
     ("CLUSTER_INFO", CLUSTER_INFO_COLUMNS),
     ("TIFLASH_REPLICA", TIFLASH_REPLICA_COLUMNS),
+    (TABLE_STORAGE_CLASS_TRANSITIONS, STORAGE_CLASS_TRANSITIONS_COLUMNS),
     ("COLLATIONS", COLLATIONS_COLUMNS),
     (
         "COLLATION_CHARACTER_SET_APPLICABILITY",
@@ -9361,6 +9485,7 @@ pub const INFORMATION_SCHEMA_TABLE_IDS: &[(i64, &str)] = &[
     (99, "CLUSTER_TIDB_STATEMENTS_STATS"),
     (100, "KEYSPACE_META"),
     (101, "SCHEMATA_EXTENSIONS"),
+    (102, TABLE_STORAGE_CLASS_TRANSITIONS),
     // Go master's materialized view tables.
     (103, "TIDB_MVIEWS"),
     (104, "TIDB_MLOGS"),

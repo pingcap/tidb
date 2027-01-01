@@ -955,7 +955,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         } else {
             let mut virtual_columns = Vec::new();
             for id in col_list {
-                let Some(column_info) = table.columns.iter_deref().find(|col| col.read().id == id) else {
+                let Some(column_info) = table.find_column_by_id(id) else {
                     continue;
                 };
                 cols.data.insert(id);
@@ -1280,7 +1280,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     .split(',')
                     .filter_map(|col_id_str| {
                         let col_id = col_id_str.parse::<i64>().unwrap_or(0);
-                        table.columns.iter_deref().find(|col| col.read().id == col_id)
+                        table.find_column_by_id(col_id)
                     })
                     .collect();
                 Ok((analyze_options, ColumnChoice::LIST, col_list))

@@ -1177,19 +1177,11 @@ fn field_type_to_flag(field_type: &FieldType) -> u8 {
     }
 }
 
-/// Removes an API-v2 keyspace prefix under the same runtime conditions as the
-/// Go helper.
-pub fn remove_keyspace_prefix(
-    key: &[u8],
-    classic_kernel: bool,
-    in_test: bool,
-    standalone: bool,
-) -> &[u8] {
-    if classic_kernel
-        || (!in_test && !standalone)
-        || key.len() <= KEYSPACE_PREFIX_LEN
-        || key[0] != API_V2_TXN_MODE_PREFIX
-    {
+/// Go `RemoveKeyspacePrefix`. Go leaves the removal to client-go except in
+/// unit tests and a standalone TiDB, which this server always is.
+#[must_use]
+pub fn remove_keyspace_prefix(key: &[u8]) -> &[u8] {
+    if key.len() <= KEYSPACE_PREFIX_LEN || key[0] != API_V2_TXN_MODE_PREFIX {
         key
     } else {
         &key[KEYSPACE_PREFIX_LEN..]

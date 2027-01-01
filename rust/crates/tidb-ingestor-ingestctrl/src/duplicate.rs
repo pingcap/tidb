@@ -503,7 +503,7 @@ fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::
         Ok((_, index_id, _)) => index_id,
         Err(error) => return Error::Other(error.to_string()),
     };
-    let Some(index) = tbl.indexes().iter().find(|index| index.read().id == index_id) else {
+    let Some(index) = tbl.index_by_id(index_id) else {
         // Go dereferences the missing index; report it instead.
         return Error::Other(format!("index {index_id} of table {table_name} not found"));
     };

@@ -12,6 +12,8 @@ sources=$2
 master=${master:A}
 cd ${0:A:h}/.. || exit 2
 base=$(git merge-base HEAD origin/hparser-integration) || exit 2
+# Go master builds with the Go its go.mod names, whichever the machine has.
+export GOTOOLCHAIN=go$(awk '$1 == "go" {print $2}' $master/go.mod)
 failed=0
 check() {
   local name=$1; shift

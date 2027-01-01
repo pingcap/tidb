@@ -30,6 +30,14 @@ pub(super) struct TestCatalog {
     pub(super) tables: Vec<SourceTable>,
 }
 
+/// Gives a copy of the table's `TableInfo` a `PartitionInfo`.
+pub(crate) fn set_partitioned(table: &mut SourceTable) {
+    table.update_table_info(|info| {
+        info.partition =
+            Some(tidb_model::GoShared::new(tidb_model::PartitionInfo { enable: true, ..Default::default() }));
+    });
+}
+
 impl TableSource for TestCatalog {
     fn current_database(&self) -> &str {
         &self.current_database

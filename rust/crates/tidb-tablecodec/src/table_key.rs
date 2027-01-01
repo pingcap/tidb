@@ -436,15 +436,7 @@ pub fn decode_record_key(key: &[u8]) -> Result<(i64, TableHandle), TableKeyError
 
 /// Decodes only the row handle portion of a table record key.
 pub fn decode_row_key(key: &[u8]) -> Result<TableHandle, TableKeyError> {
-    // Rust `tidb-rs` is a standalone SQL node, so API V2 transaction keys are
-    // always decoded at this boundary. Go makes the same removal through
-    // `rowcodec.RemoveKeyspacePrefix` when next-generation keyspace mode or
-    // test mode is active.
-    let key = if key.first() == Some(&b'x') && key.len() >= 4 {
-        &key[4..]
-    } else {
-        key
-    };
+    let key = tidb_rowcodec::remove_keyspace_prefix(key);
     if key.len() < RECORD_ROW_KEY_LEN
         || key.first() != Some(&b't')
         || key.get(9..11) != Some(RECORD_PREFIX)

@@ -1696,9 +1696,7 @@ pub(crate) fn build_partial_worker_kv_ranges(
             let mut partial_ranges = Vec::new();
             if let Some(scan) = embedded_index_scan(partial) {
                 let global = table_info
-                    .indices
-                    .iter_deref()
-                    .any(|index| index.read().id == scan.index_id && index.read().global);
+                    .find_index_by_id(scan.index_id).is_some_and(|index| index.read().global);
                 partial_ranges = build_partial_index_kv_ranges(scan, table_info.id, global, pruned_partitions, &zone)?;
             } else {
                 let scan = embedded_table_scan(partial)

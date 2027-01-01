@@ -4,9 +4,6 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-[lib]
-name = "operator"
-
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }

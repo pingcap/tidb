@@ -3281,6 +3281,11 @@ impl SessionVars {
         Ok(())
     }
 
+    /// Go `vars.TimeZone = location`, answering the zone it replaces.
+    pub fn replace_time_zone(&mut self, location: tidb_datatype::SessionTimeZone) -> tidb_datatype::SessionTimeZone {
+        std::mem::replace(&mut self.time_zone, location)
+    }
+
     /// Go `time_zone`'s `SetSession`.
     pub(crate) fn set_session_time_zone(&mut self, value: &str) -> Result<(), VarError> {
         self.time_zone = resolve_session_time_zone_value(value);
@@ -3529,6 +3534,10 @@ mod typed_session_field_tests {
     /// and a statement-scoped value restored afterwards brings them back.
     #[test]
     fn typed_fields_follow_set_and_restore() {
+        use tidb_config::config_tree::config::{restore_func, update_global};
+        // Go `allowSetForeignKeyCheckInSharedLock`: NextGen asks the config.
+        let restore = restore_func();
+        update_global(|config| config.experimental.allow_enable_foreign_key_check_in_shared_lock = true);
         let mut vars = SessionVars::new();
         vars.connection_id = Some(1);
         assert_eq!(vars.txn_mode(), SessionTxnMode::Pessimistic);
@@ -3593,5 +3602,6 @@ mod typed_session_field_tests {
         assert!(!vars.foreign_key_check_in_shared_lock());
         assert_eq!(vars.assertion_level(), default_assertion);
         assert_eq!(vars.idle_transaction_timeout(), 0);
+        restore();
     }
 }

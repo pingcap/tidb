@@ -19,7 +19,7 @@
 
 use tidb_ast::{Expr, JoinNode, QueryStmt, SelectStmt, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_infoschema::{mock_info_schema, SessionExtendedInfoSchema};
 use tidb_model::table::{MaterializedViewBaseInfo, MaterializedViewInfo, MaterializedViewLogInfo};
 use tidb_model::{ColumnInfo, GoShared, SchemaState, TableInfo};
 use tidb_planner::mview::{self, AggInfo, AggKind, BuildOptions};
@@ -32,31 +32,6 @@ const DELTA_CNT_STAR_NAME: &str = "__mview_delta_cnt_star";
 /// Go `mviewTestContext` with the parser it plans under.
 pub(super) fn parse(sql: &str) -> Result<Stmt, String> {
     tidb_parser::parse(sql).map_err(|error| error.compatibility_message(sql))
-}
-
-/// Go `infoschema.MockInfoSchema(tables)`: the tables, public, in `test`.
-pub(super) fn mock_info_schema(tables: &[&TableInfo]) -> SessionExtendedInfoSchema {
-    let mut db = tidb_model::db::DBInfo {
-        id: 1,
-        name: tidb_ast::CiString::new("test"),
-        state: SchemaState::PUBLIC,
-        ..Default::default()
-    };
-    for table in tables {
-        let mut table = table.clone_like_go();
-        table.db_id = 1;
-        db.deprecated_tables.push_go(table);
-    }
-    let db = GoShared::new(db);
-    let mut is = SessionExtendedInfoSchema::init_with_db_infos(vec![db.clone()], Vec::new(), Vec::new(), 1);
-    // The domain's builder: each table's `table.Table` (`cluster_session_catalog`).
-    for table in db.read().deprecated_tables.iter_deref() {
-        let table = table.read();
-        let kv = tidb_table::table_from_meta::table_from_meta(&table, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-            .unwrap();
-        is.register_kv_in("test", table.name.original(), kv).unwrap();
-    }
-    is
 }
 
 /// Go `optimizeForTest`: the SELECT optimized against `is`, with its

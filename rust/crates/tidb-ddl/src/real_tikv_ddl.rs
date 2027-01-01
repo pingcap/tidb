@@ -479,57 +479,7 @@ pub trait DdlSchemaSync {
 /// signal before the job's insert commits (`registerJobDoneChannels`), the
 /// scheduler closes it once the job is done (`jobContext.notifyDone`), and
 /// the waiting session removes it when it returns (`delJobDoneCh`).
-#[derive(Debug, Default)]
-pub struct DdlJobDoneChMap {
-    channels: Mutex<std::collections::HashMap<i64, Arc<JobDoneCh>>>,
-}
-
-impl DdlJobDoneChMap {
-    /// Go `JobSubmitter.registerJobDoneChannels`: a signal per job, and the
-    /// cleanup that drops them when the insert fails.
-    pub fn register_job_done_channels(
-        &self,
-        specs: &[tidb_ddl_jobsubmit::JobSpec],
-    ) -> impl FnOnce() + '_ {
-        let job_ids = specs.iter().map(|spec| spec.job.id).collect::<Vec<_>>();
-        {
-            let mut channels = self
-                .channels
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for job_id in &job_ids {
-                channels.insert(*job_id, Arc::new(JobDoneCh::default()));
-            }
-        }
-        move || {
-            let mut channels = self
-                .channels
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for job_id in &job_ids {
-                channels.remove(job_id);
-            }
-        }
-    }
-
-    /// Go `ddlJobDoneChMap.Load`.
-    #[must_use]
-    pub fn load(&self, job_id: i64) -> Option<Arc<JobDoneCh>> {
-        self.channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&job_id)
-            .cloned()
-    }
-
-    /// Go `executor.delJobDoneCh`.
-    pub fn delete(&self, job_id: i64) {
-        self.channels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&job_id);
-    }
-}
+pub type DdlJobDoneChMap = tidb_generic::SyncMap<i64, Arc<JobDoneCh>>;
 
 /// One job's done signal: Go's `chan struct{}`, which `notifyDone` closes.
 #[derive(Debug, Default)]
@@ -1627,7 +1577,9 @@ fn run_step_transaction<S: StoreClient>(
     schema_state.worker.step_start = step_start;
     schema_state.worker.step_sql = Arc::clone(&step_sql);
     // Go `transitOneJobStep`: `jobCtx.mustRollbackTxnOnError = false`.
-    schema_state.worker.step_ctx = Default::default();
+    schema_state.worker.step_ctx = Arc::new(crate::job_txn::JobStepContext::new(
+        backfiller.storage_class_transition_manager(),
+    ));
     // Go `transitOneJobStep`: a version generated in this step stays locked
     // until the step commits, and every exit unlocks it.
     let _unlock_schema_version = UnlockSchemaVersion(Arc::clone(&schema_state.worker.schema_ver), ddl_job_id);

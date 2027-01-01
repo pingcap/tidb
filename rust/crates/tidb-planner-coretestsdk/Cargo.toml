@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-model = { path = "../tidb-model" }

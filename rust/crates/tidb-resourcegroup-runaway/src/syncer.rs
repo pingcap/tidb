@@ -26,7 +26,7 @@ use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
 
 use crate::manager::MAX_WATCH_RECORD_CHANNEL_SIZE;
-use crate::record::{exec_rc_restricted_sql, null_time, time_arg, QuarantineRecord};
+use crate::record::{exec_rc_restricted_sql, null_time, QuarantineRecord};
 use crate::SessionPool;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 
@@ -328,8 +328,8 @@ impl SystemTableReader {
         (
             self.select_window_sql.clone(),
             vec![
-                time_arg(self.check_point.naive_utc()),
-                time_arg(self.upper_bound.naive_utc()),
+                SqlArg::from(self.check_point),
+                SqlArg::from(self.upper_bound),
                 SqlArg::Signed(WATCH_SYNC_BATCH_LIMIT as i64),
             ],
         )

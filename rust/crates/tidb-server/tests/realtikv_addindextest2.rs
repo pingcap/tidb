@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use tidb_goruntime::sync::Mutex;
 
-type Pipe = Arc<operator::AsyncPipeline>;
+type Pipe = Arc<tidb_dxf_operator::AsyncPipeline>;
 
 /// Go `TestAlterJobOnDXF`.
 #[test]

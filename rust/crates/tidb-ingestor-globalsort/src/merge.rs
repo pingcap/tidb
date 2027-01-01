@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use tidb_dxf_execute::{Collector, SubtaskSummary};
-use operator::{compose, AsyncOperator, AsyncPipeline, Context as OperatorContext, Operator, OperatorError, SimpleDataSource, TunableOperator};
+use tidb_dxf_operator::{compose, AsyncOperator, AsyncPipeline, Context as OperatorContext, Operator, OperatorError, SimpleDataSource, TunableOperator};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_resourcemanager_pool_workerpool::{TaskMayPanic, Worker, WorkerPool};

@@ -21,7 +21,7 @@ use std::time::Duration;
 use tidb_datatype::Datum;
 use tidb_ddl_notifier::{
     DdlNotifier, Handler, ListResult, NotifierError, NotifierSession, SchemaChange, SessionPool,
-    Store, PRIORITY_QUEUE_HANDLER_ID, STATS_META_HANDLER_ID, TABLE_STORE_INSERT,
+    Store, PRIORITY_QUEUE_HANDLER_ID, STATS_META_HANDLER_ID,
 };
 use tidb_sqlescape::SqlArg;
 
@@ -247,13 +247,14 @@ impl Store for ClusterNotifierTableStore {
         session: &mut dyn NotifierSession,
         change: &SchemaChange,
     ) -> Result<(), NotifierError> {
-        let event = serde_json::to_vec(&change.event).map_err(notifier_error)?;
-        cluster_session(session)?
-            .write(
-                TABLE_STORE_INSERT,
-                &[SqlArg::Signed(change.ddl_job_id), SqlArg::Signed(change.sub_job_id), SqlArg::bytes(Some(&event))],
-            )
-            .map(|_| ())
+        let session = cluster_session(session)?;
+        tidb_ddl_notifier::table_store_insert(
+            change.ddl_job_id,
+            change.sub_job_id,
+            &change.event,
+            notifier_error,
+            |sql, args| session.write(sql, args),
+        )
     }
 
     fn update_processed(

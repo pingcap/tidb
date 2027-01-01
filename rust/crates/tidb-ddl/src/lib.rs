@@ -61,6 +61,7 @@ mod job_submitter;
 mod sanity_check;
 mod dead_table_lock;
 mod storage_class_interval_recalc;
+pub mod storage_class_transition;
 pub mod ddl_affinity;
 pub mod ddl_delete_range;
 pub mod ddl_job_scheduler;

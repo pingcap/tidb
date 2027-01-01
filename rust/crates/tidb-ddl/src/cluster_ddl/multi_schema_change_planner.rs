@@ -1307,8 +1307,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let catalog =
-            crate::worker::executor_mview::mview_worker_tests::mock_info_schema(vec![base.clone_like_go(), mlog, mv]);
+        let catalog = tidb_infoschema::mock_info_schema(&[&base, &mlog, &mv]);
         let mut add_column = SubJob::default();
         add_column.type_ = ActionType::ACTION_ADD_COLUMN;
         let mut drop_index = SubJob::default();

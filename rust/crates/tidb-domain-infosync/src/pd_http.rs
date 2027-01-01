@@ -66,13 +66,6 @@ fn is_affinity_group_api_path(request_path: &str) -> bool {
         || request_path.contains(&format!("{AFFINITY_GROUPS}/"))
 }
 
-/// Go `resp.Request.URL.Path` of a request URL.
-fn url_path(url: &str) -> &str {
-    let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let path = without_scheme.find('/').map_or("", |start| &without_scheme[start..]);
-    path.split(['?', '#']).next().unwrap_or_default()
-}
-
 /// Go infosync `pdResponseHandler`: a 200 answer decodes into the result;
 /// outside the affinity group API a 404 or 412 answer is no error and leaves
 /// the result's zero value (placement and the other PD callers rely on
@@ -88,15 +81,17 @@ fn pd_response_handler(
             None => Ok(()),
         };
     }
+    let url = tidb_go_url::parse(&resp.request.url).map_err(|error| tikv_client::Error::StringError(error.to_string()))?;
     tidb_logutil::bg_logger().warn(
         "response not 200",
         &[
             tidb_log::Field::string("method", resp.request.method.as_str()),
-            tidb_log::Field::string("url", resp.request.url.clone()),
+            tidb_log::Field::string("host", String::from_utf8_lossy(&url.host)),
+            tidb_log::Field::string("url", String::from_utf8_lossy(&url.request_uri())),
             tidb_log::Field::uint("http status", resp.status_code),
         ],
     );
-    if !is_affinity_group_api_path(url_path(&resp.request.url))
+    if !is_affinity_group_api_path(&String::from_utf8_lossy(&url.path))
         && (resp.status_code == 404 || resp.status_code == 412)
     {
         return Ok(());
@@ -189,5 +184,21 @@ mod tests {
                 result.unwrap();
             }
         }
+    }
+
+    /// Not a Go test: the warning of an answer other than 200 names the PD
+    /// and the request it got, as Go's.
+    #[test]
+    fn a_failed_answer_is_logged_with_its_host_and_request_uri() {
+        let _serial = tidb_logutil::global_logger_test_guard();
+        let sink = std::sync::Arc::new(tidb_log::MemorySink::default());
+        let config = tidb_log::Config { level: "info".into(), disable_timestamp: true, ..Default::default() };
+        let _restore = tidb_log::replace_globals(tidb_log::init_test_logger(sink.clone(), &config).unwrap().0);
+        pd_response_handler(response(500, "/pd/api/v1/stores?state=up", "busy"), None).unwrap_err();
+        let logs = sink.string();
+        assert!(
+            logs.contains("[\"response not 200\"] [method=POST] [host=pd] [url=\"/pd/api/v1/stores?state=up\"] [\"http status\"=500]"),
+            "{logs}"
+        );
     }
 }

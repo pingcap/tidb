@@ -2,7 +2,7 @@
 //! Go `backfilling.go:addIndexWithLocalIngest` and the local ingest operators.
 use super::*;
 use super::operators::{new_add_index_ingest_pipeline, ScanContext};
-use operator::{AsyncPipeline, Context, OperatorError};
+use tidb_dxf_operator::{AsyncPipeline, Context, OperatorError};
 use tidb_ddl_ingest::backend::{BackendCtx, UnregisterOpt};
 use tidb_ddl_ingest::backend_mgr::{BackendCtxBuilder, create_local_backend};
 
@@ -433,7 +433,7 @@ mod tests {
     fn tuning_a_pipeline_resizes_its_readers_and_writers() {
         let ctx = Arc::new(Context::new());
         let op = |workers| {
-            Arc::new(operator::AsyncOperator::<Task, Task>::new_async_operator_with_transform(
+            Arc::new(tidb_dxf_operator::AsyncOperator::<Task, Task>::new_async_operator_with_transform(
                 Arc::clone(&ctx),
                 "test",
                 workers,

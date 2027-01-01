@@ -2053,9 +2053,7 @@ fn finish_modify_column_without_reorg(
     // the move gave it.
     let new = &target
         .info
-        .columns
-        .iter_deref()
-        .find(|column| column.read().id == new.id)
+        .find_column_by_id(new.id)
         .expect("the modified column is in the table")
         .read()
         .clone_like_go();

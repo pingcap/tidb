@@ -12,6 +12,7 @@ description = "TiDB domain: Go pkg/domain's Domain and the cluster services it o
 test-util = []
 
 [dependencies]
+tidb-extworkload = { path = "../tidb-extworkload" }
 tidb-stats-handle-autoanalyze = { path = "../tidb-stats-handle-autoanalyze" }
 tidb-stats-handle-analyze = { path = "../tidb-stats-handle-analyze" }
 tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }

@@ -1153,7 +1153,7 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     );
     // A partitioned table and a partial index decline it too.
     let mut partitioned = Harness::new(catalog());
-    partitioned.catalog.tables[0].set_is_partitioned(true);
+    crate::plan_builder::test_catalog::set_partitioned(&mut partitioned.catalog.tables[0]);
     assert_eq!(
         build_delete(&partitioned, "DELETE FROM t", false),
         (None, 3)

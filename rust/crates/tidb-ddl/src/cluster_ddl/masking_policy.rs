@@ -341,8 +341,8 @@ fn insert_masking_policy_into_sys_table(
             SqlArg::from(status.as_str()),
             SqlArg::from(policy.masking_type.as_str()),
             SqlArg::from(restrict_on.as_str()),
-            SqlArg::Time(Some(policy.created_at.naive_local())),
-            SqlArg::Time(Some(policy.updated_at.naive_local())),
+            SqlArg::from(policy.created_at),
+            SqlArg::from(policy.updated_at),
             SqlArg::from(policy.created_by.as_str()),
         ],
     )?;
@@ -386,7 +386,7 @@ fn update_masking_policy_in_sys_table(
             SqlArg::from(status.as_str()),
             SqlArg::from(policy.masking_type.as_str()),
             SqlArg::from(restrict_on.as_str()),
-            SqlArg::Time(Some(policy.updated_at.naive_local())),
+            SqlArg::from(policy.updated_at),
             SqlArg::Signed(policy.id),
         ],
     )?;
@@ -538,7 +538,7 @@ pub(super) fn update_masking_policy_table_id(
     const UPDATE_SQL: &str = "UPDATE mysql.tidb_masking_policy \
         SET table_id = %?, updated_at = %? \
         WHERE policy_id = %?";
-    let now = chrono::Utc::now().naive_utc();
+    let now = chrono::Utc::now();
     for policy in policies {
         mock_masking_policy_update_error().map_err(DdlPlanError::from_mysql_error)?;
         execute(
@@ -547,7 +547,7 @@ pub(super) fn update_masking_policy_table_id(
             "update-masking-policy-table-id",
             &[
                 SqlArg::Signed(new_table_id),
-                SqlArg::Time(Some(now)),
+                SqlArg::from(now),
                 SqlArg::Signed(policy.id),
             ],
         )
@@ -617,7 +617,7 @@ fn update_masking_policy_names_in_sys_table(
             SqlArg::from(policy.db_name.original()),
             SqlArg::from(policy.table_name.original()),
             SqlArg::from(policy.expression.as_str()),
-            SqlArg::Time(Some(policy.updated_at.naive_local())),
+            SqlArg::from(policy.updated_at),
             SqlArg::Signed(policy.id),
         ],
     )?;

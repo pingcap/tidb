@@ -61,6 +61,31 @@ pub fn must_get_store_bootstrap_version(store: &dyn Storage) -> Result<i64, Stri
     Ok(ver)
 }
 
+/// Go `waitSystemBootVersion`: user keyspace startup waits for the SYSTEM
+/// keyspace to finish bootstrapping. On exhaustion `NOT_BOOTSTRAPPED` is
+/// returned, for the caller to reject.
+pub fn wait_system_boot_version(store: &dyn Storage, sleep: impl Fn(Duration)) -> Result<i64, String> {
+    const MAX_RETRY_COUNT: isize = 360;
+    let mut backoffer = tidb_backoff::new_exponential(1_000_000_000, 2.0, 5_000_000_000);
+    let mut ver = NOT_BOOTSTRAPPED;
+    // total backoff time is around sum(1, 2, 4, 5...) ~= 30 minutes
+    let start = std::time::Instant::now();
+    for i in 0..MAX_RETRY_COUNT {
+        ver = must_get_store_bootstrap_version(store)?;
+        if ver != NOT_BOOTSTRAPPED {
+            break;
+        }
+        if (i + 1) % 5 == 0 {
+            tidb_logutil::bg_logger().info(
+                "waiting for the SYSTEM keyspace bootstrap to complete",
+                &[tidb_log::Field::duration("total-waited", start.elapsed())],
+            );
+        }
+        sleep(Duration::from_nanos(backoffer.backoff(i) as u64));
+    }
+    Ok(ver)
+}
+
 /// Go `finishBootstrap`.
 pub fn finish_bootstrap(store: &dyn Storage) -> UpgradeResult {
     crate::bootstrap::mutate_meta_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {

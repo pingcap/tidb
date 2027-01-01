@@ -421,7 +421,7 @@ pub(super) static ENTRIES: [SysVarDef; 39] = [
         name: "tidb_allow_function_for_expression_index",
         global_config_name: "",
         scope: 0,
-        value: "json_array, json_array_append, json_array_insert, json_contains, json_contains_path, json_depth, json_extract, json_insert, json_keys, json_length, json_merge_patch, json_merge_preserve, json_object, json_pretty, json_quote, json_remove, json_replace, json_schema_valid, json_search, json_set, json_storage_size, json_type, json_unquote, json_valid, lower, md5, reverse, tidb_shard, upper, vitess_hash",
+        value: crate::varsutil::GA_FUNCTION_4_EXPRESSION_INDEX,
         var_type: TypeFlag::Str,
         read_only: true,
         allow_auto_value: false,

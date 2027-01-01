@@ -614,6 +614,21 @@ fn user_identity_string(user: &tidb_ast::UserSpec) -> String {
     format!("{}@{}", user.user, user.host)
 }
 
+/// Go `convertColumnInfosToOutputSchemasAndNames`: a memory table's columns.
+fn convert_column_infos_to_output_schemas_and_names(columns: Vec<(String, FieldType)>) -> PlanSchema {
+    let (cols, output_names) = columns
+        .into_iter()
+        .map(|(name, field_type)| {
+            let name = FieldName::new(FieldNameMetadata {
+                column: IdentifierMetadata::new(&name),
+                ..FieldNameMetadata::default()
+            });
+            (Column::new(0, field_type), name)
+        })
+        .unzip();
+    (Schema::new(cols), output_names)
+}
+
 /// Go `convert2OutputSchemasAndNames(names, ftypes, flags)`: VARCHAR unless
 /// a type is given, with the type's default length, decimal and charset.
 #[must_use]
@@ -982,6 +997,12 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> Plan
             ("Affinity_region_count", LongLong),
             ("Balance_policy", Varchar),
         ]),
+        T::StorageClassTransitions => {
+            use tidb_infoschema::infoschema_meta::{table_schema, TABLE_STORAGE_CLASS_TRANSITIONS};
+            convert_column_infos_to_output_schemas_and_names(
+                table_schema(TABLE_STORAGE_CLASS_TRANSITIONS).unwrap_or_default(),
+            )
+        }
         T::MaskingPolicies => untyped(&[
             "Policy_name",
             "Column_name",

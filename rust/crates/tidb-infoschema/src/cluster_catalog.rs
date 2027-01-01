@@ -244,12 +244,6 @@ pub fn with_meta_reader<S: MetaSnapshot + ?Sized, R>(
     read(&reader).map_err(|error| reader_error(&reader, error))
 }
 
-/// Reads the cluster schema version alone (Go `m.GetSchemaVersion`).
-pub fn get_schema_version<S: MetaSnapshot + ?Sized>(snapshot: &mut S) -> Result<i64, ClusterCatalogError> {
-    let reader = meta_reader(snapshot);
-    reader.get_schema_version().map_err(|error| reader_error(&reader, error))
-}
-
 /// Go `Domain.loadInfoSchema`'s full load through `meta.NewReader`: the
 /// schema version, `ListPolicies`, `ListResourceGroups` and every database
 /// with its tables ([`fetch_all_schemas_with_tables`]), built into one schema

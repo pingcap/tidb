@@ -136,34 +136,34 @@ impl<'sql> Parser<'sql> {
             if self.is_kw(kw::TERMINATED) {
                 self.advance();
                 self.expect_kw(kw::BY)?;
-                fields.terminated = Some(self.parse_load_string_value()?);
+                fields.terminated = Some(self.parse_field_terminator()?);
             } else if self.is_kw(kw::OPTIONALLY) && self.is_kw_at(1, kw::ENCLOSED) && self.is_kw_at(2, kw::BY) {
                 // One token to Go's scanner.
                 self.advance();
                 self.advance();
                 self.advance();
-                let value = self.parse_load_string_value()?;
+                let value = self.parse_field_terminator()?;
                 self.validate_load_field_separator(&value)?;
                 fields.enclosed = Some(value);
                 fields.optionally_enclosed = true;
             } else if self.is_kw(kw::ENCLOSED) {
                 self.advance();
                 self.expect_kw(kw::BY)?;
-                let value = self.parse_load_string_value()?;
+                let value = self.parse_field_terminator()?;
                 self.validate_load_field_separator(&value)?;
                 fields.enclosed = Some(value);
                 fields.optionally_enclosed = false;
             } else if self.is_kw(kw::ESCAPED) {
                 self.advance();
                 self.expect_kw(kw::BY)?;
-                let value = self.parse_load_string_value()?;
+                let value = self.parse_field_terminator()?;
                 self.validate_load_field_separator(&value)?;
                 fields.escaped = Some(value);
             } else if self.is_kw(kw::DEFINED) {
                 self.advance();
                 self.expect_kw(kw::NULL)?;
                 self.expect_kw(kw::BY)?;
-                fields.defined_null_by = Some(self.parse_load_string_value()?);
+                fields.defined_null_by = Some(self.parse_field_terminator()?);
                 // Not the start of `OPTIONALLY ENCLOSED BY`.
                 fields.null_optionally_enclosed =
                     self.is_kw(kw::OPTIONALLY) && !self.is_kw_at(2, kw::BY);
@@ -185,12 +185,12 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::STARTING) {
             self.advance();
             self.expect_kw(kw::BY)?;
-            lines.starting = Some(self.parse_load_string_value()?);
+            lines.starting = Some(self.parse_field_terminator()?);
         }
         if self.is_kw(kw::TERMINATED) {
             self.advance();
             self.expect_kw(kw::BY)?;
-            lines.terminated = Some(self.parse_load_string_value()?);
+            lines.terminated = Some(self.parse_field_terminator()?);
         }
         Ok(lines)
     }
@@ -245,9 +245,9 @@ impl<'sql> Parser<'sql> {
         Ok(LoadDataOption { name, value })
     }
 
-    /// Go's `parseStringValue`: a regular quoted string, hexadecimal, or bit
+    /// Go `FieldTerminator` (`parser.y`): a regular quoted string, hexadecimal, or bit
     /// literal becomes the delimiter's string value before AST restore.
-    fn parse_load_string_value(&mut self) -> PResult<String> {
+    fn parse_field_terminator(&mut self) -> PResult<String> {
         match self.peek().kind {
             TokenKind::Str => Ok(self.bumped_string()),
             TokenKind::HexLit | TokenKind::BitLit => Ok(self.bumped_binary_string()),

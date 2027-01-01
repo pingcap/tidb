@@ -761,7 +761,7 @@ impl FKCheckExec {
         let index = self
             .plan
             .lookup_index
-            .and_then(|id| tbl.indexes().iter().find(|index| index.read().id == id));
+            .and_then(|id| tbl.index_by_id(id));
         match index {
             // The prefix of a clustered primary key is a record key prefix.
             Some(index) if !(index.read().primary && !tbl.common_handle_offsets().is_empty()) => {
@@ -932,9 +932,7 @@ impl FKCascadeExec {
             .collect::<Result<_, _>>()?;
         let fk_idx = plan.lookup_index.and_then(|id| {
             child
-                .indexes()
-                .iter()
-                .find(|index| index.read().id == id)
+                .index_by_id(id)
                 .map(|index| index.read().name.original().to_owned())
         });
         Ok(Self {

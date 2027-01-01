@@ -392,38 +392,23 @@ impl<S: StoreClient> Drop for SessionManager<S> {
     }
 }
 
-/// Go `getOrCreateStore`: SYSTEM is retained outside individual runtimes.
+/// What opens another keyspace's store and runtime.
 struct StoreFactory {
     config: tidb_domain_core::node_config::NodeConfig,
     current_keyspace: String,
     instance_vars: tidb_domain::global_sysvars::GlobalSysvars,
-    system: Mutex<Option<tidb_kv::driver::tikv_store::TikvStore>>,
 }
 impl StoreFactory {
-    /// Go `getOrCreateStore`.
+    /// Go `getOrCreateStore`: the SYSTEM store is managed outside the runtimes.
     fn get_or_create_store(
         &self,
         ctx: &tidb_gocontext::Context,
         target: &str,
     ) -> Result<tidb_kv::driver::tikv_store::TikvStore, String> {
-        let open = || {
-            tidb_store::init_storage_with_context(
-                ctx,
-                &self.config.pd_endpoints,
-                &self.config.cluster_security,
-                target,
-            )
-        };
-        if target != "SYSTEM" {
-            return open();
+        if target == tidb_keyspace::SYSTEM {
+            return tidb_store::get_system_storage().ok_or_else(|| "the SYSTEM keyspace's store is not open".to_owned());
         }
-        let mut system = self.system.lock().unwrap();
-        if let Some(store) = system.as_ref() {
-            return Ok(store.clone());
-        }
-        let store = open()?;
-        *system = Some(store.clone());
-        Ok(store)
+        tidb_store::init_storage_with_context(ctx, &self.config.pd_endpoints, &self.config.cluster_security, target)
     }
     /// Go `Manager.createSessionManager` opens the target's native resources.
     fn create(
@@ -483,16 +468,6 @@ impl StoreFactory {
         })
     }
 }
-impl Drop for StoreFactory {
-    /// Go `store.CloseAll` releases the retained SYSTEM store at shutdown.
-    fn drop(&mut self) {
-        if let Some(store) = self.system.get_mut().unwrap().take() {
-            let native = store.store().clone();
-            let _ = store.block_on(native.close());
-        }
-    }
-}
-
 /// Go `Domain.Init` / `getCrossKSSessionFactory` for production TiKV.
 pub fn install_cross_ks_runtime_factory(
     domain: &Arc<tidb_domain_core::domain::Domain>,
@@ -502,7 +477,6 @@ pub fn install_cross_ks_runtime_factory(
         config: config.clone(),
         current_keyspace: domain.store_keyspace().to_owned(),
         instance_vars: domain.global_vars.clone(),
-        system: Mutex::new(None),
     });
     domain.install_cross_ks_factory(Arc::new(move |ctx, target| stores.create(ctx, target)))
 }
@@ -534,8 +508,7 @@ mod live_tests {
             config,
             current_keyspace: "SYSTEM".into(),
             instance_vars: tidb_domain::global_sysvars::GlobalSysvars::new(),
-            system: Mutex::new(None),
-        };
+            };
         let observer =
             tidb_pd_client::EtcdClient::connect([endpoint.as_str()], Duration::from_secs(5))
                 .unwrap();

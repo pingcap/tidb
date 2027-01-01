@@ -20,7 +20,7 @@ use chrono::{Local, TimeZone, Utc};
 use tidb_proto::resource_manager as rmpb;
 use tidb_sqlescape::SqlArg;
 
-use crate::record::{gen_batch_delete_watch_by_id_stmt, gen_runaway_queries_stmt, null_time, time_arg};
+use crate::record::{gen_batch_delete_watch_by_id_stmt, gen_runaway_queries_stmt, null_time};
 use crate::*;
 
 mod checker_test;
@@ -124,7 +124,7 @@ fn record_statements_follow_gos_text() {
     );
     assert_eq!(watch.get_action_string(), "SwitchGroup(rg2)");
     assert_eq!(watch.get_record_key(), "rg1/sd");
-    assert!(matches!(time_arg(null_time().naive_utc()), SqlArg::Time(None)));
+    assert!(matches!(SqlArg::from(null_time()), SqlArg::Time(None)));
 }
 
 /// Go `checkThresholds`: `return(true)` makes each response's processed keys

@@ -1710,23 +1710,13 @@ pub(crate) fn refresh_materialized_view_complete_out_of_place_cutover_job(
 
 /// Go master `pkg/ddl/mview_worker_test.go`'s cutover involving-schema test.
 #[cfg(test)]
-pub(crate) mod mview_worker_tests {
+mod mview_worker_tests {
     use tidb_model::table::{MaterializedViewBaseInfo, MaterializedViewInfo, MaterializedViewLogInfo, MaterializedViewShadowInfo};
+    use tidb_infoschema::mock_info_schema;
     use tidb_model::{GoShared, SchemaState, TableInfo};
 
-    /// Go `infoschema.MockInfoSchema(tables)`: the tables, public, in `test`.
-    pub(crate) fn mock_info_schema(tables: Vec<TableInfo>) -> super::SessionExtendedInfoSchema {
-        let mut db = tidb_model::db::DBInfo { id: 1, name: tidb_ast::CiString::new("test"), state: SchemaState::PUBLIC, ..Default::default() };
-        for mut table in tables {
-            table.state = SchemaState::PUBLIC;
-            table.db_id = 1;
-            db.deprecated_tables.push_go(table);
-        }
-        super::SessionExtendedInfoSchema::init_with_db_infos(vec![GoShared::new(db)], Vec::new(), Vec::new(), 1)
-    }
-
     fn table(id: i64, name: &str) -> TableInfo {
-        TableInfo { id, name: tidb_ast::CiString::new(name), ..Default::default() }
+        TableInfo { id, name: tidb_ast::CiString::new(name), state: SchemaState::PUBLIC, ..Default::default() }
     }
 
     fn tables_of(involving: &[tidb_model::InvolvingSchemaInfo]) -> Vec<String> {
@@ -1752,7 +1742,7 @@ pub(crate) mod mview_worker_tests {
         let mut shadow = table(4, "__mv_shadow");
         shadow.materialized_view_shadow = Some(GoShared::new(MaterializedViewShadowInfo { source_mview_id: 3, ..Default::default() }));
         let build = |tables: Vec<TableInfo>| {
-            tables_of(&super::build_mview_refresh_out_of_place_cutover_involving_schema_info(&mock_info_schema(tables), "test", 3, 4).unwrap())
+            tables_of(&super::build_mview_refresh_out_of_place_cutover_involving_schema_info(&mock_info_schema(&tables.iter().collect::<Vec<_>>()), "test", 3, 4).unwrap())
         };
         assert_eq!(build(vec![base.clone(), mlog.clone(), old_mview.clone(), shadow.clone()]), vec!["mv", "base", "__mv_shadow", "$mlog$base"]);
 
@@ -1804,7 +1794,7 @@ pub(crate) mod mview_worker_tests {
         mlog.materialized_view_log.as_ref().unwrap().write().dependent_mview_ids = vec![3].into();
         // Go's MockInfoSchema shares the table pointers its test mutates;
         // here each state is a fresh schema of the same tables.
-        let is = |tables: &[&TableInfo]| mock_info_schema(tables.iter().map(|t| (*t).clone_like_go()).collect());
+        let is = mock_info_schema;
         let build = |is: &super::SessionExtendedInfoSchema, info: &TableInfo| build_drop_table_involving_schema_info(is, "test", info);
 
         let involving = build(&is(&[&base1, &base2, &mv, &mlog]), &mv).unwrap();

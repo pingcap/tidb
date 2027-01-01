@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }

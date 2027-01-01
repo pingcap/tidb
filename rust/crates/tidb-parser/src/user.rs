@@ -201,7 +201,7 @@ impl<'sql> Parser<'sql> {
                     )?))
                 } else if self.is_kw(kw::AS) {
                     self.advance();
-                    Some(CreateUserCredential::As(self.parse_auth_hash()?))
+                    Some(CreateUserCredential::As(self.parse_hash_string()?))
                 } else {
                     None
                 };
@@ -213,7 +213,7 @@ impl<'sql> Parser<'sql> {
                     Some(CreateUserAuth::With {
                         plugin: "mysql_native_password".to_string(),
                         credential: Some(CreateUserCredential::As(
-                            self.parse_auth_hash()?,
+                            self.parse_hash_string()?,
                         )),
                     })
                 } else {
@@ -345,7 +345,8 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    fn parse_auth_hash(&mut self) -> PResult<String> {
+    /// Go `HashString` (`parser.y`).
+    fn parse_hash_string(&mut self) -> PResult<String> {
         let token = self.peek().clone();
         match token.kind {
             TokenKind::Str => {

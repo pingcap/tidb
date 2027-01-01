@@ -23,7 +23,8 @@ use tidb_planner::common_plans::MViewDeltaMerge;
 use tidb_planner::mview::{AggKind, BuildOptions};
 use tidb_sessionctx::explain_format::ExplainFormat;
 
-use super::planner_mview_tests::{base_and_mlog, col_at, index, mk_col, mock_info_schema, mview_table, mview_test_context};
+use super::planner_mview_tests::{base_and_mlog, col_at, index, mk_col, mview_table, mview_test_context};
+use tidb_infoschema::mock_info_schema;
 
 /// Go `mviewRefreshTestContext`'s mock transaction start TS, which bounds
 /// the retained mlog window when no transaction manager provides one.

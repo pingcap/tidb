@@ -52,9 +52,7 @@ impl SamplingSchema {
             .map(|column| column.read().id);
         let column_info = |id: i64| {
             table
-                .columns
-                .iter_deref()
-                .find(|column| column.read().id == id)
+                .find_column_by_id(id)
                 .ok_or_else(|| AnalyzeError::unsupported("handle column is missing".to_owned()))
         };
         let mut columns = plan

@@ -89,9 +89,7 @@ impl ForeignKeyCatalog for CatalogForeignKeys<'_> {
         table.foreign_key_lookup_index(columns).map(|index| {
             index.map(|id| {
                 let found = table
-                    .indexes()
-                    .iter()
-                    .find(|index| index.read().id == id)
+                    .index_by_id(id)
                     .unwrap();
                 (id, found.read().name.original().to_owned())
             })

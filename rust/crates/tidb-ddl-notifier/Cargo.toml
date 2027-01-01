@@ -21,6 +21,7 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-model = { path = "../tidb-model" }
 tidb-owner = { path = "../tidb-owner" }
 tidb-log = { path = "../tidb-log" }
+tidb-sqlescape = { path = "../tidb-sqlescape" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

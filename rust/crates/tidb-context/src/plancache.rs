@@ -44,6 +44,18 @@ struct TrackerState {
     always_warn_skip_cache: bool,
 }
 
+impl PlanCacheType {
+    /// The warning of a statement that cannot use this cache.
+    #[must_use]
+    pub fn skip_message(self, reason: &str) -> String {
+        match self {
+            Self::DefaultNoCache => "unknown cache type".to_owned(),
+            Self::SessionPrepared => format!("skip prepared plan-cache: {reason}"),
+            Self::SessionNonPrepared => format!("skip non-prepared plan-cache: {reason}"),
+        }
+    }
+}
+
 /// Thread-safe plan-cache decision tracker (Go `PlanCacheTracker`).
 pub struct PlanCacheTracker {
     state: Mutex<TrackerState>,
@@ -88,25 +100,11 @@ impl PlanCacheTracker {
 
     fn warn_skip_locked(&self, state: &mut TrackerState, reason: &str) {
         state.plan_cache_unqualified = reason.to_string();
-        match state.cache_type {
-            PlanCacheType::DefaultNoCache => {
-                self.warn_handler
-                    .append_warning(WarnErr::from("unknown cache type"));
-            }
-            PlanCacheType::SessionPrepared => {
-                self.warn_handler.append_warning(WarnErr::Message(format!(
-                    "skip prepared plan-cache: {reason}"
-                )));
-            }
-            PlanCacheType::SessionNonPrepared => {
-                if state.always_warn_skip_cache {
-                    // The source uses the literal to avoid an import cycle on
-                    // types.ExplainFormatPlanCache.
-                    self.warn_handler.append_warning(WarnErr::Message(format!(
-                        "skip non-prepared plan-cache: {reason}"
-                    )));
-                }
-            }
+        // A non-prepared statement's reason shows only under EXPLAIN FORMAT =
+        // 'plan_cache', which the source spells as a literal to avoid an
+        // import cycle on types.ExplainFormatPlanCache.
+        if state.cache_type != PlanCacheType::SessionNonPrepared || state.always_warn_skip_cache {
+            self.warn_handler.append_warning(WarnErr::Message(state.cache_type.skip_message(reason)));
         }
     }
 

@@ -42,7 +42,16 @@ fn plan_matches_go_capture() {
     let ctx = tidb_gocontext::Context::background();
     let mut checked = 0;
     for line in lines {
-        let rec: Value = serde_json::from_str(line).unwrap();
+        let mut rec: Value = serde_json::from_str(line).unwrap();
+        // The capture is Classic's; Go `getDefMaxEngineSize` gives NextGen
+        // `config.DefaultBatchSize`, and `initOptions` reads
+        // `tidb_max_dist_task_nodes` on Classic alone.
+        if tidb_config_kerneltype::is_next_gen() && rec["plan"].is_object() {
+            if rec["plan"]["MaxEngineSize"] == 500_i64 << 30 {
+                rec["plan"]["MaxEngineSize"] = (100_i64 << 30).into();
+            }
+            rec["plan"]["MaxNodeCnt"] = 0.into();
+        }
         for f in rec["files"].as_array().unwrap() {
             let data = hex::decode(f["data"].as_str().unwrap()).unwrap();
             std::fs::write(dir.path().join(f["name"].as_str().unwrap()), data).unwrap();

@@ -257,9 +257,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
             let table = table.read();
             if item.is_index
                 && !table
-                    .indices
-                    .iter_deref()
-                    .any(|index| index.read().id == item.id)
+                    .find_index_by_id(item.id).is_some()
             {
                 continue;
             }

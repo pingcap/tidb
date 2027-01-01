@@ -543,10 +543,8 @@ impl MaskingExec<'_> {
     ) -> Result<crate::JobWrapper, MysqlError> {
         let (schema, table, mut policy) = self.masking_policy_to_change(alter, name, "ALTER MASKING POLICY")?;
         let column = table
-            .columns
-            .iter_deref()
+            .find_column_by_id(policy.column_id)
             .map(|column| column.read().clone_like_go())
-            .find(|column| column.id == policy.column_id)
             .ok_or_else(|| {
                 MysqlError::from_terror(
                     &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[

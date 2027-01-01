@@ -351,6 +351,7 @@ pub(crate) fn bootstrapped() -> MetaStore {
         "tidb_mdl_info",
         "gc_delete_range",
         "tidb_masking_policy",
+        tidb_metadef::system_tables_def::TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME,
     ] {
         let system_table = tidb_metadef::DDL_TABLE_VERSION_TABLES
             .iter()

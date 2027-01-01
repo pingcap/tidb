@@ -479,6 +479,12 @@ impl Session {
         {
             tidb_domain_infosync::check_affinity_table_group_supported()?;
         }
+        // A value its validation refuses is reported by the store below.
+        if is_global && name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_TTL_JOB_ENABLE) {
+            if let Some(Ok(enable)) = tidb_variable::sysvar::get_sys_var(name).map(|def| def.validate(&value)) {
+                update_external_workload_ttl_job_enable(tidb_vardef::option_values::tidb_opt_on(&enable))?;
+            }
+        }
         if is_global {
             if let Some(domain) = self.domain_handle() {
                 return self.set_global_sys_var(&domain, name, value);
@@ -487,7 +493,9 @@ impl Session {
         let result = if is_global {
             self.vars.set_global_sys_var(name, value)
         } else {
-            self.vars.set_instance_sys_var(name, value)
+            self.vars.set_instance_sys_var(name, value.clone()).inspect(|()| {
+                log_set_var("set instance var", self.connection_id(), name, &value);
+            })
         };
         self.take_var_warnings();
         result.map_err(var_error)?;
@@ -511,16 +519,12 @@ impl Session {
         name: &str,
         value: String,
     ) -> Result<(), DriverError> {
+        let set_value = value.clone();
         let initial = domain.global_vars.overrides();
         // The hooks are the node's, as Go's registry is process-wide.
         let scratch = crate::GlobalSysvars::from_cluster_rows(initial.clone())
             .sharing_set_global_hooks(&domain.global_vars);
         let live = self.swap_globals(Some(std::sync::Arc::new(scratch.clone())));
-        let shown = if name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI {
-            tidb_ast::redact_url(&value)
-        } else {
-            value.clone()
-        };
         // The value stored, not what a read reports for it: an LDAP bind
         // password reads back masked, and a value a `Validation` let through
         // outside the variable's range reads back clamped. An INSTANCE-only
@@ -543,14 +547,10 @@ impl Session {
         }
         domain.global_vars.publish_instance_changes_from(&scratch);
         domain.notify_update_sys_var_cache(true);
-        tidb_logutil::bg_logger().info(
-            "set global var",
-            &[
-                tidb_log::Field::uint("conn", self.connection_id()),
-                tidb_log::Field::string("name", name),
-                tidb_log::Field::string("val", shown),
-            ],
-        );
+        log_set_var("set global var", self.connection_id(), name, &set_value);
+        if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_GC_LIFETIME) {
+            notify_external_workload_gc_life_time(&domain.global_vars, &set_value);
+        }
         Ok(())
     }
 
@@ -1159,4 +1159,72 @@ fn changed_globals(
         .map_or_else(|| name.to_ascii_lowercase(), |def| def.name.to_owned());
     changed.push((canonical, stored));
     changed
+}
+
+/// Go `SetExecutor.setSysVariable`'s log of a GLOBAL or INSTANCE variable.
+fn log_set_var(message: &str, connection_id: u64, name: &str, value: &str) {
+    tidb_logutil::bg_logger().info(
+        message,
+        &[
+            tidb_log::Field::uint("conn", connection_id),
+            tidb_log::Field::string("name", name),
+            tidb_log::Field::string("val", redact_sys_var_value(name, value)),
+        ],
+    );
+}
+
+/// Go `redactSysVarValue`, without the embedding API keys: their variables
+/// are not ported.
+fn redact_sys_var_value(name: &str, value: &str) -> String {
+    if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI) {
+        tidb_ast::redact_url(value)
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Go `Domain.updateExternalWorkloadTTLJobEnable`.
+fn update_external_workload_ttl_job_enable(enable: bool) -> Result<(), DriverError> {
+    match tidb_extworkload::get_manager_from_store() {
+        Some(manager) if tidb_extworkload::is_master(Some(manager.as_ref())) => manager
+            .update_ttl_job_enable(enable)
+            .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))),
+        _ => Ok(()),
+    }
+}
+
+/// Go `notifyExternalWorkloadGCLifeTime`.
+fn notify_external_workload_gc_life_time(globals: &crate::GlobalSysvars, set_value: &str) {
+    const NAME: &str = tidb_vardef::tidb_vars::TIDB_GC_LIFETIME;
+    let Some(manager) = tidb_extworkload::get_manager_from_store() else {
+        return;
+    };
+    if !tikv_client::pd_keyspace::is_keyspace_using_keyspace_level_gc(Some(manager.meta())) {
+        return;
+    }
+    let warn = |message: &str, value: &str, error: String| {
+        tidb_logutil::bg_logger().warn(
+            message,
+            &[
+                tidb_log::Field::string("name", NAME),
+                tidb_log::Field::string("val", value),
+                tidb_logutil::zap_error(error),
+            ],
+        );
+    };
+    let value = match globals.get(NAME) {
+        Ok(value) => value,
+        Err(error) => {
+            return warn("failed to load effective external workload GC life time", set_value, format!("{error:?}"))
+        }
+    };
+    let life_time = match tidb_config_configtypes::parse_duration(&value) {
+        Ok(life_time) => std::time::Duration::from_nanos(life_time.max(0) as u64),
+        Err(error) => {
+            return warn("failed to parse effective external workload GC life time", &value, error.to_string())
+        }
+    };
+    if let Err(error) = manager.update_gc_life_time(life_time) {
+        warn("failed to update external workload GC life time", &value, error.to_string());
+    }
 }

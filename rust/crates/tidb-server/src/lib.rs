@@ -168,6 +168,9 @@ pub fn run_configured_node(config: NodeConfig) -> Result<(), RunConfiguredNodeEr
     tidb_traceevent::register_with_client_go();
     crate::install_process_globals(&config);
     setup_log()?;
+    // Go `main`: `terror.MustNil(memory.InitMemoryHook())`.
+    tidb_memory::init_memory_hook()
+        .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error.to_string())))?;
     setup_extensions()?;
     // Go `main`: the RU formulas compile once, after standby activation and
     // before any statement runs.

@@ -14,8 +14,28 @@
 
 //! Go `notifier/store.go`: the statements of `tableStore`.
 
-/// Go `tableStore.Insert`'s statement over the bootstrapped notifier table:
-/// its arguments are the job id, the sub-job id and the event's JSON.
-pub const TABLE_STORE_INSERT: &str = "INSERT INTO mysql.tidb_ddl_notifier \
+use tidb_sqlescape::SqlArg;
+
+use crate::SchemaChangeEvent;
+
+/// Go `tableStore.Insert`: `execute` runs the statement over the bootstrapped
+/// notifier table in the publisher's transaction.
+///
+/// # Errors
+///
+/// The event does not encode (through `encode_error`), or `execute`'s error.
+pub fn table_store_insert<T, E>(
+    ddl_job_id: i64,
+    sub_job_id: i64,
+    event: &SchemaChangeEvent,
+    encode_error: impl FnOnce(serde_json::Error) -> E,
+    execute: impl FnOnce(&str, &[SqlArg<'_>]) -> Result<T, E>,
+) -> Result<(), E> {
+    let event = serde_json::to_vec(event).map_err(encode_error)?;
+    let args = [SqlArg::Signed(ddl_job_id), SqlArg::Signed(sub_job_id), SqlArg::bytes(Some(&event))];
+    execute(TABLE_STORE_INSERT, &args).map(drop)
+}
+
+const TABLE_STORE_INSERT: &str = "INSERT INTO mysql.tidb_ddl_notifier \
      (ddl_job_id, sub_job_id, schema_change, processed_by_flag) \
      VALUES (%?, %?, %?, 0)";

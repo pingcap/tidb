@@ -165,7 +165,7 @@ impl<S: StoreClient> DeadTableLockCleaner<S> {
         )
         .map_err(|error| error.to_string())?;
         let result = self.wait_job(job_id, &done);
-        self.ddl_job_done_ch_map.delete(job_id);
+        self.ddl_job_done_ch_map.delete(&job_id);
         result
     }
 

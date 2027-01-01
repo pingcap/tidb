@@ -20,9 +20,12 @@ use tidb_resourcemanager_pool_workerpool::{TaskMayPanic, Worker};
 
 use crate::{SimpleDataChannel, WithSink, WithSource};
 
+/// Go's `%T`: the type under its package, which is the end of the crate's name.
 pub(crate) fn display_type_name<T>() -> String {
-    let components = std::any::type_name::<T>().split("::").collect::<Vec<_>>();
-    components[components.len().saturating_sub(2)..].join(".")
+    let name = std::any::type_name::<T>();
+    let Some((path, type_name)) = name.rsplit_once("::") else { return name.to_owned() };
+    let crate_name = path.split("::").next().unwrap_or(path);
+    format!("{}.{type_name}", crate_name.rsplit('_').next().unwrap_or(crate_name))
 }
 
 /// Error returned by a Go `Operator` method: Go's `error`, which keeps the

@@ -185,7 +185,7 @@ dead	tidb-ast::restore_body	5	a shorthand of tests over live code
 dead	tidb-ast::restore_field_list	5	a shorthand of tests over live code
 dead	tidb-ast::restore_with_mode	5	a shorthand of tests over live code
 dead	tidb-ast::try_restore_bytes	4	a shorthand of tests over live code
-dead	tidb-bindinfo::no_db_digests	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+dead	tidb-bindinfo::no_db_digests	5	Go's server does not reach it either
 dead	tidb-br::ConstantBackoff	1	Go's utils.ConstantBackoff, which br's command uses and this server does not
 dead	tidb-br::ServerInfo	1	Go's version.ServerInfo, which Lightning and Dumpling read
 dead	tidb-br::default	5	called through its trait
@@ -208,7 +208,7 @@ dead	tidb-context::with_handler	8	a shorthand of tests over live code
 dead	tidb-copr::calculate_paging_retry	11	a shorthand of tests over live code
 dead	tidb-copr::from_events	6	test support
 dead	tidb-copr::push_result_with_runtime	13	test support
-dead	tidb-cpuprofile::threads_labelled	12	a library port: only its tests and unported callers use it
+dead	tidb-cpuprofile::threads_labelled	12	Go's server does not reach it either
 dead	tidb-datatype::elements_mut	21	test support
 dead	tidb-datatype::from_opaque	11	a shorthand of tests over live code
 dead	tidb-datatype::message_bytes	6	a shorthand of tests over live code
@@ -224,12 +224,12 @@ dead	tidb-distsql::set_connection	5	test support
 dead	tidb-distsql::set_data	4	test support
 dead	tidb-distsql::set_request_type	4	test support
 dead	tidb-distsql::with_result_metadata	4	a shorthand of tests over live code
+dead	tidb-domain-infosync::with_tikv_store	7	test support: Go's tests write this MockTiFlash as a literal
 dead	tidb-domain::slow_log_threshold	11	called through its trait
 dead	tidb-dxf-example::Annotated	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-dxf-example::SubtaskMeta	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-dxf-example::TaskExecutorImpl	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-dxf-example::TaskMeta	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
-dead	tidb-dxf-operator::AsyncOperator	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-dxf-operator::TransformWorker	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-dxf-operator::stringTask	1	support for tests: Go's stringTask
 dead	tidb-dxf-scheduler::LegacyCleanerAdapter	1	Go's adapter for task types registered through the old API; no task type here or in Go's server uses it
@@ -249,12 +249,10 @@ dead	tidb-filter::FilterError	1	a whole Go package ported ahead of the program t
 dead	tidb-filter::NodeEndRule	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-filter::RuleKind	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-gcworker::set_txn_safe_point_sync_wait_time	6	test support
-dead	tidb-generic::new	5	a library port: only its tests and unported callers use it
-dead	tidb-go-semver::bump_minor	6	a library port: only its tests and unported callers use it
-dead	tidb-go-semver::bump_patch	5	a library port: only its tests and unported callers use it
-dead	tidb-go-url::request_uri	16	a library port: only its tests and unported callers use it
+dead	tidb-go-semver::bump_minor	6	Go's server does not reach it either
+dead	tidb-go-semver::bump_patch	5	Go's server does not reach it either
 dead	tidb-go-zoneinfo::ParsedClock	1	Go's time.Parse, whose tests check the format it shares with Format
-dead	tidb-go-zoneinfo::parse_clock	13	a library port: only its tests and unported callers use it
+dead	tidb-go-zoneinfo::parse_clock	13	Go's server does not reach it either
 dead	tidb-goruntime::Barrier	1	support for tests: the standard library's barrier on goroutines
 dead	tidb-goruntime::BarrierWaitResult	1	support for tests: the barrier of the standard library on goroutines
 dead	tidb-goruntime::reserve_worker_for_netpoll	7	a shorthand of tests over live code
@@ -267,11 +265,11 @@ dead	tidb-hack::SwissMapWrap	1	Go's hack.SwissMapWrap, over Go's own map layout
 dead	tidb-infoschema-issyncer::upsert_replacing	13	test support
 dead	tidb-infoschema::register_kv	5	a shorthand of tests over live code
 dead	tidb-infoschema::sequence_in	6	a shorthand of tests over live code
-dead	tidb-ingestor-globalsort-orphandata::with_store_factory	4	a library port: only its tests and unported callers use it
+dead	tidb-ingestor-globalsort-orphandata::with_store_factory	4	Go's server does not reach it either
 dead	tidb-ingestor-ingestctrl::LifeTime	1	Go's GC life time manager of Lightning's checksum
 dead	tidb-ingestor-ingestctrl::next_duplicate_pair	12	a shorthand of tests over live code
-dead	tidb-jemalloc::process_instructions	12	a library port: only its tests and unported callers use it
-dead	tidb-jemalloc::trace_sites	6	a library port: only its tests and unported callers use it
+dead	tidb-jemalloc::process_instructions	12	Go's server does not reach it either
+dead	tidb-jemalloc::trace_sites	6	Go's server does not reach it either
 dead	tidb-keyspace::ApiContext	1	known gap: Go's import clients take it; here they are given the keyspace itself
 dead	tidb-kv::InjectedStore	1	Go's kv.InjectedStore: a store for tests
 dead	tidb-kv::InjectionState	1	Go's kv.InjectedStore: a store for tests
@@ -281,7 +279,7 @@ dead	tidb-kv::capture_storage_ops	8	test support
 dead	tidb-kv::delete_existing	5	a shorthand of tests over live code
 dead	tidb-kv::put_existing	8	test support
 dead	tidb-kv::scan	9	test support
-dead	tidb-kvcache::with_memory_guard	14	a library port: only its tests and unported callers use it
+dead	tidb-kvcache::with_memory_guard	14	Go's server does not reach it either
 dead	tidb-lexer::LiteralValue	1	tests read the scanner's decoded literals through it
 dead	tidb-lexer::next_literal	33	only tests call it, in Go too
 dead	tidb-lightning-duplicate::DetectOptions	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
@@ -291,12 +289,12 @@ dead	tidb-lightning-duplicate::TaskCounter	1	a whole Go package ported ahead of 
 dead	tidb-lightning-duplicate::fmt	12	called through its trait
 dead	tidb-lightning-importdef::DbInfo	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-lightning-log::FilterEntry	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
-dead	tidb-lightning-log::new	11	a library port: only its tests and unported callers use it
+dead	tidb-lightning-log::new	11	only the Lightning command starts this logger
 dead	tidb-lightning-worker::Worker	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
-dead	tidb-log::lock_with_timeout	7	a library port: only its tests and unported callers use it
-dead	tidb-log::lock_with_timeout_action	7	a library port: only its tests and unported callers use it
-dead	tidb-log::with_caller_skip	4	a library port: only its tests and unported callers use it
-dead	tidb-log::write	6	a library port: only its tests and unported callers use it
+dead	tidb-log::lock_with_timeout	7	Go's server does not reach it either
+dead	tidb-log::lock_with_timeout_action	7	Go's server does not reach it either
+dead	tidb-log::with_caller_skip	4	Go's server does not reach it either
+dead	tidb-log::write	6	the sink of the tests' logger
 dead	tidb-logutil::ProxyField	1	Go logs the proxy settings from its commands, not from the server
 dead	tidb-logutil::capture_log	11	test support
 dead	tidb-master-key::CachedKeys	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
@@ -324,8 +322,6 @@ dead	tidb-meta::with_reverse_next_error	4	test support
 dead	tidb-meta::with_set_error	5	test support
 dead	tidb-metaservice::CodecV2	1	known gap: Go's dial to a keyspace's metadata service
 dead	tidb-metaservice::EtcdDialInfo	1	known gap: Go's dial to a keyspace's metadata service
-dead	tidb-metering-sdk::PageMeteringData	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
-dead	tidb-metering-sdk::new_from_config	12	a library port: only its tests and unported callers use it
 dead	tidb-model::clone_rust_value	6	called through its trait
 dead	tidb-model::decode_pointer	12	a shorthand of tests over live code
 dead	tidb-model::deref	6	called through its trait
@@ -385,12 +381,12 @@ dead	tidb-resourcemanager-pool-spool::WorkerState	1	a whole Go package ported ah
 dead	tidb-resourcemanager-pool-spool::fmt	6	called through its trait
 dead	tidb-resourcemanager-pool::fmt	8	called through its trait
 dead	tidb-resourcemanager-poolmanager::TaskStatusContainer	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
-dead	tidb-resourcemanager-util::new	7	a library port: only its tests and unported callers use it
-dead	tidb-ristretto::get_ttl	11	a library port: only its tests and unported callers use it
+dead	tidb-resourcemanager-util::new	7	Go's NewMockGPool, of its tests
+dead	tidb-ristretto::get_ttl	11	the library's GetTTL, which Go's server does not call; its tests do
 dead	tidb-schemacmp::IndexColumn	1	a whole Go package ported ahead of the program that uses it (Lightning, DM or the distributed framework's samples); its Go tests are ported
 dead	tidb-schemacmp::compare	18	called through its trait
 dead	tidb-schemaver::set_check_vers_first_wait_time	7	test support
-dead	tidb-selection::quickselect	19	a library port: only its tests and unported callers use it
+dead	tidb-selection::quickselect	19	the plain variant Go keeps to compare with in its tests and benchmarks
 dead	tidb-sem-v2::add_restricted_privilege	6	test support
 dead	tidb-sem-v2::remove_restricted_privilege	6	test support
 dead	tidb-sem-v2::set_tidb_release_version	5	test support
@@ -423,7 +419,7 @@ dead	tidb-sessionctx::with_tiflash_pre_agg_mode	6	a shorthand of tests over live
 dead	tidb-sessionctx::with_week_and_division_scale	9	a shorthand of tests over live code
 dead	tidb-sessmgr::record_statement_started_with_digest	12	a shorthand of tests over live code
 dead	tidb-sessmgr::with_transaction_history	8	test support
-dead	tidb-set::new	10	a library port: only its tests and unported callers use it
+dead	tidb-set::new	10	Go's set of an IN over reals, whose values of every type share one map here
 dead	tidb-spill-storage::as_config_value	6	test support
 dead	tidb-stats-handle::set_table_statistics	10	test support
 dead	tidb-stats::TopNBuildHelper	1	Go's NewCMSketchAndTopN, which Go's server does not reach; its tests build sketches
@@ -486,11 +482,11 @@ dead	tidb-timer::MemoryStoreState	1	Go's in-memory timer store, for tests
 dead	tidb-topsql-stmtstats::contains_collector	7	test support
 dead	tidb-topsql-stmtstats::contains_ru_collector	7	test support
 dead	tidb-unistore-cophandler::convert_expr	10	a shorthand of tests over live code
-dead	tidb-unistore-tikv::tracked_txns	7	a library port: only its tests and unported callers use it
-dead	tidb-unistore-tikv::wait_for_len	8	a library port: only its tests and unported callers use it
-dead	tidb-unistore-tikv::with_clock	6	a library port: only its tests and unported callers use it
-dead	tidb-unistore::set_response_hook	12	a library port: only its tests and unported callers use it
-dead	tidb-unistore::set_send_hook	12	a library port: only its tests and unported callers use it
+dead	tidb-unistore-tikv::tracked_txns	7	Go's server does not reach it either
+dead	tidb-unistore-tikv::wait_for_len	8	Go's server does not reach it either
+dead	tidb-unistore-tikv::with_clock	6	Go's server does not reach it either
+dead	tidb-unistore::set_response_hook	12	Go's server does not reach it either
+dead	tidb-unistore::set_send_hook	12	Go's server does not reach it either
 dead	tidb-variable::account_row	4	test support
 dead	tidb-variable::get_for_global_scope	7	a shorthand of tests over live code
 dead	tidb-variable::reset	5	a shorthand of tests over live code
@@ -674,28 +670,28 @@ idle	tidb-ast::origin_text_position	11	one of the node types only tests read it 
 idle	tidb-autoid::transfer	21	Go moves the counters on a cross-database RENAME; here the table keeps its first database by auto_id_schema_id, so only tests call it
 idle	tidb-bindinfo::sql_digest_2_no_db_digest	5	Go's method, which only its tests call
 idle	tidb-bitmap::unsafe_is_set	7	Go UnsafeIsSet of a bitmap held alone; is_set is the same through a shared one
-idle	tidb-br::abbreviated_stringers	10	a library port: only its tests and unported callers use it
+idle	tidb-br::abbreviated_stringers	10	Go's server does not reach it either
 idle	tidb-br::check_tidb_version	7	only the BR and Lightning commands call it
 idle	tidb-br::check_version	18	Go's server does not reach it either
 idle	tidb-br::database_settings_compatible	11	only the BR and Lightning commands call it
 idle	tidb-br::get_incomplete_range	5	only the BR and Lightning commands call it
 idle	tidb-br::get_rewrite_encoded_keys	28	only the BR and Lightning commands call it
-idle	tidb-br::get_rewrite_rule_of_table	16	a library port: only its tests and unported callers use it
+idle	tidb-br::get_rewrite_rule_of_table	16	Go's server does not reach it either
 idle	tidb-br::get_rewrite_table_id	5	only the BR and Lightning commands call it
 idle	tidb-br::go_clone	12	only the BR and Lightning commands call it
 idle	tidb-br::init_collector	17	only the BR and Lightning commands call it
-idle	tidb-br::insert_range	15	a library port: only its tests and unported callers use it
+idle	tidb-br::insert_range	15	Go's server does not reach it either
 idle	tidb-br::is_log_backup_enabled	13	only the BR and Lightning commands call it
 idle	tidb-br::merged_ranges	7	a shorthand of tests over live code
 idle	tidb-br::needs_merge	17	only the BR and Lightning commands call it
-idle	tidb-br::new	5	a library port: only its tests and unported callers use it
-idle	tidb-br::new_checkpoint_file_item	7	a library port: only its tests and unported callers use it
+idle	tidb-br::new	5	Go's rtree of BR's restore command
+idle	tidb-br::new_checkpoint_file_item	7	Go's server does not reach it either
 idle	tidb-br::new_file_set	7	only the BR and Lightning commands call it
 idle	tidb-br::new_flashback_backoff_strategy	9	Go's server does not reach it either
 idle	tidb-br::new_raw_client_backoff_strategy	10	a shorthand of tests over live code
 idle	tidb-br::next_backoff	11	Go's server does not reach it either
 idle	tidb-br::next_major_version	9	only the BR and Lightning commands call it
-idle	tidb-br::parse_log_backup_enable_from_config	15	a library port: only its tests and unported callers use it
+idle	tidb-br::parse_log_backup_enable_from_config	15	Go's server does not reach it either
 idle	tidb-br::parse_server_info	47	Go's server does not reach it either
 idle	tidb-br::parse_tidbx_version_to_semver	17	Go's server does not reach it either
 idle	tidb-br::remaining_attempts	7	Go's server does not reach it either
@@ -708,7 +704,6 @@ idle	tidb-br::source_db_precedes	6	only the BR and Lightning commands call it
 idle	tidb-br::update_pd_schedule_config	5	only the BR and Lightning commands call it
 idle	tidb-br::validate_targets	30	only the BR and Lightning commands call it
 idle	tidb-br::zap_ranges	8	only the BR and Lightning commands call it
-idle	tidb-cgroup::in_container	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
 idle	tidb-chunk::action_spill	4	Go's server does not reach it either
 idle	tidb-chunk::add	8	Go's server does not reach it either
 idle	tidb-chunk::append_rows_by_col_idxs	19	TopN appends one held row at a time through append_row_by_col_idxs
@@ -717,7 +712,7 @@ idle	tidb-chunk::close	7	Go's server does not reach it either
 idle	tidb-chunk::current	6	the live joins walk their chunks without an iterator
 idle	tidb-chunk::get_row_and_always_append_to_chunk	14	called by sorted_row_container
 idle	tidb-chunk::new	18	the live joins walk their chunks without an iterator
-idle	tidb-chunk::shallow_copy_partial_row	14	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-chunk::shallow_copy_partial_row	14	Go's joiner fills a MutRow per pair; ours evaluates over the joined chunk
 idle	tidb-chunk::swap_column	16	Rust cannot borrow one chunk twice: swap_column_with is the live two-chunk form
 idle	tidb-codec::decode_comparable_varint	23	only the BR and Lightning commands call it
 idle	tidb-codec::decode_one_to_chunk	9	a shorthand of tests over live code
@@ -729,92 +724,84 @@ idle	tidb-column-mapping::add_or_update_rule	28	Go's server does not reach it ei
 idle	tidb-column-mapping::add_prefix	11	Go's server does not reach it either
 idle	tidb-column-mapping::add_suffix	11	Go's server does not reach it either
 idle	tidb-column-mapping::adjust_column_position	10	Go's server does not reach it either
-idle	tidb-column-mapping::clear_cache	5	a library port: only its tests and unported callers use it
+idle	tidb-column-mapping::clear_cache	5	only Lightning and DM map columns; Go's server does not
 idle	tidb-column-mapping::compute_id	21	Go's server does not reach it either
 idle	tidb-column-mapping::compute_partition_id	30	Go's server does not reach it either
 idle	tidb-column-mapping::find_column_position	5	Go's server does not reach it either
 idle	tidb-column-mapping::partition_id	35	Go's server does not reach it either
 idle	tidb-column-mapping::query_column_info	72	Go's server does not reach it either
 idle	tidb-column-mapping::reset_cache	4	Go's server does not reach it either
-idle	tidb-column-mapping::table_key	9	a library port: only its tests and unported callers use it
+idle	tidb-column-mapping::table_key	9	only Lightning and DM map columns; Go's server does not
 idle	tidb-config::init_by_ld_flags	6	Go calls it once at start, for a flag of the test build; here the config starts from initial_global_config
-idle	tidb-config::initialize_config	18	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-config::initialize_config	18	the server calls prepare_config and publishes the result itself
 idle	tidb-config::merge_config_items	87	only tests call it, in Go too
 idle	tidb-config::to_tracing_config	8	its feature is not ported (the drift register)
-idle	tidb-context::warn_skip_plan_cache	7	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-datatype::get_collator_by_id	7	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-context::warn_skip_plan_cache	7	Go warns through the statement's tracker, which starts later here: the session warns with the same skip_message
+idle	tidb-datatype::get_collator_by_id	7	SHOW compiles its pattern with the collation named, not by ID
 idle	tidb-datatype::get_max_value	57	the unsigned-to-column conversions call it
-idle	tidb-datatype::hash_key_size	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-datatype::hash_key_size	4	Go sizes a buffer with it; ours appends to one
 idle	tidb-datatype::mul_uint64	4	Go's server does not reach it either
-idle	tidb-datatype::parse_date_format	9	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-datatype::to_bin	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-datatype::vec_compare_ii	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-datatype::vec_compare_iu	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-datatype::vec_compare_ui	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-datatype::vec_compare_uu	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-datatype::parse_date_format	9	the parser visits the parts in place (visit_date_format_parts)
+idle	tidb-datatype::to_bin	5	write_bin appends the same bytes to the caller's buffer
+idle	tidb-datatype::vec_compare_ii	6	the vectorized comparison reads the columns itself
+idle	tidb-datatype::vec_compare_iu	6	the vectorized comparison reads the columns itself
+idle	tidb-datatype::vec_compare_ui	6	the vectorized comparison reads the columns itself
+idle	tidb-datatype::vec_compare_uu	6	the vectorized comparison reads the columns itself
 idle	tidb-ddl-build::global_index_version	10	a shorthand of tests over live code
-idle	tidb-ddl-ingest::consume_with_tag	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-ddl-ingest::release_with_tag	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-ddl-notifier::pub_scheme_change_to_store	17	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-disjointset::find_val	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-disjointset::grow_new_int_set	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-distsql::set_partition_key_ranges	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-distsql::set_partitions_and_handles	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-distsql::set_table_handles	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-ddl-ingest::consume_with_tag	5	Go declares it in MemRoot and never calls it
+idle	tidb-ddl-ingest::release_with_tag	4	Go declares it in MemRoot and never calls it
+idle	tidb-ddl-notifier::pub_scheme_change_to_store	17	a DDL step has no notifier session; both insert through table_store_insert
+idle	tidb-disjointset::find_val	6	merge_input_indexes finds a shared column by its owner
+idle	tidb-disjointset::grow_new_int_set	6	constant propagation groups equal columns without an IntSet
+idle	tidb-distsql::set_partition_key_ranges	4	the readers make the ranges first and call set_key_ranges
+idle	tidb-distsql::set_partitions_and_handles	4	the readers call table_handles_to_kv_ranges, then set_key_ranges
+idle	tidb-distsql::set_table_handles	4	the readers call table_handles_to_kv_ranges, then set_key_ranges
 idle	tidb-distsql::set_txn_scope	4	its feature is not ported (the drift register)
 idle	tidb-domain-affinity::get_groups	6	only tests call it, in Go too
 idle	tidb-domain-core::exec_restricted_stmt	11	a shorthand of tests over live code
-idle	tidb-domain-core::get_ks_info_cache	10	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-domain-core::get_ks_info_cache	10	a cross-keyspace session takes the cache with its runtime
 idle	tidb-domain-infosync::close_status_server	5	only tests call it, in Go too
 idle	tidb-domain-infosync::is_rule_match	12	called from a closure or macro the checker does not follow
-idle	tidb-dxf-example::clean_up	4	a library port: only its tests and unported callers use it
-idle	tidb-dxf-example::get_next_step	9	a library port: only its tests and unported callers use it
-idle	tidb-dxf-example::init	7	a library port: only its tests and unported callers use it
-idle	tidb-dxf-example::new_scheduler	9	a library port: only its tests and unported callers use it
-idle	tidb-dxf-example::new_task_executor	7	a library port: only its tests and unported callers use it
-idle	tidb-dxf-example::on_done	4	a library port: only its tests and unported callers use it
-idle	tidb-dxf-example::on_next_subtasks_batch	20	a library port: only its tests and unported callers use it
-idle	tidb-dxf-example::run_subtask	8	a library port: only its tests and unported callers use it
+idle	tidb-dxf-example::clean_up	4	the framework's sample task: Go's server registers no such task type
+idle	tidb-dxf-example::get_next_step	9	the framework's sample task: Go's server registers no such task type
+idle	tidb-dxf-example::init	7	the framework's sample task: Go's server registers no such task type
+idle	tidb-dxf-example::new_scheduler	9	the framework's sample task: Go's server registers no such task type
+idle	tidb-dxf-example::new_task_executor	7	the framework's sample task: Go's server registers no such task type
+idle	tidb-dxf-example::on_done	4	the framework's sample task: Go's server registers no such task type
+idle	tidb-dxf-example::on_next_subtasks_batch	20	the framework's sample task: Go's server registers no such task type
+idle	tidb-dxf-example::run_subtask	8	the framework's sample task: Go's server registers no such task type
 idle	tidb-dxf-execute::processed	4	Go's server does not reach it either
-idle	tidb-dxf-operator::close	13	called through its trait
-idle	tidb-dxf-operator::execute	12	a library port: only its tests and unported callers use it
-idle	tidb-dxf-operator::get_reader_and_writer	8	a library port: only its tests and unported callers use it
-idle	tidb-dxf-operator::new	8	a library port: only its tests and unported callers use it
-idle	tidb-dxf-operator::new_async_operator_with_transform	20	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-dxf-operator::open	30	a library port: only its tests and unported callers use it
-idle	tidb-dxf-operator::pipeline_string	10	a shorthand of tests over live code
-idle	tidb-dxf-operator::set_sink	6	a library port: only its tests and unported callers use it
+idle	tidb-dxf-operator::new_async_operator_with_transform	20	only tests construct an operator from a closure; the product passes its worker pool
 idle	tidb-dxf-storage::transfer_subtasks2_history_with_session	10	a shorthand of tests over live code
-idle	tidb-errctx::with_err_group_levels	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-execdetails::exists_cop_stats	7	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-errctx::with_err_group_levels	6	the contexts take a whole level map when they are built
+idle	tidb-execdetails::exists_cop_stats	7	the readers ask for the statistics and match None
 idle	tidb-executor-join::get_next_row_address	15	the row table's own port; the probe reads the next address in place
-idle	tidb-executor-join::get_segments_in_row_table	9	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-executor-join::set_next_row_address	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-executor-sortexec::greater_row	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-expr::columns_by_indices	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-executor-join::get_segments_in_row_table	9	the builder reads the row table's segments in place
+idle	tidb-executor-join::set_next_row_address	5	the linker writes by row index (set_next_row_address_at)
+idle	tidb-executor-sortexec::greater_row	4	the heap compares its stored rows by pointer
+idle	tidb-expr::columns_by_indices	6	the merge join indexes the schema itself
 idle	tidb-expr::contain_outer_not_inner	20	Go's server does not reach it either
 idle	tidb-expr::extract_cor_columns_from_expressions	6	a shorthand of tests over live code
-idle	tidb-expr::find_field_name_idx_by_col_name	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-expr::new_function_try_fold	15	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-expr::new_function_with_init	16	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-expr::find_field_name_idx_by_col_name	5	the partition code finds a column by its offset
+idle	tidb-expr::new_function_try_fold	15	Go's server does not reach it either
+idle	tidb-expr::new_function_with_init	16	Go's rewriter sets GROUPING's metadata through it; the planner here builds that function with its metadata
 idle	tidb-expr::push_down_exprs_with_extra_info	11	a shorthand of tests over live code
 idle	tidb-expr::sort_by_item_to_pb	7	a shorthand of tests over live code
-idle	tidb-expropt::get_session_context	10	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-expropt::get_session_context	10	the functions take the session from their own reader
 idle	tidb-exprstatic::ctx_with_handle_truncate_err_level	15	Go name for an expression context; statements use with_truncate_level
-idle	tidb-exprstatic::with_block_encryption_mode	4	a library port: only its tests and unported callers use it
-idle	tidb-exprstatic::with_charset	7	a library port: only its tests and unported callers use it
-idle	tidb-exprstatic::with_column_id_allocator	5	a library port: only its tests and unported callers use it
+idle	tidb-exprstatic::with_block_encryption_mode	4	an option of Go's static contexts that Go's server does not set either
+idle	tidb-exprstatic::with_charset	7	an option of Go's static contexts that Go's server does not set either
+idle	tidb-exprstatic::with_column_id_allocator	5	an option of Go's static contexts that Go's server does not set either
 idle	tidb-exprstatic::with_current_db	4	a shorthand of tests over live code
 idle	tidb-exprstatic::with_default_collation_for_utf_8_mb_4	4	a shorthand of tests over live code
-idle	tidb-exprstatic::with_default_week_format_mode	4	a library port: only its tests and unported callers use it
+idle	tidb-exprstatic::with_default_week_format_mode	4	an option of Go's static contexts that Go's server does not set either
 idle	tidb-exprstatic::with_enable_redact_log	4	a shorthand of tests over live code
 idle	tidb-exprstatic::with_noop_funcs_mode	6	a shorthand of tests over live code
-idle	tidb-exprstatic::with_optional_property	11	a library port: only its tests and unported callers use it
-idle	tidb-exprstatic::with_param_list	4	a library port: only its tests and unported callers use it
-idle	tidb-extworkload::abort_gcv2_for_upgrade	7	its feature is not ported (the drift register)
+idle	tidb-exprstatic::with_optional_property	11	an option of Go's static contexts that Go's server does not set either
+idle	tidb-exprstatic::with_param_list	4	an option of Go's static contexts that Go's server does not set either
 idle	tidb-failpoint::enable_call_ref	9	Go's server does not reach it either
 idle	tidb-filter::apply	12	a port of a Go package whose functions Go's server does not reach either
-idle	tidb-filter::apply_on	17	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-filter::apply_on	17	deprecated in Go; our callers use apply
 idle	tidb-filter::filter_on_schemas	13	a port of a Go package whose functions Go's server does not reach either
 idle	tidb-filter::filter_on_tables	15	a port of a Go package whose functions Go's server does not reach either
 idle	tidb-filter::init_one_regex	12	a port of a Go package whose functions Go's server does not reach either
@@ -829,36 +816,31 @@ idle	tidb-filter::new	31	a port of a Go package whose functions Go's server does
 idle	tidb-fixcontrol::get_float	7	Go's server does not reach it either
 idle	tidb-funcdep::closure_of_lax	22	only tests call it, in Go too
 idle	tidb-gcworker::delete_ranges	12	a namesake: the GC worker's own method is called
-idle	tidb-generic::delete	6	a library port: only its tests and unported callers use it
-idle	tidb-generic::keys	11	a library port: only its tests and unported callers use it
-idle	tidb-generic::load	10	a library port: only its tests and unported callers use it
-idle	tidb-generic::store	6	a library port: only its tests and unported callers use it
-idle	tidb-go-zoneinfo::go_time_quote	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-go-zoneinfo::go_time_quote	5	Go's server does not reach it either
 idle	tidb-hack::to_swiss_map	10	only tests call it, in Go too
-idle	tidb-infoschema::get_schema_version	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-infoschema::masking_policy_by_name	21	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-infoschema::masking_policy_by_name	21	an interface method Go never calls
 idle	tidb-infoschema::placement_bundle_by_physical_table_id	6	its feature is not ported (the drift register)
-idle	tidb-infoschema::set_database_placement_policy	15	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-infoschema::set_database_placement_policy	15	the schema builder replaces the whole DBInfo
 idle	tidb-infoschema::try_get_in	5	a shorthand of tests over live code
 idle	tidb-ingestor-ingestctrl::add_one_job	20	Go's server does not reach it either
 idle	tidb-ingestor-ingestctrl::check_ti_flash_version	23	only the BR and Lightning commands call it
 idle	tidb-ingestor-ingestctrl::checksum	11	Go's server does not reach it either
 idle	tidb-ingestor-ingestctrl::checksum_table	65	Go's server does not reach it either
-idle	tidb-ingestor-ingestctrl::collect_duplicates	4	a library port: only its tests and unported callers use it
-idle	tidb-ingestor-ingestctrl::compress	7	a library port: only its tests and unported callers use it
-idle	tidb-ingestor-ingestctrl::decompress	12	a library port: only its tests and unported callers use it
+idle	tidb-ingestor-ingestctrl::collect_duplicates	4	Go's server does not reach it either
+idle	tidb-ingestor-ingestctrl::compress	7	only Lightning's compress-kv-pairs turns gzip on; the server's jobs use CompressionNone
+idle	tidb-ingestor-ingestctrl::decompress	12	only Lightning's compress-kv-pairs turns gzip on; the server's jobs use CompressionNone
 idle	tidb-ingestor-ingestctrl::estimate_compaction_threshold2	4	only the BR and Lightning commands call it
 idle	tidb-ingestor-ingestctrl::new	6	Go's server does not reach it either
 idle	tidb-ingestor-ingestctrl::obtain_gc_life_time	10	Go's server does not reach it either
 idle	tidb-ingestor-ingestctrl::remove_one_job	22	Go's server does not reach it either
 idle	tidb-ingestor-ingestctrl::split_local_dup_task_by_keys	23	only the BR and Lightning commands call it
 idle	tidb-ingestor-ingestctrl::total_memory_consume	8	a shorthand of tests over live code
-idle	tidb-ingestor-ingestctrl::update_gc_life_time	10	a library port: only its tests and unported callers use it
+idle	tidb-ingestor-ingestctrl::update_gc_life_time	10	Go's checksum over a *sql.DB, which only Lightning has
 idle	tidb-ingestor-simplesst::set_prop_keys_distance	4	only the BR and Lightning commands call it
 idle	tidb-ingestor-simplesst::set_prop_size_distance	4	only the BR and Lightning commands call it
 idle	tidb-keyspace::build_api_context	7	only the BR and Lightning commands call it
 idle	tidb-keyspace::get_original_username	10	only tests call it, in Go too
-idle	tidb-keyspace::make_keyspace_etcd_namespace_slash	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-keyspace::make_keyspace_etcd_namespace_slash	6	the auto-ID service shares the domain's etcd client; its key has the same bytes
 idle	tidb-kv::apply_assertion_op	8	a shorthand of tests over live code
 idle	tidb-kv::batch_get	4	Go's server does not reach it either
 idle	tidb-kv::commit	4	Go's server does not reach it either
@@ -876,50 +858,50 @@ idle	tidb-lightning-backend::unsafe_close_engine_with_uuid	10	Go's server does n
 idle	tidb-lightning-common::same_disk	5	only the BR and Lightning commands call it
 idle	tidb-lightning-duplicate::add	7	Go's server does not reach it either
 idle	tidb-lightning-duplicate::close	4	Go's server does not reach it either
-idle	tidb-lightning-duplicate::common_prefix_length	6	a library port: only its tests and unported callers use it
+idle	tidb-lightning-duplicate::common_prefix_length	6	only the Lightning command detects duplicates this way
 idle	tidb-lightning-duplicate::compare_internal_key	5	Go's server does not reach it either
 idle	tidb-lightning-duplicate::decode_internal_key	8	Go's server does not reach it either
-idle	tidb-lightning-duplicate::detect	122	a library port: only its tests and unported callers use it
+idle	tidb-lightning-duplicate::detect	122	only the Lightning command detects duplicates this way
 idle	tidb-lightning-duplicate::encode_internal_key	5	Go's server does not reach it either
 idle	tidb-lightning-duplicate::flush	4	Go's server does not reach it either
 idle	tidb-lightning-duplicate::gen_split_key	26	Go's server does not reach it either
 idle	tidb-lightning-duplicate::key_adder	6	Go's server does not reach it either
 idle	tidb-lightning-duplicate::run	15	Go's server does not reach it either
 idle	tidb-lightning-duplicate::run_task	23	Go's server does not reach it either
-idle	tidb-lightning-log::init_logger	64	a library port: only its tests and unported callers use it
+idle	tidb-lightning-log::init_logger	64	only the Lightning command starts this logger
 idle	tidb-lightning-log::set_app_logger	7	only the BR and Lightning commands call it
 idle	tidb-lightning-log::set_level	8	a shorthand of tests over live code
 idle	tidb-lightning-log::with	6	Go's server does not reach it either
 idle	tidb-lightning-log::write	20	Go's server does not reach it either
-idle	tidb-lightning-manual::alloc	6	a library port: only its tests and unported callers use it
-idle	tidb-lightning-manual::free	6	a library port: only its tests and unported callers use it
+idle	tidb-lightning-manual::alloc	6	Go calls it from its membuf alone, whose blocks are Vecs here
+idle	tidb-lightning-manual::free	6	Go calls it from its membuf alone, whose blocks are Vecs here
 idle	tidb-lightning-membuf::add_bytes	5	only the BR and Lightning commands call it
 idle	tidb-lightning-membuf::alloc_bytes	12	a shorthand of tests over live code
 idle	tidb-lightning-membuf::try_add_bytes	7	only the BR and Lightning commands call it
-idle	tidb-lightning-membuf::try_alloc_bytes	54	a library port: only its tests and unported callers use it
+idle	tidb-lightning-membuf::try_alloc_bytes	54	Go's server asks it in the large-buffer reader, whose blocks are owned Vecs here
 idle	tidb-lightning-metric::record_engine_count	10	only the BR and Lightning commands call it
 idle	tidb-lightning-metric::record_table_count	10	only the BR and Lightning commands call it
 idle	tidb-lightning-metric::with_metric	6	a shorthand of tests over live code
 idle	tidb-lightning-mydump::new_reader_opener	11	only the BR and Lightning commands call it
-idle	tidb-lightning-worker::apply	18	a library port: only its tests and unported callers use it
-idle	tidb-lightning-worker::recycle	12	a library port: only its tests and unported callers use it
+idle	tidb-lightning-worker::apply	18	Lightning's table and IO worker pools; IMPORT INTO passes none
+idle	tidb-lightning-worker::recycle	12	Lightning's table and IO worker pools; IMPORT INTO passes none
 idle	tidb-logutil::log_env_variables	10	only the BR and Lightning commands call it
-idle	tidb-logutil::new_file_log_config	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-logutil::new_file_log_config	6	the config fills the struct itself
 idle	tidb-logutil::proxy_fields	28	Go's server does not reach it either
 idle	tidb-logutil::with_trace_fields	9	its feature is not ported (the drift register)
 idle	tidb-master-key::close	5	called through its trait
-idle	tidb-master-key::create_backend	17	a library port: only its tests and unported callers use it
-idle	tidb-master-key::create_cloud_backend	28	a library port: only its tests and unported callers use it
-idle	tidb-master-key::create_file_backend	19	a library port: only its tests and unported callers use it
-idle	tidb-master-key::decrypt	41	a library port: only its tests and unported callers use it
-idle	tidb-master-key::decrypt_content	24	a library port: only its tests and unported callers use it
-idle	tidb-master-key::encrypt	4	a library port: only its tests and unported callers use it
-idle	tidb-master-key::encrypt_content	19	a library port: only its tests and unported callers use it
-idle	tidb-master-key::new	13	a library port: only its tests and unported callers use it
-idle	tidb-master-key::new_iv_from_slice	14	a library port: only its tests and unported callers use it
-idle	tidb-master-key::new_iv_gcm	8	a library port: only its tests and unported callers use it
-idle	tidb-master-key::open	10	a library port: only its tests and unported callers use it
-idle	tidb-master-key::target_key_size	6	a library port: only its tests and unported callers use it
+idle	tidb-master-key::create_backend	17	only BR encrypts its log backup with a master key
+idle	tidb-master-key::create_cloud_backend	28	only BR encrypts its log backup with a master key
+idle	tidb-master-key::create_file_backend	19	only BR encrypts its log backup with a master key
+idle	tidb-master-key::decrypt	41	only BR encrypts its log backup with a master key
+idle	tidb-master-key::decrypt_content	24	only BR encrypts its log backup with a master key
+idle	tidb-master-key::encrypt	4	only BR encrypts its log backup with a master key
+idle	tidb-master-key::encrypt_content	19	only BR encrypts its log backup with a master key
+idle	tidb-master-key::new	13	only BR encrypts its log backup with a master key
+idle	tidb-master-key::new_iv_from_slice	14	only BR encrypts its log backup with a master key
+idle	tidb-master-key::new_iv_gcm	8	only BR encrypts its log backup with a master key
+idle	tidb-master-key::open	10	only BR encrypts its log backup with a master key
+idle	tidb-master-key::target_key_size	6	only BR encrypts its log backup with a master key
 idle	tidb-mathutil::next_power_of_two	7	different rules: greater or equal, and strictly greater
 idle	tidb-memory::await_free_pool_cap	6	the global memory arbitrator is not ported
 idle	tidb-memory::buffered_release	7	Go's only caller is the histogram builder's temporary encodings, which Rust does not make
@@ -947,10 +929,9 @@ idle	tidb-meta::parse_sequence_key	9	a shorthand of tests over live code
 idle	tidb-meta::scan_prefix	14	called through its trait
 idle	tidb-meta::unescape_name	6	a shorthand of tests over live code
 idle	tidb-metaservice::resolve_etcd_dial_info	17	Go calls it only from IMPORT INTO post-processing
-idle	tidb-metering-sdk::write	43	a library port: only its tests and unported callers use it
 idle	tidb-model::find_index_column_by_name	9	a shorthand of tests over live code
 idle	tidb-model::find_index_info_by_id	6	a shorthand of tests over live code
-idle	tidb-model::find_next_non_touched_partition_id	15	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-model::find_next_non_touched_partition_id	15	ADD INDEX walks the partitions as a list
 idle	tidb-model::get_column_by_id	4	a shorthand of tests over live code
 idle	tidb-model::get_state_by_id	9	its feature is not ported (the drift register)
 idle	tidb-model::has_analyzer_type_for_column	5	a shorthand of tests over live code
@@ -975,8 +956,8 @@ idle	tidb-objstore::walk_dir	22	Go's server does not reach it either
 idle	tidb-objstore::write	8	Go's server does not reach it either
 idle	tidb-objstore::write_file	6	Go's server does not reach it either
 idle	tidb-parser-format::write_keyword_with_special_comments	6	one-line wrapper over the shared implementation
-idle	tidb-parser-types::toggle_flag	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-parser-util::unescape_char	7	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-parser-types::toggle_flag	4	the field type's own method serves the product
+idle	tidb-parser-util::unescape_char	7	the lexer appends in place (append_unescaped_char)
 idle	tidb-parser::match_one	7	a shorthand of tests over live code
 idle	tidb-placement::get_leader_dc	8	its feature is not ported (the drift register)
 idle	tidb-placement::is_valid_leader_rule	13	called from a closure or macro the checker does not follow
@@ -986,21 +967,21 @@ idle	tidb-planner-core-operator-logicalop::equal_order_by	8	only tests call it, 
 idle	tidb-planner-core-operator-logicalop::equal_partition_by	14	only tests call it, in Go too
 idle	tidb-planner-core-operator-logicalop::get_child_stats_and_schema	4	only tests call it, in Go too
 idle	tidb-planner-core-operator-logicalop::get_join_child_stats_and_schema	13	only tests call it, in Go too
-idle	tidb-planner-core-operator-logicalop::match_indices_prop	15	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-planner-core-operator-logicalop::materialized_schema	7	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-planner-core-operator-logicalop::match_indices_prop	15	only Go's cascades planner reaches it
+idle	tidb-planner-core-operator-logicalop::materialized_schema	7	Go's server does not reach it either
 idle	tidb-planner-core-operator-logicalop::push_down_topn_with	8	a shorthand of tests over live code
 idle	tidb-planner-core-operator-logicalop::realloc_for_cascades	4	a shorthand of tests over live code
 idle	tidb-planner-core-operator-logicalop::set_child	5	a shorthand of tests over live code
-idle	tidb-planner-core-operator-physicalop::check_agg_can_push_cop_tikv	14	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-planner-core-operator-physicalop::check_agg_can_push_cop_tikv	14	Go's server does not reach it either
 idle	tidb-planner::check_group	15	only tests call it, in Go too
 idle	tidb-planner::for_each_ge	7	only tests call it, in Go too
-idle	tidb-planner::slice_recursive_flatten_iter	8	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-planner::slice_recursive_flatten_iter	8	Go flattens nested index-merge paths with it; ours keep them flat
 idle	tidb-privilege::has_table_priv	10	a shorthand of tests over live code
 idle	tidb-privilege::registry_from_user_rows	4	a shorthand of tests over live code
-idle	tidb-protocol::write_packet	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-protocol::write_packet	4	the other side of the wire in tests; the server writes through PacketIoWriter
 idle	tidb-ranger::range_single_col_to_string	53	Go's server does not reach it either
 idle	tidb-redact::init_redact	8	only the BR and Lightning commands call it
-idle	tidb-redact::stream_backup_task_info	24	a library port: only its tests and unported callers use it
+idle	tidb-redact::stream_backup_task_info	24	Go's server does not reach it either
 idle	tidb-regexpr-router::add_rule	43	Go's server does not reach it either
 idle	tidb-regexpr-router::all_rules	12	only the BR and Lightning commands call it
 idle	tidb-regexpr-router::fetch_extend_column	12	only the BR and Lightning commands call it
@@ -1010,7 +991,7 @@ idle	tidb-resourcemanager-pool-spool::cap	6	Go's server does not reach it either
 idle	tidb-resourcemanager-pool-spool::check_and_add_running	23	Go's server does not reach it either
 idle	tidb-resourcemanager-pool-spool::release_and_wait	6	Go's server does not reach it either
 idle	tidb-resourcemanager-pool-spool::run	11	Go's server does not reach it either
-idle	tidb-resourcemanager-pool-spool::run_task	20	a library port: only its tests and unported callers use it
+idle	tidb-resourcemanager-pool-spool::run_task	20	no program of Go's uses this pool
 idle	tidb-resourcemanager-pool-spool::running	7	Go's server does not reach it either
 idle	tidb-resourcemanager-pool-spool::tune	28	Go's server does not reach it either
 idle	tidb-resourcemanager-pool::last_tuner_ts	6	Go's server does not reach it either
@@ -1022,9 +1003,8 @@ idle	tidb-resourcemanager-poolmanager::downclock	8	Go's server does not reach it
 idle	tidb-resourcemanager-poolmanager::iter	31	Go's server does not reach it either
 idle	tidb-resourcemanager-poolmanager::register_task	7	Go's server does not reach it either
 idle	tidb-rowcodec::column_is_null	7	only tests call it, in Go too
-idle	tidb-rowcodec::remove_keyspace_prefix	16	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
 idle	tidb-schemacmp::compare	12	Go's server does not reach it either
-idle	tidb-schemacmp::encode	5	a library port: only its tests and unported callers use it
+idle	tidb-schemacmp::encode	5	only DM compares schemas
 idle	tidb-schemacmp::encode_column_info_to_lattice	10	Go's server does not reach it either
 idle	tidb-schemacmp::encode_implicit_primary_key_to_lattice	11	Go's server does not reach it either
 idle	tidb-schemacmp::encode_index_info_to_lattice	16	Go's server does not reach it either
@@ -1047,7 +1027,7 @@ idle	tidb-session::append_mutations	27	test support
 idle	tidb-session::approx_compile_plan_token_cnt	37	the global memory arbitrator is not ported
 idle	tidb-session::approx_parse_sql_token_cnt	110	the global memory arbitrator is not ported
 idle	tidb-session::exec_restricted_stmt	15	called through its trait
-idle	tidb-session::exec_with_context	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-session::exec_with_context	6	Go's testkit method, for tests
 idle	tidb-session::for_store	9	a shorthand of tests over live code
 idle	tidb-session::get	16	different types
 idle	tidb-session::new	48	Go's server does not reach it either
@@ -1056,8 +1036,8 @@ idle	tidb-session::schema_state	31	test support
 idle	tidb-sessionctx::with_staleness	4	a shorthand of tests over live code
 idle	tidb-sessmgr::statement_metadata	17	called through its trait
 idle	tidb-set::insert	10	a shorthand of tests over live code
-idle	tidb-set::iterate_with	5	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-slice::deep_clone	7	a library port: only its tests and unported callers use it
+idle	tidb-set::iterate_with	5	the callers use the iterator
+idle	tidb-slice::deep_clone	7	Go's planner clones its slices with it; ours are cloned with their plans
 idle	tidb-sqlexec::exec_restricted_stmt	8	called through its trait
 idle	tidb-stats-handle-storage::statistics_table_from_json	7	a shorthand of tests over live code
 idle	tidb-stats-handle-usage::reset_session_stats_list	8	only tests call it, in Go too
@@ -1078,19 +1058,17 @@ idle	tidb-stats::set_idx	6	a shorthand of tests over live code
 idle	tidb-stmtsummary::evicted	7	test support
 idle	tidb-stmtsummary::log_evicted	7	Go's server does not reach it either
 idle	tidb-stmtsummary::persist	7	Go's server does not reach it either
-idle	tidb-stmtsummary::update_metrics	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-stmtsummary::update_metrics	4	the callers hold the window lock (update_metrics_locked)
 idle	tidb-store-driver-txn::duplicate_key_hint_for	7	a shorthand of tests over live code
-idle	tidb-stringutil::memoize_str	6	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-stringutil::memoize_str	6	Go names a request lazily with it; ours is a static name
 idle	tidb-stringutil::unquote_char	5	Go's exported UnquoteChar; Unquote and it share append_unquoted_char
-idle	tidb-structure::adjust_index	7	a library port: only its tests and unported callers use it
+idle	tidb-structure::adjust_index	7	only tests call it, in Go too
 idle	tidb-structure::encode_hash_auto_id_key_value	11	a shorthand of tests over live code
 idle	tidb-structure::encode_list_data_key	5	a shorthand of tests over live code
 idle	tidb-structure::h_get_len	8	only tests call it, in Go too
-idle	tidb-structure::lindex	17	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-structure::list_pop	28	a library port: only its tests and unported callers use it
-idle	tidb-structure::list_push	21	a library port: only its tests and unported callers use it
-idle	tidb-structure::new_hash_reverse_iter	19	a library port: only its tests and unported callers use it
-idle	tidb-structure::next	8	a shorthand of tests over live code
+idle	tidb-structure::lindex	17	only tests call it, in Go too
+idle	tidb-structure::list_pop	28	only tests call it, in Go too
+idle	tidb-structure::list_push	21	only tests call it, in Go too
 idle	tidb-syssession::exec_restricted_stmt	12	a shorthand of tests over live code
 idle	tidb-table-filter::matcher_from_legacy_pattern	13	Go's server does not reach it either
 idle	tidb-table-filter::parse	41	Go's server does not reach it either
@@ -1111,13 +1089,13 @@ idle	tidb-table-rule-selector::match_node	54	a port of a Go package whose functi
 idle	tidb-table-rule-selector::new_item	5	a port of a Go package whose functions Go's server does not reach either
 idle	tidb-table-rule-selector::new_node	5	a port of a Go package whose functions Go's server does not reach either
 idle	tidb-table-rule-selector::quote_schema_table	16	a port of a Go package whose functions Go's server does not reach either
-idle	tidb-table::with_backfill_source	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-tablecodec::decode_temp_index_value	11	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-tablecodec::encode_handle_in_unique_index_value	11	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-terror-identity::register_error_class	11	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-table::with_backfill_source	4	only the duplicate tests set it
+idle	tidb-tablecodec::decode_temp_index_value	11	the product reads the elements without copying (decode_temp_index_value_refs)
+idle	tidb-tablecodec::encode_handle_in_unique_index_value	11	the product appends to the value it builds (encode_common_handle)
+idle	tidb-terror-identity::register_error_class	11	the product's classes are registered by name when first used
 idle	tidb-terror::equal_class	7	a shorthand of tests over live code
-idle	tidb-terror::error_equal	14	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
-idle	tidb-terror::must_nil	13	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-terror::error_equal	14	the product compares typed errors by their code
+idle	tidb-terror::must_nil	13	startup returns its error and the process exits with it
 idle	tidb-terror::register_finish	5	Go freezes registration at start; classes register lazily here
 idle	tidb-timer::create	49	Go's server does not reach it either
 idle	tidb-timer::delete	15	Go's server does not reach it either
@@ -1125,37 +1103,36 @@ idle	tidb-timer::get_or_zero	6	Go reaches it only from its tests
 idle	tidb-timer::list	12	Go's server does not reach it either
 idle	tidb-timer::normalize_time_fields	14	Go's server does not reach it either
 idle	tidb-timer::update	23	Go's server does not reach it either
-idle	tidb-topsql-reporter::records_top_n	8	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-topsql-reporter::records_top_n	8	the product narrows cpuRecords and RURecords, as Go's collector does
 idle	tidb-topsql-stmtstats::unregister_collector	6	Go's server does not reach it either
-idle	tidb-traceevent::generate_trace_id	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
+idle	tidb-traceevent::generate_trace_id	4	a statement takes its ID under the client's context (generate_client_trace_id)
 idle	tidb-traceevent::normalize_mode	9	Go's server does not reach it either
 idle	tidb-traceevent::record	5	Go's server does not reach it either
 idle	tidb-tracing::start_region	26	its feature is not ported (the drift register)
 idle	tidb-tracing::start_region_ex	8	its feature is not ported (the drift register)
 idle	tidb-tracing::start_region_with_new_root_span	11	its feature is not ported (the drift register)
-idle	tidb-unistore-lockstore::find_last	18	a library port: only its tests and unported callers use it
-idle	tidb-unistore-lockstore::read_item	12	a library port: only its tests and unported callers use it
+idle	tidb-unistore-lockstore::find_last	18	Go's server does not reach it either
+idle	tidb-unistore-lockstore::read_item	12	Go's server does not reach it either
 idle	tidb-unistore-lockstore::seek_for_prev	4	only tests call it, in Go too
-idle	tidb-unistore-lockstore::write_item	4	a library port: only its tests and unported callers use it
+idle	tidb-unistore-lockstore::write_item	4	Go's server does not reach it either
 idle	tidb-unistore-tikv::delete_file_in_range	12	the UnsafeDestroyRange handler calls it as a method
 idle	tidb-unistore-tikv::kv_pessimistic_lock	18	only tests call it, in Go too
-idle	tidb-unistore-tikv::physical_scan_lock	19	a library port: only its tests and unported callers use it
-idle	tidb-unistore-tikv::split_raw	13	a library port: only its tests and unported callers use it
+idle	tidb-unistore-tikv::physical_scan_lock	19	Go's server does not reach it either
+idle	tidb-unistore-tikv::split_raw	13	Go's server does not reach it either
 idle	tidb-unistore::bootstrap_with_multi_regions	20	only tests call it, in Go too
 idle	tidb-unistore::new_region_manager	13	the test stores are built with it
-idle	tidb-unistore::split_raw	16	a library port: only its tests and unported callers use it
+idle	tidb-unistore::split_raw	16	Go's server does not reach it either
 idle	tidb-util-disttask::find_server_info	6	Go's server does not reach it either
 idle	tidb-util-serviceurl::normalize_service_url	4	only tests call it, in Go too
-idle	tidb-variable::collect_allow_func_name_4_expression_index	4	a thin wrapper over the shared implementation, or a port that Go too reaches only from tests and interfaces
 idle	tidb-variable::set_global_sys_var_only	16	Go's MockGlobalAccessor method, for tests
 idle	tidb-variable::set_instance_sys_var	4	the accessor of tests, as Go's mock
 idle	tidb-watcher::add	11	Go's server does not reach it either
 idle	tidb-watcher::close	15	Go's server does not reach it either
-idle	tidb-watcher::do_remove	10	a library port: only its tests and unported callers use it
+idle	tidb-watcher::do_remove	10	no program of Go's uses pkg/util/watcher
 idle	tidb-watcher::do_watch	28	Go's server does not reach it either
 idle	tidb-watcher::list_for_all	24	Go's server does not reach it either
 idle	tidb-watcher::list_for_name	27	Go's server does not reach it either
-idle	tidb-watcher::new	16	a library port: only its tests and unported callers use it
+idle	tidb-watcher::new	16	no program of Go's uses pkg/util/watcher
 idle	tidb-watcher::poll_events	99	Go's server does not reach it either
 idle	tidb-watcher::remove	9	Go's server does not reach it either
 idle	tidb-watcher::start	21	Go's server does not reach it either
@@ -1367,7 +1344,6 @@ name	stats_meta_count_and_modify_count	2	read: same name, different job
 name	std_err_msg	2	Go has two such functions as well
 name	step_session	2	read: same name, different job
 name	table_size	2	different functions that share a name
-name	time_arg	2	one takes Go's time.Time, the other the server zone's clock
 name	time_datum	3	different functions that share a name
 name	time_format	2	TIME_FORMAT() and a timestamp as text
 name	time_unit	2	different functions that share a name
@@ -1380,7 +1356,6 @@ name	unix_timestamp	2	different functions that share a name
 name	unquote_char	2	read: same name, different job
 name	unquote_string	2	read: same name, different job
 name	update_global	2	read: same name, different job
-name	url_path	2	Go's URL.Path read two ways: a request target with its escapes decoded, and a PD response's request URL
 name	validate_cloud_storage_uri	3	one calls the other and turns its error or session into this layer's type
 name	validate_identifier	2	different functions that share a name
 name	validate_snapshot	2	different functions that share a name
@@ -1407,7 +1382,6 @@ near	tidb-codec::append tidb-codec::append_parts	111	read: alike in text, differ
 near	tidb-config::deserialize tikv-client-rs::deserialize	116	TOML into two configurations' wire forms
 near	tidb-datatype::encode_sorted_object_views tidb-datatype::encode_view_array	107	read: alike in text, different rules
 near	tidb-datatype::fmt tidb-datatype::to_number	109	read: alike in text, different rules
-near	tidb-ddl::insert_masking_policy_into_sys_table tidb-ddl::update_masking_policy_names_in_sys_table	64	read: alike in text, different rules
 near	tidb-ddl::masking_policy_job tidb-ddl::resource_group_job	90	read: alike in text, different rules
 near	tidb-distsql::fill_chunk tidb-distsql::next_row	68	read: alike in text, different rules
 near	tidb-domain-affinity::manager tidb-domain-affinity::set_pd_client_for_test	39	read: alike in text, different rules
@@ -2114,7 +2088,6 @@ words	tidb-datatype::parse_time tidb-expr::parse	5	calls the first
 words	tidb-ddl-build::convert tidb-table::convert_column_value	11	a partition bound's strict conversion and a column value's; other flags and errors
 words	tidb-ddl-build::convert_in tidb-ddl::convert_to	3	two contexts over one conversion
 words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3	two containers
-words	tidb-ddl-build::index_by_id tidb-table::index_by_id	7	one reads the DDL's table with its own error, the other the check's
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2	with and without a deadline
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9	the parsed type and the stored one
 words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	44	two jobs
@@ -2149,7 +2122,7 @@ words	tidb-executor::handle_generation_truncate tidb-table::handle_raw_cast_erro
 words	tidb-executor::histogram_from_proto tidb-stats-handle-storage::histogram_from_json	12	two sources
 words	tidb-executor::next@index_lookup.rs tidb-executor::next@range_group_merge.rs	8	different executors
 words	tidb-executor::redact_mysql_error tidb-sessionctx::redact_masking_warning	12	one rule (redact_masking_diagnostic) applied to an error and to a warning, whose types differ
-words	tidb-executor::report_missing_row@batch_point_get.rs tidb-executor::report_missing_row@point_get.rs	23	one key and a batch
+words	tidb-executor::report_missing_row@batch_point_get.rs tidb-executor::report_missing_row@point_get.rs	22	one key and a batch
 words	tidb-executor::select_result@index_merge_reader.rs tidb-executor::select_result@index_reader.rs	19	each reader's own hook
 words	tidb-executor::slow_log_sample_logger tidb-stats-handle-autoanalyze-priorityqueue::queue_sampler_logger	10	Go has two sampled loggers
 words	tidb-executor::unix_nanos tidb-expr::unix_nanos	4	two time types
@@ -2197,6 +2170,7 @@ words	tidb-objstore-s3like::marshal_string_map tidb-timer-tablestore::write_stri
 words	tidb-parser-types::name tidb-parser::geometry_type_name	16	keywords read and names printed
 words	tidb-parser::default_restore_flags tidb-table::default_restore_flags	3	Go has both
 words	tidb-parser::parse_case tidb-parser::parse_procedure_case	14	an expression and a statement
+words	tidb-parser::parse_field_terminator tidb-parser::parse_hash_string	8	two grammar rules: Go's HashString takes no bit literal, its FieldTerminator does
 words	tidb-parser::parse_num_literal tidb-parser::parse_signed_literal	10	different grammars
 words	tidb-pd-client::origin tikv-client-rs::pick_service_url	8	the client is a library of its own
 words	tidb-plancodec::print_dynamic_partition_object tidb-planner-core-access::fmt	7	Go has both

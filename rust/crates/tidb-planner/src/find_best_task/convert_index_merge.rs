@@ -189,7 +189,7 @@ fn convert_to_partial_table_scan(
     let (mut ts, row_count) = get_original_physical_table_scan(ds, prop, path, order.matched(), ctx);
     // Go `overwritePartialTableScanSchema`.
     let handle_columns = partial_handle_columns(ds, ctx)?;
-    ts.columns = schema_column_infos(ds, &handle_columns).into();
+    ts.columns = handle_columns.iter().map(|column| ds.stored_column_info(column)).collect::<Vec<_>>().into();
     let schema = tidb_expr::schema::Schema::new(handle_columns);
     // Only the filters over what the scan reads remain effective.
     let conditions: SharedConditions = std::mem::take(&mut ts.filter_condition)
@@ -390,30 +390,6 @@ pub(super) fn set_index_merge_table_scan_handle_cols(
     Some(tidb_planner_util::handle_cols::HandleCols::Int(tidb_planner_util::handle_cols::IntHandleCols { col: extra }))
 }
 
-/// The column infos of `columns`: the table's own, `_tidb_rowid`'s
-/// (`NewExtraHandleColInfo`) or `_tidb_tid`'s (`NewExtraPhysTblIDColInfo`).
-fn schema_column_infos(
-    ds: &DataSource,
-    columns: &[tidb_expr::column::Column],
-) -> Vec<tidb_model::GoShared<tidb_model::ColumnInfo>> {
-    columns
-        .iter()
-        .map(|column| match column.id {
-            tidb_planner_core_operator_logicalop::data_source::EXTRA_HANDLE_ID => {
-                tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info())
-            }
-            id => ds
-                .table_info
-                .as_ref()
-                .and_then(|table| table.read().columns.iter_deref().find(|info| info.read().id == id))
-                .map_or_else(
-                    || tidb_model::GoShared::new(column.to_info()),
-                    |info| tidb_model::GoShared::new(info.read().clone()),
-                ),
-        })
-        .collect()
-}
-
 /// Go `BuildIndexMergeTableScan`'s ordered-scan columns: the handle the merge
 /// orders by (absent from the schema when column pruning dropped it) and the
 /// partition id. Reports whether any column was added.
@@ -471,7 +447,7 @@ fn append_index_merge_scan_columns(
     }
     let mut added = schema.columns.len() > original_len;
     // Go appends each added column's info to `ts.Columns`.
-    ts.columns.extend(schema_column_infos(ds, &schema.columns[original_len..]));
+    ts.columns.extend(schema.columns[original_len..].iter().map(|column| ds.stored_column_info(column)));
     ts.base.base.set_schema(Some(schema));
     // The merge routes each row to its partition.
     if prunes_partitions_dynamically(ds) {
@@ -1171,7 +1147,7 @@ mod tests {
             let mut cloned = table.read().clone_like_go();
             cloned.pk_is_handle = true;
             cloned.is_common_handle = false;
-            if let Some(col_info) = cloned.columns.iter_deref().find(|c| c.read().id == pk_col_id) {
+            if let Some(col_info) = cloned.find_column_by_id(pk_col_id) {
                 col_info.write().field_type.add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
             }
             *table = tidb_model::GoShared::new(cloned);

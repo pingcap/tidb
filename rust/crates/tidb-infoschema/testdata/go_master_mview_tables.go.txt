@@ -49,7 +49,23 @@ var tableSchemataExtensions = []columnInfo{
 	{name: "OPTIONS", tp: mysql.TypeVarchar, size: 256},
 }
 
+var tableStorageClassTransitionsCols = []columnInfo{
+	{name: "TABLE_SCHEMA", tp: mysql.TypeVarchar, size: 64},
+	{name: "TABLE_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "TABLE_ID", tp: mysql.TypeLonglong, size: 21},
+	{name: "PARTITION_NAME", tp: mysql.TypeVarchar, size: 64},
+	{name: "PARTITION_ID", tp: mysql.TypeLonglong, size: 21},
+	{name: "DIRECTION", tp: mysql.TypeVarchar, size: 16},
+	{name: "TOTAL_REPLICAS", tp: mysql.TypeLonglong, size: 21, flag: mysql.UnsignedFlag},
+	{name: "COMPLETED_REPLICAS", tp: mysql.TypeLonglong, size: 21, flag: mysql.UnsignedFlag},
+	{name: "PROGRESS", tp: mysql.TypeDouble, size: 22},
+	{name: "START_TIME", tp: mysql.TypeDatetime, size: 26, decimal: 6},
+	{name: "DURATION", tp: mysql.TypeLonglong, size: 21, flag: mysql.UnsignedFlag},
+	{name: "LAST_UPDATE_TIME", tp: mysql.TypeDatetime, size: 26, decimal: 6},
+}
+
 var tableNameToColumns = map[string][]columnInfo{
+	TableStorageClassTransitions:            tableStorageClassTransitionsCols,
 	TableTiDBMViews:                         tableTiDBMViewsCols,
 	TableTiDBMLogs:                          tableTiDBMLogsCols,
 	TableTiDBTableMViewDependencies:         tableTiDBTableMViewDependenciesCols,

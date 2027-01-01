@@ -95,9 +95,16 @@ pub trait Ddl: Executor + Send + Sync {
     /// stores PD lists, which `checkTiFlashReplicaCount` bounds a replica
     /// count by.
     fn tiflash_store_count(&self) -> Result<u64, MysqlError>;
+
+    /// Go `ddl.storageClassTransitionManager`, whose
+    /// `storage_class_transition_statuses` is Go
+    /// `DDL.StorageClassTransitionStatuses`.
+    fn storage_class_transition_manager(&self) -> &Arc<StorageClassTransitionManager>;
 }
 
 pub(crate) use tidb_logutil::zap_error;
+
+use crate::storage_class_transition::StorageClassTransitionManager;
 
 /// Go `jobV2FirstVer`: every TiDB at or above it runs job version 2.
 const JOB_V2_FIRST_VER: &str = "8.4.0";
@@ -700,6 +707,8 @@ where
     start_mode: std::sync::OnceLock<crate::StartMode>,
     /// Go `ddlCtx.schemaVersionManager`.
     schema_ver: Arc<crate::SchemaVersionManager>,
+    /// Go `ddl.storageClassTransitionManager`.
+    storage_class_transition_manager: Arc<StorageClassTransitionManager>,
     /// Go `ownerListener.ddlExecutor`'s job submitter, which the owner's
     /// storage class interval recalculator submits through; bound before the
     /// node campaigns.
@@ -760,17 +769,29 @@ where
         auto_ids: Arc<std::sync::OnceLock<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>>,
         start_mode: crate::StartMode,
         schema_ver: Arc<crate::SchemaVersionManager>,
+        storage_class_transition_manager: Arc<StorageClassTransitionManager>,
         submitter: Option<crate::job_submitter::JobSubmitter>,
     ) {
         must_reload_schemas(schema_sync.as_ref(), &stopped, SCHEDULER_LOOP_RETRY_INTERVAL);
         if stop.load(Ordering::Acquire) {
             return;
         }
-        // Go `jobScheduler.start`: the storage class interval recalculator
-        // runs once this owner has loaded the current schema snapshot
-        // (`markStorageClassTransitionReady`). Unlike the transition poller,
-        // recalculation only submits DDL jobs, so it runs in both kernels.
+        // Go `jobScheduler.start`: the storage class transition poller and the
+        // interval recalculator run once this owner has loaded the current
+        // schema snapshot (`markStorageClassTransitionReady`).
         let (recalc_ctx, recalc_cancel) = GoContext::with_cancel(&server_state_context);
+        let transition_poller = tidb_config_kerneltype::is_next_gen().then(|| {
+            let manager = Arc::clone(&storage_class_transition_manager);
+            let (ctx, session_pool) = (recalc_ctx.clone(), Arc::clone(&session_pool));
+            tidb_goruntime::go::Builder::new()
+                .name("ddl-storage-class-transition".to_owned())
+                .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
+                .spawn(move || manager.run(&ctx, &*session_pool))
+                .expect("spawning the storage class transition poller")
+        });
+        // Unlike the transition poller, recalculation only submits DDL jobs,
+        // so it runs in both kernels; the jobs stage TiKV transitions only in
+        // next-gen.
         let recalculator = submitter.zip(schema_sync.info_cache()).map(|(submitter, info_cache)| {
             let mut recalculator = crate::storage_class_interval_recalc::StorageClassIntervalRecalculator::new(
                 info_cache,
@@ -942,6 +963,7 @@ where
                             let auto_ids = auto_ids.get().cloned();
                             let running_jobs = Arc::clone(&running_jobs);
                             let schema_ver = Arc::clone(&schema_ver);
+                            let storage_class_transition_manager = Arc::clone(&storage_class_transition_manager);
                             let seq_allocator = Arc::clone(&seq_allocator);
                             let unsynced_jobs = Arc::clone(&unsynced_jobs);
                             let pool = Arc::clone(target_pool);
@@ -958,6 +980,7 @@ where
                                 };
                                 let backfiller =
                                     IndexBackfiller::new(&row_ids, &session_pool, &schema_ver)
+                                        .with_storage_class_transition_manager(storage_class_transition_manager)
                                         .with_seq_allocator(seq_allocator)
                                         .with_unsynced_jobs(unsynced_jobs)
                                         .with_region_store(region_store)
@@ -967,7 +990,7 @@ where
                                 // Go `getJobRunCtx`: the job context carries
                                 // the submitter's done signal, when this node
                                 // has one.
-                                let job_done = ddl_job_done_ch_map.load(job_id);
+                                let job_done = ddl_job_done_ch_map.load(&job_id);
                                 let finished = match run_persisted_ddl_job(
                                     Arc::clone(&opener),
                                     job_w,
@@ -1082,8 +1105,8 @@ where
         for worker in job_workers {
             let _ = worker.join();
         }
-        if let Some(recalculator) = recalculator {
-            let _ = recalculator.join();
+        for background in [transition_poller, recalculator].into_iter().flatten() {
+            let _ = background.join();
         }
     }
 }
@@ -1152,6 +1175,7 @@ where
                 let auto_ids = Arc::clone(&self.auto_ids);
                 let start_mode = self.start_mode();
                 let schema_ver = Arc::clone(&self.schema_ver);
+                let storage_class_transition_manager = Arc::clone(&self.storage_class_transition_manager);
                 let submitter = self.submitter.get().cloned();
                 let owner = self
                     .owner
@@ -1179,6 +1203,7 @@ where
                         auto_ids,
                         start_mode,
                         schema_ver,
+                        storage_class_transition_manager,
                         submitter,
                     )
                 }
@@ -1429,6 +1454,7 @@ where
             auto_ids: Arc::default(),
             start_mode: std::sync::OnceLock::new(),
             schema_ver: Arc::new(crate::SchemaVersionManager::new(Arc::clone(&opener) as _)),
+            storage_class_transition_manager: Arc::new(StorageClassTransitionManager::new(schema_sync.info_cache())),
             submitter: std::sync::OnceLock::new(),
         });
         let submitter = crate::job_submitter::JobSubmitter::start(
@@ -1690,7 +1716,7 @@ where
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", &mut ());
         job_context.set_ddl_job_in_queue(true);
         let result = self.wait_persisted_job_done(job_context, ddl_job_id, action);
-        self.scheduler.ddl_job_done_ch_map.delete(ddl_job_id);
+        self.scheduler.ddl_job_done_ch_map.delete(&ddl_job_id);
         result
     }
 
@@ -1754,7 +1780,7 @@ where
         let mut tick = choose_lease_time(lease, get_job_check_interval(action, 0).0);
         let mut next_tick = std::time::Instant::now() + tick;
         let mut checks = 0;
-        let mut notify = self.scheduler.ddl_job_done_ch_map.load(ddl_job_id);
+        let mut notify = self.scheduler.ddl_job_done_ch_map.load(&ddl_job_id);
         let sql_killer = job_context.sql_killer();
         // Go `StmtCtx.DDLJobID != 0`: the job is still to be cancelled when
         // the statement is killed.
@@ -3705,6 +3731,10 @@ fn take_slot<T>(slot: &Mutex<Option<T>>) -> Option<T> {
 }
 
 impl<S: StoreClient> Ddl for RealClusterDdl<S> {
+    fn storage_class_transition_manager(&self) -> &Arc<StorageClassTransitionManager> {
+        &self.scheduler.storage_class_transition_manager
+    }
+
     /// Go `ddl.close`: the server-state watch, the min-job-id refresher, the
     /// job-version detector and the temp-dir loop stop, the owner campaign
     /// loop breaks (`BreakCampaignLoop`: the process's owner manager keeps
@@ -3925,6 +3955,8 @@ pub struct IndexBackfiller {
     owner: Option<(Arc<dyn tidb_owner::Manager>, Arc<AtomicBool>)>,
     /// Go `ddlCtx.schemaVersionManager`.
     schema_ver: Arc<crate::SchemaVersionManager>,
+    /// Go `jobScheduler.storageClassTransitionManager`.
+    storage_class_transition_manager: Option<Arc<StorageClassTransitionManager>>,
     /// Go `jobScheduler.seqAllocator` of the delivering owner term.
     seq_allocator: Arc<AtomicU64>,
     /// Go `jobScheduler.unSyncedTracker` of the delivering owner term.
@@ -3939,6 +3971,7 @@ impl IndexBackfiller {
     ) -> Self {
         Self {
             schema_ver: Arc::clone(schema_ver),
+            storage_class_transition_manager: None,
             seq_allocator: Arc::default(),
             unsynced_jobs: Arc::default(),
             row_ids: Arc::clone(row_ids),
@@ -3948,6 +3981,11 @@ impl IndexBackfiller {
             start_mode: crate::StartMode::Normal,
             owner: None,
         }
+    }
+
+    fn with_storage_class_transition_manager(mut self, manager: Arc<StorageClassTransitionManager>) -> Self {
+        self.storage_class_transition_manager = Some(manager);
+        self
     }
 
     fn with_seq_allocator(mut self, seq_allocator: Arc<AtomicU64>) -> Self {
@@ -4084,6 +4122,11 @@ impl IndexBackfiller {
         Arc::clone(&self.schema_ver)
     }
 
+    /// Go `jobScheduler.storageClassTransitionManager`.
+    pub(crate) fn storage_class_transition_manager(&self) -> Option<Arc<StorageClassTransitionManager>> {
+        self.storage_class_transition_manager.clone()
+    }
+
     /// Go `jobScheduler.seqAllocator`: the owner term's counter of finished
     /// jobs.
     pub(crate) fn seq_allocator(&self) -> Arc<AtomicU64> {
@@ -4148,9 +4191,7 @@ impl IndexBackfiller {
         column_id: i64,
     ) -> Result<bool, MysqlError> {
         let Some(column) = table
-            .columns
-            .iter_deref()
-            .find(|column| column.read().id == column_id)
+            .find_column_by_id(column_id)
         else {
             return Ok(false);
         };

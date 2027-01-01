@@ -117,7 +117,7 @@ pub fn cluster_session_stack(
     // client-rust store, which loads the txn safe point before serving.
     // An empty keyspace name selects API V1; a nonempty name resolves PD
     // metadata and selects the API V2 codec.
-    let tikv_store = tidb_store::init_storage(
+    let tikv_store = tidb_store::must_init_storage(
         &config.pd_endpoints,
         &config.cluster_security,
         &config.global_config.keyspace_name,
@@ -152,6 +152,11 @@ pub fn cluster_session_stack(
         client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(&tikv_store));
         Arc::new(client)
     });
+    let system_storage_guard = SystemStorageGuard;
+    // Go `main`'s `initExternalWorkloadManager`, whose manager the bootstrap
+    // and the domain use.
+    let external_workload_manager_guard =
+        crate::standby_node::init_external_workload_manager(tikv_store.store().keyspace_meta());
     // Go `createStoreDDLOwnerMgrAndDomain`'s `ddl.StartOwnerManager`, before
     // `BootstrapSession`: the bootstrap domain's DDL and the serving
     // domain's campaign the DDL owner through this one manager, over its own
@@ -219,6 +224,7 @@ pub fn cluster_session_stack(
     if tidb_config_kerneltype::is_next_gen() && domain.factory.store_keyspace() != tidb_keyspace::SYSTEM {
         domain.factory.load_sys_ks_info_schema().map_err(engine_error)?;
     }
+    crate::standby_node::initialize_external_workload_gcv2(&domain.factory.global_vars);
     let server_loops = start_server_loops(&domain.factory, config.stats_lease)?;
     drop(process);
     Ok((
@@ -239,6 +245,8 @@ pub fn cluster_session_stack(
                 // after `dom.Close`.
                 Box::new(owner_manager_guard),
                 Box::new(domain.leases),
+                Box::new(system_storage_guard),
+                Box::new(external_workload_manager_guard),
             ],
             resource_groups: Some(domain.resource_groups),
         },
@@ -319,6 +327,12 @@ fn split_bootstrap_tables(process: &NodeProcess<'_>, splits: &tidb_ddl::pre_spli
 /// `initGlobalVarFromSystemDB`.
 fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeError> {
     let opener = process.authority.transaction_opener();
+    // Go `getStoreBootstrapVersionWithCache`.
+    let ver = tidb_session::upgrade_run::must_get_store_bootstrap_version(&opener)
+        .map_err(engine_error)?;
+    if let Some(system_store) = tidb_store::get_system_storage() {
+        check_system_boot_version(system_store, ver)?;
+    }
     // Load before any bootstrap, upgrade, normal, or diagnostic domain can
     // start.
     tidb_session::bootstrap::init_legacy_ecdsa_session_token(
@@ -330,9 +344,6 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
         .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);
     tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(&opener)
-        .map_err(engine_error)?;
-    // Go `getStoreBootstrapVersionWithCache`.
-    let ver = tidb_session::upgrade_run::must_get_store_bootstrap_version(&opener)
         .map_err(engine_error)?;
     if ver < tidb_session::upgrade_def::CURRENT_BOOTSTRAP_VERSION {
         run_in_bootstrap_session(process, ver)?;
@@ -449,6 +460,34 @@ fn keyspace_meta_view(
     }
 }
 
+/// `bootstrapSessionImpl`'s check of a user keyspace: the SYSTEM keyspace is
+/// bootstrapped first, at a version not below this binary's.
+fn check_system_boot_version(
+    system_store: tidb_kv::driver::tikv_store::TikvStore,
+    user_curr: i64,
+) -> Result<(), RunConfiguredNodeError> {
+    use tidb_session::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
+    use tidb_session::upgrade_run::NOT_BOOTSTRAPPED;
+    let opener = tidb_store_driver_txn::transaction::TikvStorage::from_capabilities(system_store, TRANSACTION_RPC_TIMEOUT)
+        .map_err(engine_error)?;
+    let system = tidb_session::upgrade_run::wait_system_boot_version(&opener, tidb_goruntime::proc::sleep)
+        .map_err(engine_error)?;
+    if system == NOT_BOOTSTRAPPED {
+        tidb_logutil::bg_logger().fatal("SYSTEM keyspace is not bootstrapped", &[]);
+    }
+    if CURRENT_BOOTSTRAP_VERSION > system {
+        tidb_logutil::bg_logger().fatal(
+            "bootstrap version of user keyspace must be smaller or equal to that of SYSTEM keyspace. if you are upgrading user keyspace, please make sure to upgrade SYSTEM keyspace first",
+            &[
+                tidb_log::Field::int("userCurr", user_curr),
+                tidb_log::Field::int("userTarget", CURRENT_BOOTSTRAP_VERSION),
+                tidb_log::Field::int("system", system),
+            ],
+        );
+    }
+    Ok(())
+}
+
 /// Go `runInBootstrapSession`: a bootstrap domain started in the store's
 /// start mode runs the bootstrap or the upgrade and `finishBootstrap`, and
 /// is closed before the serving domain is created. An upgrade holds the
@@ -480,6 +519,20 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
             );
             start_mode = tidb_ddl::StartMode::Normal;
         } else {
+            if tidb_config_deploymode::is_starter() {
+                let manager = tidb_extworkload::get_manager_from_store();
+                match tidb_extworkload::abort_gcv2_for_upgrade(manager.as_deref()) {
+                    Err(error) => tidb_logutil::bg_logger()
+                        .fatal("abort GCV2 worker failed", &[tidb_logutil::zap_error(error.to_string())]),
+                    Ok(true) => {
+                        if let Some(release) = release_lock.take() {
+                            release();
+                        }
+                        tidb_logutil::bg_logger().fatal("GCV2 worker aborted before bootstrap upgrade", &[]);
+                    }
+                    Ok(false) => {}
+                }
+            }
             // Go `initBootstrapDependentTables` (531e40cd259), under the
             // upgrade lock so only one TiDB creates the tables.
             let global_batches = tidb_session::mysql_bootstrap::init_bootstrap_dependent_tables(
@@ -664,6 +717,15 @@ fn new_cluster_domain(
 /// Go `ddl.CloseOwnerManager` for the node's keyspace, when the stack's
 /// leases are released.
 struct OwnerManagerGuard(String);
+
+/// Closes a user keyspace node's SYSTEM store, after the domain's.
+struct SystemStorageGuard;
+
+impl Drop for SystemStorageGuard {
+    fn drop(&mut self) {
+        tidb_store::close_system_storage();
+    }
+}
 
 impl Drop for OwnerManagerGuard {
     fn drop(&mut self) {

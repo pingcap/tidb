@@ -1705,7 +1705,7 @@ fn mock_engine(
 /// Go `TestBackfillOperators`.
 #[test]
 fn test_backfill_operators() {
-    use operator::{compose, AsyncPipeline, Context, Operator};
+    use tidb_dxf_operator::{compose, AsyncPipeline, Context, Operator};
     use tidb_ddl::real_tikv_ddl::backfilling_operators::{
         IndexIngestOperator, IndexRecordChunk, IndexWriteResult, TableScanOperator, TableScanTask, TableScanTaskSource,
     };
@@ -1817,7 +1817,7 @@ fn test_backfill_operator_pipeline() {
     let mut tk = store.new_tk();
     let real_job = get_real_add_index_job(&mut tk);
     let (scan, start_key, end_key) = prepare_operator_table(&store, &mut tk, &real_job, 10);
-    let wctx = Arc::new(operator::Context::new());
+    let wctx = Arc::new(tidb_dxf_operator::Context::new());
     let (bd, b_ctx) = operator_backend(&store, &real_job);
     let pipeline = tidb_ddl::real_tikv_ddl::backfilling_operators::new_add_index_ingest_pipeline(
         &wctx,
@@ -1855,7 +1855,7 @@ fn test_backfill_operator_pipeline_exception() {
         ("github.com/pingcap/tidb/pkg/ddl/writeLocalExec", "context canceled", ""),
         ("github.com/pingcap/tidb/pkg/ddl/mockFlushError", "mock flush error", "mock flush error"),
     ] {
-        let wctx = Arc::new(operator::Context::new());
+        let wctx = Arc::new(tidb_dxf_operator::Context::new());
         let _fp = if fail_point_path.contains("writeLocalExec") {
             let counter = AtomicI32::new(0);
             let wctx = Arc::clone(&wctx);
@@ -1907,7 +1907,7 @@ fn test_backfill_operator_pipeline_exception() {
 /// Go `TestTuneWorkerPoolSize`.
 #[test]
 fn test_tune_worker_pool_size() {
-    use operator::Operator;
+    use tidb_dxf_operator::Operator;
     use tidb_ddl::real_tikv_ddl::backfilling_operators::{IndexIngestOperator, TableScanOperator};
     let store = realtikv!();
     let mut tk = store.new_tk();
@@ -1916,7 +1916,7 @@ fn test_tune_worker_pool_size() {
 
     // Test TableScanOperator.
     {
-        let wctx = Arc::new(operator::Context::new());
+        let wctx = Arc::new(tidb_dxf_operator::Context::new());
         let scan_op = TableScanOperator::new(
             Arc::clone(&wctx),
             Arc::clone(&scan),
@@ -1938,7 +1938,7 @@ fn test_tune_worker_pool_size() {
 
     // Test IndexIngestOperator.
     {
-        let wctx = Arc::new(operator::Context::new());
+        let wctx = Arc::new(tidb_dxf_operator::Context::new());
         let (bd, b_ctx) = operator_backend(&store, &real_job);
         let ingest_op = IndexIngestOperator::new(
             Arc::clone(&wctx),

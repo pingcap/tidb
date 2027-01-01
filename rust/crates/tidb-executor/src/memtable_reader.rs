@@ -147,6 +147,8 @@ pub struct ViewerState {
     pub slow_query_file: String,
     /// The DDL job store a node installs (Go reads the store's meta).
     pub ddl_job_history_store: Option<Arc<dyn DdlJobHistoryStore>>,
+    /// Go `domain.GetDomain(sctx).DDL()`, absent for a session no node opened.
+    pub ddl: Option<Arc<dyn tidb_ddl::Ddl>>,
     /// Go `GetStore()`, absent for a session no node opened.
     pub store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
     /// Go `domain.GetAnalyzeStatsHandle(sctx)`.

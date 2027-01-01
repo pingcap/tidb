@@ -63,15 +63,6 @@ pub(crate) struct StorageClassIntervalMove {
     transitions: Vec<StorageClassTransitRule>,
 }
 
-/// Go `normalizedStorageClassTransitionTarget`.
-fn normalized_storage_class_transition_target(tier: &str) -> &str {
-    if tier.is_empty() {
-        STORAGE_CLASS_TIER_DEFAULT
-    } else {
-        tier
-    }
-}
-
 /// Go `evalStorageClassIntervalChanges`.
 pub(crate) fn eval_storage_class_interval_changes(
     tbl_info: &TableInfo,
@@ -98,8 +89,8 @@ pub(crate) fn eval_storage_class_interval_changes(
     for (i, part) in partitions.iter().enumerate() {
         let def = evaluator.matching_def(part)?;
         let new_tier = def.map_or(STORAGE_CLASS_TIER_DEFAULT, |def| &*def.tier);
-        let old_tier = normalized_storage_class_transition_target(&part.storage_class_tier);
-        let new_tier = normalized_storage_class_transition_target(new_tier);
+        let old_tier = crate::storage_class_transition::normalized_storage_class_transition_target(&part.storage_class_tier);
+        let new_tier = crate::storage_class_transition::normalized_storage_class_transition_target(new_tier);
         if old_tier == STORAGE_CLASS_TIER_STANDARD && new_tier == STORAGE_CLASS_TIER_IA {
             let def = def.expect("only a definition moves a partition to IA");
             changes.to_ia.push(StorageClassIntervalMove {
@@ -190,7 +181,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
     /// never closed here.
     fn forget_pending_jobs(&mut self) {
         for (_, job) in self.pending_jobs.drain() {
-            self.ddl_job_done_ch_map.delete(job.job_id);
+            self.ddl_job_done_ch_map.delete(&job.job_id);
         }
     }
 
@@ -221,7 +212,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
                 }
             }
             let job = self.pending_jobs.remove(&table_id).expect("listed above");
-            self.ddl_job_done_ch_map.delete(job.job_id);
+            self.ddl_job_done_ch_map.delete(&job.job_id);
         }
     }
 

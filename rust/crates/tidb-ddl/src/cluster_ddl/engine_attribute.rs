@@ -16,7 +16,7 @@
 //! `ENGINE_ATTRIBUTE`, which names its storage class.
 
 use super::alter_table::driver_refusal;
-use super::table::{finish_without_version, job_args, revertible_point, update_table_and_finish_job};
+use super::table::{finish_table_job, finish_without_version, job_args, revertible_point, update_version_and_table_info};
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 use tidb_ddl_build::storage_class_interval::{
@@ -72,6 +72,7 @@ pub(super) fn on_modify_table_engine_attribute(
     if let Some(step) = revertible_point(active) {
         return Ok(step);
     }
+    let old_state = crate::storage_class_transition::snapshot_physical_storage_classes(&info);
 
     if interval_recalculation {
         // Move only the partitions that newly cross their less_than time from
@@ -105,7 +106,57 @@ pub(super) fn on_modify_table_engine_attribute(
         on_alter_table_storage_class_settings(attribute.storage_class.as_ref(), &mut info)
             .map_err(|error| cancel_ddl_job(active, error))?;
     }
-    update_table_and_finish_job(txn, active, info)
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
+    if attribute.storage_class.is_some() && tidb_config_kerneltype::is_next_gen() {
+        let mut pending = prepare_explicit_storage_class_transition(txn, &active.job, &info, old_state)?;
+        pending.schema_version = write.schema_version;
+        let step_ctx = std::sync::Arc::clone(&txn.session().step_ctx);
+        let mut transitions =
+            step_ctx.storage_class_transitions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.schema_version == 0 && super::multi_schema_change::skips_version(&active.job) {
+            pending.schema_version = transitions.shared_multi_schema_version;
+        }
+        if pending.schema_version <= 0 {
+            return Err(DdlPlanError::Encode("storage class transition schema version is unavailable".to_owned()));
+        }
+        if transitions.defer_staging {
+            transitions.pending.push(pending);
+        } else {
+            drop(transitions);
+            pending
+                .stage(
+                    &txn.sess().map_err(DdlPlanError::from_mysql_error)?,
+                    step_ctx.storage_class_transition_manager.as_deref(),
+                )
+                .map_err(DdlPlanError::from_mysql_error)?;
+        }
+    }
+    Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
+}
+
+/// Go `prepareExplicitStorageClassTransition`.
+fn prepare_explicit_storage_class_transition(
+    txn: &mut JobTxn<'_>,
+    job: &Job,
+    tbl_info: &TableInfo,
+    old: crate::storage_class_transition::PhysicalStorageClasses,
+) -> Result<crate::storage_class_transition::PendingStorageClassTransition, DdlPlanError> {
+    let start_ts = [job.real_start_ts, job.start_ts, txn.start_ts()]
+        .into_iter()
+        .find(|start_ts| *start_ts != 0)
+        .ok_or_else(|| DdlPlanError::Encode("storage class transition start TSO is unavailable".to_owned()))?;
+    let meta = txn.meta();
+    let db_info = meta
+        .database(job.schema_id)
+        .map_err(|error| crate::job_txn::job_meta_error(&meta, error))?
+        .ok_or_else(|| DdlPlanError::Encode(format!("database {} does not exist", job.schema_id)))?;
+    Ok(crate::storage_class_transition::PendingStorageClassTransition {
+        tbl_info: tbl_info.clone_like_go(),
+        old,
+        schema_version: 0,
+        start_ts,
+        schema_name: db_info.name.original().to_owned(),
+    })
 }
 
 /// Go `onAlterTableStorageClassSettings`.

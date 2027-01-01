@@ -871,6 +871,7 @@ pub(super) fn on_drop_schema(
             let mut label_rules = LabelRuleSteps::new(txn.keyspace());
             let mut rule_ids = existing_label_rule_ids(label_rules.manager(), &rule_ids)
                 .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
+            super::ttl::drop_schema_ttl_tables_from_external_workload(active, &tables)?;
             db_info.state = SchemaState::WRITE_ONLY;
             update_database(txn, &db_info)?;
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/dropSchemaDeleteLabelRules", &mut rule_ids);

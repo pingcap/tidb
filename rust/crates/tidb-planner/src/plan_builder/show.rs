@@ -335,6 +335,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     ));
                 }
             }
+            T::StorageClassTransitions => {
+                if !tidb_config::config_tree::config::get_global_config().enable_storage_class {
+                    return Err(PlanError::from(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(
+                        "SHOW STORAGE_CLASS TRANSITIONS is disabled; set enable-storage-class = true in the TiDB configuration",
+                    )));
+                }
+            }
             T::ReplicaStatus => {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_NOT_SUPPORTED_YET
@@ -348,7 +355,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         for column in &mut schema.columns {
             column.unique_id = self.column_ids.alloc();
         }
-        let first_name = names.first().map(|name| name.names.column.original.clone());
+        let pattern_column = if show.tp == T::StorageClassTransitions {
+            Some("TABLE_NAME".into())
+        } else {
+            names.first().map(|name| name.names.column.original.clone())
+        };
         // Go projects the Show's own columns over whatever a WHERE, LIKE or
         // LIMIT stacked on it (a subquery's join may add columns).
         let show_columns = schema.columns.clone();
@@ -357,10 +368,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let mut np = LogicalPlan::Show(Box::new(p));
         let mut stacked = false;
         // Go: "If we have ShowPredicateExtractor, we do not buildSelection
-        // with Pattern"; the pattern tests the first output column.
-        if let (Some(pattern), true, Some(first_name)) = (&show.pattern, build_pattern, first_name) {
+        // with Pattern"; the pattern tests the first output column, or a storage
+        // class transition's table.
+        if let (Some(pattern), true, Some(pattern_column)) = (&show.pattern, build_pattern, pattern_column) {
             let like = Expr::Like {
-                expr: Box::new(Expr::Column(tidb_ast::name_path([first_name]))),
+                expr: Box::new(Expr::Column(tidb_ast::name_path([pattern_column]))),
                 pattern: Box::new(pattern.clone()),
                 not: false,
                 ilike: false,

@@ -20,6 +20,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use tidb_goruntime::sync::{Mutex, RwLock};
+use tikv_client::pd_keyspace::is_keyspace_using_keyspace_level_gc;
 
 use tidb_mysql::consts::{ComQuery, ComSleep, ServerStatusInTrans};
 use tidb_standby::{
@@ -580,61 +581,105 @@ pub(crate) fn decode_query(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Go `initExternalWorkloadManager`: the manager of an enabled
-/// `[external-workload]` section. Its init is non-fatal; TiDB can continue
-/// without external workload coordination.
+/// Go `initExternalWorkloadManager`: binds the manager of an enabled
+/// `[external-workload]` section to the store. Other roles can continue
+/// without coordination, but a dedicated GCV2 worker must not run without the
+/// controller.
 pub(crate) fn init_external_workload_manager(
     meta: Option<&tikv_client::proto::keyspacepb::KeyspaceMeta>,
-) -> Option<Box<dyn tidb_extworkload::Manager>> {
+) -> ExternalWorkloadManagerGuard {
     let cfg = tidb_config::config_tree::config::get_global_config().external_workload.clone();
-    if !cfg.enable {
-        return None;
+    if !tidb_config_deploymode::is_starter() || !cfg.enable {
+        return ExternalWorkloadManagerGuard;
     }
+    let is_gcv2_worker = cfg.role.0 == tidb_config::external_workload::ROLE_GCV2_WORKER;
+    let logger = tidb_logutil::bg_logger();
     if meta.is_none() {
-        tidb_logutil::bg_logger().warn(
+        if is_gcv2_worker {
+            logger.fatal("external workload GCV2 role requires keyspace meta", &[]);
+        }
+        logger.warn(
             "external workload controller enabled but keyspace meta is unavailable; TiDB will continue without external workload coordination",
             &[],
         );
-        return None;
+        return ExternalWorkloadManagerGuard;
+    }
+    if is_gcv2_worker && !is_keyspace_using_keyspace_level_gc(meta) {
+        logger.fatal("external workload GCV2 role requires keyspace-level GC", &[]);
     }
     // Go `dialClient`: the cluster TLS configuration when the cluster CA is
-    // set ("build external workload TLS config" under "init external
-    // workload client").
-    let tls_config = match tidb_store_driver_txn::cluster_http::global_cluster_security().client_tls_config() {
-        Ok(tls_config) => tls_config,
+    // set.
+    let manager = tidb_store_driver_txn::cluster_http::global_cluster_security()
+        .client_tls_config()
+        .map_err(|error| format!("init external workload client: build external workload TLS config: {error}"))
+        .and_then(|tls_config| tidb_extworkload::new_manager(meta, &cfg, tls_config).map_err(|error| error.to_string()));
+    match manager {
+        Ok(manager) => tidb_extworkload::set_manager_for_store(manager.map(Into::into)),
         Err(error) => {
-            tidb_logutil::bg_logger().warn(
+            let error = [tidb_logutil::zap_error(error)];
+            if is_gcv2_worker {
+                logger.fatal("failed to initialize external workload manager for GCV2 role", &error);
+            }
+            logger.warn(
                 "failed to initialize external workload manager; TiDB will continue without external workload coordination",
-                &[tidb_logutil::zap_error(format!(
-                    "init external workload client: build external workload TLS config: {error}"
-                ))],
+                &error,
             );
-            return None;
         }
+    }
+    ExternalWorkloadManagerGuard
+}
+
+/// Go `initializeExternalWorkloadGCV2`: the master hands the controller its
+/// first keyspace-level GC task.
+pub(crate) fn initialize_external_workload_gcv2(globals: &tidb_domain::global_sysvars::GlobalSysvars) {
+    let Some(manager) = tidb_extworkload::get_manager_from_store() else {
+        return;
     };
-    match tidb_extworkload::new_manager(meta, &cfg, tls_config) {
-        Ok(manager) => manager,
-        Err(error) => {
-            tidb_logutil::bg_logger().warn(
-                "failed to initialize external workload manager; TiDB will continue without external workload coordination",
-                &[tidb_logutil::zap_error(error.to_string())],
-            );
-            None
-        }
+    if !tidb_extworkload::is_master(Some(manager.as_ref()))
+        || !is_keyspace_using_keyspace_level_gc(Some(manager.meta()))
+    {
+        return;
+    }
+    let (message, error) = match load_external_workload_gc_life_time(globals) {
+        Err(error) => ("failed to load GC life time for external workload GCV2 task; TiDB will continue without external workload coordination", error),
+        Ok(gc_life_time) => match manager.initialize_gcv2(gc_life_time) {
+            Ok(()) => return,
+            Err(error) => ("failed to initialize external workload GCV2 task; TiDB will continue without external workload coordination", error.to_string()),
+        },
+    };
+    tidb_logutil::bg_logger().warn(message, &[tidb_logutil::zap_error(error)]);
+    close_external_workload_manager();
+}
+
+/// Go `loadExternalWorkloadGCLifeTime`.
+fn load_external_workload_gc_life_time(globals: &tidb_domain::global_sysvars::GlobalSysvars) -> Result<std::time::Duration, String> {
+    let value = globals
+        .get(tidb_vardef::tidb_vars::TIDB_GC_LIFETIME)
+        .map_err(|error| format!("{error:?}"))?;
+    let nanos = tidb_config_configtypes::parse_duration(&value).map_err(|error| error.to_string())?;
+    Ok(std::time::Duration::from_nanos(nanos.max(0) as u64))
+}
+
+/// Go `closeExternalWorkloadManager`.
+fn close_external_workload_manager() {
+    let Some(manager) = tidb_extworkload::get_manager_from_store() else {
+        return;
+    };
+    tidb_extworkload::set_manager_for_store(None);
+    if let Err(error) = manager.close() {
+        tidb_logutil::bg_logger().warn(
+            "failed to close external workload manager",
+            &[tidb_logutil::zap_error(error.to_string())],
+        );
     }
 }
 
-/// Go `defer closeExternalWorkloadManager(mgr)`.
-pub(crate) struct ExternalWorkloadManagerGuard(pub(crate) Box<dyn tidb_extworkload::Manager>);
+/// Go `defer closeExternalWorkloadManager(storage, mgr)`.
+pub(crate) struct ExternalWorkloadManagerGuard;
 
 impl Drop for ExternalWorkloadManagerGuard {
     fn drop(&mut self) {
-        if let Err(error) = self.0.close() {
-            tidb_logutil::bg_logger().warn(
-                "failed to close external workload manager",
-                &[tidb_logutil::zap_error(error.to_string())],
-            );
-        }
+        close_external_workload_manager();
     }
 }
 
@@ -932,5 +977,57 @@ mod tests {
         );
         // Go drops a pair it cannot unescape.
         assert_eq!(decode_query("a=%zz&b=1"), [("b".to_owned(), "1".to_owned())]);
+    }
+
+    /// Go `gcv2InitManager`: a master that records its first GC tasks.
+    struct GCV2InitManager {
+        meta: tikv_client::proto::keyspacepb::KeyspaceMeta,
+        gc_life_times: std::sync::Mutex<Vec<std::time::Duration>>,
+    }
+
+    type ClientResult = Result<(), tidb_extworkload::client::ClientError>;
+
+    impl tidb_extworkload::Manager for GCV2InitManager {
+        fn close(&self) -> ClientResult { Ok(()) }
+        fn role(&self) -> tidb_config::external_workload::ExternalWorkloadRole {
+            tidb_config::external_workload::ExternalWorkloadRole(tidb_config::external_workload::ROLE_MASTER.to_owned())
+        }
+        fn meta(&self) -> &tikv_client::proto::keyspacepb::KeyspaceMeta { &self.meta }
+        fn initialize_gcv2(&self, gc_life_time: std::time::Duration) -> ClientResult {
+            self.gc_life_times.lock().unwrap().push(gc_life_time);
+            Ok(())
+        }
+        fn abort_gcv2(&self) -> ClientResult { Ok(()) }
+        fn register_gcv2(&self, _: u64, _: std::time::Duration) -> ClientResult { Ok(()) }
+        fn recycle_gcv2(&self, _: u64) -> ClientResult { Ok(()) }
+        fn update_gc_life_time(&self, _: std::time::Duration) -> ClientResult { Ok(()) }
+        fn register_ttl_table_info(&self, _: i64, _: bool) -> ClientResult { Ok(()) }
+        fn delete_ttl_table_info(&self, _: i64) -> ClientResult { Ok(()) }
+        fn recycle_ttl_task(&self, _: u64) -> ClientResult { Ok(()) }
+        fn update_ttl_job_enable(&self, _: bool) -> ClientResult { Ok(()) }
+        fn register_auto_analyze(&self, _: u64) -> ClientResult { Ok(()) }
+        fn recycle_auto_analyze(&self, _: u64) -> ClientResult { Ok(()) }
+    }
+
+    /// Go `TestInitializeExternalWorkloadGCV2UsesEffectiveGCLifeTime`.
+    #[test]
+    fn test_initialize_external_workload_gcv2_uses_effective_gc_life_time() {
+        use crate::driver::QuerySessionFactory as _;
+        let stack = crate::node_status::tests::stack();
+        let mut tk = tidb_session::testkit::TestKit::from_session(
+            stack.factory.open_session(crate::domain_test_support::session_context(1)).unwrap(),
+        );
+        tk.must_exec("set global tidb_gc_life_time = '24h'");
+        let manager = std::sync::Arc::new(GCV2InitManager {
+            meta: tikv_client::proto::keyspacepb::KeyspaceMeta {
+                config: [("gc_management_type".to_owned(), "keyspace_level".to_owned())].into(),
+                ..Default::default()
+            },
+            gc_life_times: std::sync::Mutex::default(),
+        });
+        tidb_extworkload::set_manager_for_store(Some(std::sync::Arc::clone(&manager) as _));
+        initialize_external_workload_gcv2(&stack.factory.global_vars);
+        tidb_extworkload::set_manager_for_store(None);
+        assert_eq!(*manager.gc_life_times.lock().unwrap(), [std::time::Duration::from_secs(24 * 3600)]);
     }
 }

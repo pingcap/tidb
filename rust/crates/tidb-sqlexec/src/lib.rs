@@ -102,7 +102,17 @@ pub struct ExecOption {
     pub use_cur_session: bool,
     /// Go `EnableDDLAnalyze`.
     pub enable_ddl_analyze: bool,
+    /// Go `SessionVarsSetup`.
+    pub session_vars_setup: Option<SessionVarsSetup>,
 }
+
+/// Go `SessionVarsSetup`: configures the session variables used by a
+/// restricted SQL internal session, and answers what restores them.
+pub type SessionVarsSetup =
+    Arc<dyn Fn(&mut tidb_variable::SessionVars) -> Option<SessionVarsRestore> + Send + Sync>;
+
+/// What a [`SessionVarsSetup`] undoes its changes with.
+pub type SessionVarsRestore = Box<dyn FnOnce(&mut tidb_variable::SessionVars)>;
 
 /// Go `ExecOption.TrackSysProc`.
 pub type TrackSysProc =
@@ -148,6 +158,12 @@ pub fn exec_option_use_cur_session(option: &mut ExecOption) {
 /// Go `ExecOptionUseSessionPool`.
 pub fn exec_option_use_session_pool(option: &mut ExecOption) {
     option.use_cur_session = false;
+}
+
+/// Go `ExecOptionWithSessionVarsSetup`: configures the internal session used
+/// by `ExecRestrictedSQL`.
+pub fn exec_option_with_session_vars_setup(setup: SessionVarsSetup) -> OptionFuncAlias {
+    Arc::new(move |option| option.session_vars_setup = Some(Arc::clone(&setup)))
 }
 
 /// Go `ExecOptionWithSnapshot`.

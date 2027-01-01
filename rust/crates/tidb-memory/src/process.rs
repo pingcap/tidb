@@ -68,7 +68,7 @@ struct MemInfoCache {
 static MEM_TOTAL_CACHE: OnceLock<Mutex<MemInfoCache>> = OnceLock::new();
 static MEM_USED_CACHE: OnceLock<Mutex<MemInfoCache>> = OnceLock::new();
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MemorySource {
     Host = 1,
     Cgroup = 2,
@@ -139,31 +139,59 @@ fn current_process_memory_usage() -> io::Result<u64> {
     ))
 }
 
-fn memory_source() -> io::Result<MemorySource> {
+/// Go `meminfo.go`'s `init`: a process in a container starts on the cgroup's
+/// values, until [`init_memory_hook`] has looked at the limit.
+fn memory_source() -> MemorySource {
     match MEMORY_SOURCE.load(Ordering::Acquire) {
-        1 => return Ok(MemorySource::Host),
-        2 => return Ok(MemorySource::Cgroup),
-        _ => {}
-    }
-    let physical = host_memory_total()?;
-    let cgroup = tidb_cgroup::get_memory_limit()?;
-    let selected = if cgroup != 0 && cgroup < physical {
-        MemorySource::Cgroup
-    } else {
-        MemorySource::Host
-    };
-    let won = MEMORY_SOURCE
-        .compare_exchange(0, selected as u8, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok();
-    if won && matches!(selected, MemorySource::Cgroup) {
-        // Go `InitMemoryHook`: the diagnostics service reports the cgroup
-        // capacity too (`sysutil.RegisterGetMemoryCapacity(MemTotalCGroup)`).
-        tidb_sysutil::register_get_memory_capacity(sysutil_memory_capacity);
-    }
-    Ok(match MEMORY_SOURCE.load(Ordering::Acquire) {
+        1 => MemorySource::Host,
         2 => MemorySource::Cgroup,
+        _ if tidb_cgroup::in_container() => use_cgroup_memory(),
         _ => MemorySource::Host,
-    })
+    }
+}
+
+fn use_cgroup_memory() -> MemorySource {
+    MEMORY_SOURCE.store(MemorySource::Cgroup as u8, Ordering::Release);
+    tidb_sysutil::register_get_memory_capacity(sysutil_memory_capacity);
+    MemorySource::Cgroup
+}
+
+/// Go `InitMemoryHook`: TiDB cannot tell a cgroup under systemd from the host,
+/// so outside a container a cgroup limit below the physical memory selects the
+/// cgroup's values.
+///
+/// # Errors
+///
+/// The cgroup or the host's memory cannot be read.
+pub fn init_memory_hook() -> io::Result<()> {
+    init_memory_hook_with(tidb_cgroup::in_container(), tidb_cgroup::get_memory_limit, host_memory_total)?;
+    mem_total()?;
+    mem_used()?;
+    Ok(())
+}
+
+fn init_memory_hook_with(
+    in_container: bool,
+    cgroup_limit: impl FnOnce() -> io::Result<u64>,
+    physical_total: impl FnOnce() -> io::Result<u64>,
+) -> io::Result<MemorySource> {
+    let logger = tidb_logutil::bg_logger();
+    if in_container {
+        logger.info("use cgroup memory hook because TiDB is in the container", &[]);
+        return Ok(use_cgroup_memory());
+    }
+    let (cgroup, physical) = (cgroup_limit()?, physical_total()?);
+    let fields = [
+        tidb_log::Field::int("cgroupMemorySize", cgroup as i64),
+        tidb_log::Field::int("physicalMemorySize", physical as i64),
+    ];
+    if physical > cgroup && cgroup != 0 {
+        logger.info("use cgroup memory hook", &fields);
+        return Ok(use_cgroup_memory());
+    }
+    logger.info("use physical memory hook", &fields);
+    MEMORY_SOURCE.store(MemorySource::Host as u8, Ordering::Release);
+    Ok(MemorySource::Host)
 }
 
 /// Go `MemTotalCGroup` as sysutil's capacity reader.
@@ -172,14 +200,14 @@ fn sysutil_memory_capacity() -> Result<u64, String> {
 }
 
 fn effective_memory_limit() -> io::Result<u64> {
-    match memory_source()? {
+    match memory_source() {
         MemorySource::Host => host_memory_total(),
         MemorySource::Cgroup => Ok(host_memory_total()?.min(tidb_cgroup::get_memory_limit()?)),
     }
 }
 
 fn effective_memory_usage() -> io::Result<u64> {
-    match memory_source()? {
+    match memory_source() {
         MemorySource::Host => host_memory_used(),
         MemorySource::Cgroup => Ok(host_memory_used()?.min(tidb_cgroup::get_memory_usage()?)),
     }
@@ -564,6 +592,20 @@ pub fn handle_global_mem_arbitrator_runtime() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `InitMemoryHook`: a container uses its cgroup's values whatever the
+    /// limit; elsewhere only a limit below the physical memory selects them.
+    #[test]
+    fn a_container_reads_its_cgroups_memory_whatever_the_limit() {
+        let before = super::MEMORY_SOURCE.load(super::Ordering::Acquire);
+        let choose = |in_container, cgroup: u64| {
+            super::init_memory_hook_with(in_container, || Ok(cgroup), || Ok(100)).unwrap()
+        };
+        use super::MemorySource::{Cgroup, Host};
+        assert_eq!([choose(true, 50), choose(true, 100), choose(true, 0)], [Cgroup, Cgroup, Cgroup]);
+        assert_eq!([choose(false, 50), choose(false, 100), choose(false, 0)], [Cgroup, Host, Host]);
+        super::MEMORY_SOURCE.store(before, super::Ordering::Release);
+    }
 
     /// Go `TestHandleGlobalMemArbitratorRuntime` through the server's own
     /// tick: memory above 70% of the limit leaves a heap profile, and turning

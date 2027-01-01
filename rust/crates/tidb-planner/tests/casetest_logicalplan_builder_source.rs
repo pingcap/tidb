@@ -16,7 +16,7 @@
 
 use tidb_ast::{CiString, Stmt};
 use tidb_model::{ColumnInfo, SchemaState, TableInfo};
-use tidb_planner_coretestsdk::MockInfoSchema;
+use tidb_infoschema::planner_view::PlannerCatalog;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_sessionctx::StmtContext;
 use tidb_planner_core_base::ColumnIdAllocator;
@@ -50,12 +50,13 @@ fn one_column_table(id: i64, name: &str, code: FieldTypeCode, unsigned: bool) ->
 
 /// `CREATE TABLE t1 (c1 int)` / `CREATE TABLE t2 (c1 int unsigned)` /
 /// `CREATE TABLE t3 (c1 bigint unsigned)` (`logical_plan_builder_test.go:64-66`).
-fn type_regression_catalog() -> MockInfoSchema {
-    MockInfoSchema::new(vec![
-        one_column_table(101, "t1", FieldTypeCode::Long, false),
-        one_column_table(102, "t2", FieldTypeCode::Long, true),
-        one_column_table(103, "t3", FieldTypeCode::LongLong, true),
+fn type_regression_catalog() -> PlannerCatalog {
+    tidb_infoschema::mock_info_schema(&[
+        &one_column_table(101, "t1", FieldTypeCode::Long, false),
+        &one_column_table(102, "t2", FieldTypeCode::Long, true),
+        &one_column_table(103, "t3", FieldTypeCode::LongLong, true),
     ])
+    .planner_catalog("test", None)
 }
 
 /// Builds one query against the regression catalog and returns the field type

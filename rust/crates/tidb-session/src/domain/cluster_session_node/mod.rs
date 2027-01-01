@@ -2829,6 +2829,10 @@ fn with_exec_option_of<H, T>(
     // The enclosing statement's pending fold warnings stay its own: Go runs
     // the restricted statement under a statement context of its own.
     let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
+    let restore_session_vars = (!option.use_cur_session)
+        .then_some(option.session_vars_setup.as_ref())
+        .flatten()
+        .and_then(|setup| setup(&mut session.vars));
     let prev_stats_ver = previous(session, TIDB_ANALYZE_VERSION);
     let prev_analyze_snapshot = previous(session, TIDB_ENABLE_ANALYZE_SNAPSHOT);
     let prev_prune_mode = previous(session, TIDB_PARTITION_PRUNE_MODE);
@@ -2890,6 +2894,9 @@ fn with_exec_option_of<H, T>(
                 &[tidb_log::Field::string("error", error.to_string())],
             );
         }
+    }
+    if let Some(restore) = restore_session_vars {
+        restore(&mut session.vars);
     }
     if option.use_cur_session {
         if let Some((state, schema)) = original_snapshot {

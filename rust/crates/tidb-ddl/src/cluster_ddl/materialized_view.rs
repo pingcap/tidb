@@ -453,7 +453,7 @@ pub(crate) fn build_materialized_view_related_table_info_for_modify_column(
     let mut related =
         RelatedTables { load, catalog, op, infos: Vec::new(), indexes: std::collections::HashMap::new() };
     let candidate = base.clone_like_go();
-    if let Some(column) = candidate.columns.iter_deref().find(|column| column.read().id == old.id) {
+    if let Some(column) = candidate.find_column_by_id(old.id) {
         column.write().field_type = new.field_type.clone();
     }
     related.visit(&candidate, &[MvColumnChange { old: old.clone(), new: new.clone() }])?;

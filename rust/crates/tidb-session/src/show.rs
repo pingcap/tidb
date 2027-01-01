@@ -144,6 +144,18 @@ impl tidb_executor::show::exec::ShowExec for Session {
         Session::viewer_state(self)
     }
 
+    fn show_exec_restricted_sql(
+        &mut self,
+        source: &str,
+        options: &[tidb_sqlexec::OptionFuncAlias],
+        sql: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
+        let context = tidb_kv::with_internal_source_type(&self.session_memory.context(), source);
+        self.execute_restricted_sql(&context, options, sql, &[])
+            .map(|(rows, _)| rows)
+            .map_err(|error| DriverError::Mysql(tidb_terror::MysqlError::of_cause(&*error)))
+    }
+
     fn process_registry(&self) -> Option<tidb_sessmgr::ProcessRegistry> {
         self.process.as_ref().map(|guard| guard.registry().clone())
     }

@@ -193,9 +193,9 @@ fn gc_table_stats<C: StatsSessionContext + ?Sized>(
     for row in rows {
         let (is_index, hist_id) = (row.get_int64(0), row.get_int64(1));
         let find = if is_index == 1 {
-            table.indices.iter_deref().any(|index| index.read().id == hist_id)
+            table.find_index_by_id(hist_id).is_some()
         } else {
-            table.columns.iter_deref().any(|column| column.read().id == hist_id)
+            table.find_column_by_id(hist_id).is_some()
         };
         if !find {
             wrap_txn(sctx, |sctx| delete_hist_stats_from_kv(sctx, physical_id, hist_id, is_index))?;

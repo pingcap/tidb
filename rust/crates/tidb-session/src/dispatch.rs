@@ -1101,7 +1101,7 @@ impl Session {
         self.append_warning(
             tidb_context::WarningLevel::Warning,
             1105,
-            format!("skip prepared plan-cache: {reason}"),
+            tidb_context::PlanCacheType::SessionPrepared.skip_message(reason),
         );
     }
 

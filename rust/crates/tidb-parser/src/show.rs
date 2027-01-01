@@ -315,6 +315,8 @@ impl<'sql> Parser<'sql> {
             return self.parse_show_affinity_table_group().map(Some);
         } else if self.is_kw(kw::AFFINITY) {
             (ShowStmtType::Affinity, 1, false, true)
+        } else if self.is_kw(kw::STORAGE_CLASS) && self.is_kw_at(1, kw::TRANSITIONS) {
+            (ShowStmtType::StorageClassTransitions, 2, false, true)
         } else {
             return Ok(None);
         };

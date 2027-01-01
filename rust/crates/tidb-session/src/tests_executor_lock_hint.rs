@@ -124,12 +124,7 @@ fn request_key(req: &dyn Request) -> &[u8] {
 /// Go `requestTableID` (after `rowcodec.RemoveKeyspacePrefix`: the hijacked
 /// client sees API V2 wire keys).
 fn request_table_id(req: &dyn Request) -> i64 {
-    let key = tidb_rowcodec::remove_keyspace_prefix(
-        request_key(req),
-        tidb_config_kerneltype::is_classic(),
-        true,
-        false,
-    );
+    let key = tidb_rowcodec::remove_keyspace_prefix(request_key(req));
     tidb_tablecodec::table_key::decode_table_id(key)
 }
 

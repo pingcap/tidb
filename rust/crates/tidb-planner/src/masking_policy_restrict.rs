@@ -271,7 +271,7 @@ pub fn check_cached_masking_policy_access(
                 tidb_plannererrors::ERR_SCHEMA_CHANGED.gen_with_stack("masking policy table changed"),
             ));
         };
-        let col_info = tbl_info.read().columns.iter_deref().find(|col| col.read().id == check.column_id);
+        let col_info = tbl_info.read().find_column_by_id(check.column_id);
         let Some(col_info) = col_info else {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_SCHEMA_CHANGED.gen_with_stack("masking policy column changed"),
@@ -372,7 +372,7 @@ pub(crate) fn record_fast_plan_masking_policy_reads(
                 schema
                     .columns
                     .iter()
-                    .filter_map(|column| info.columns.iter_deref().find(|col| col.read().id == column.id))
+                    .filter_map(|column| info.find_column_by_id(column.id))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default()

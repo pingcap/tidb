@@ -102,6 +102,7 @@ pub enum ShowStmtType {
     AffinityTableGroups,
     AffinityTableGroupStatus,
     CreateAffinityTableGroup,
+    StorageClassTransitions,
 }
 
 /// Go `ast.ShowStmt`.
@@ -565,6 +566,7 @@ impl ShowStmt {
                     T::ReplicaStatus => out.push_str("REPLICA STATUS"),
                     T::Affinity => out.push_str("AFFINITY"),
                     T::AffinityTableGroups => out.push_str("AFFINITY TABLE GROUPS"),
+                    T::StorageClassTransitions => out.push_str("STORAGE_CLASS TRANSITIONS"),
                     // Go: "Unknown ShowStmt type".
                     _ => {}
                 }

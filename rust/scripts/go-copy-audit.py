@@ -599,7 +599,7 @@ WORD = re.compile(r'[A-Za-z_]\w*')
 TAKES_SELF = re.compile(r"\bfn\s+\w+\s*(?:<[^{;]*?>)?\s*\(\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b")
 # `.name`, but not the end of a range.
 CALLED_ON = re.compile(r'(?<!\.)\.\s*([a-z_]\w*)')
-IN_PATH = re.compile(r'::\s*([a-z_]\w*)')
+IN_PATH = re.compile(r'::\s*([A-Za-z_]\w*)')
 # Support for tests is no product code, whichever crate holds it.
 FOR_TESTS = re.compile(r'test|mock|-integration/')
 # One function or type: the crate, file and line it is in, its code lines, the type

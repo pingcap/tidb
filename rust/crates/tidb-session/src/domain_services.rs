@@ -36,8 +36,7 @@ pub struct DomainServices {
 }
 
 impl Session {
-    /// Installs the domain's services (a cluster node's
-    /// `attach_connection`).
+    /// Installs the services of the domain that opens the session.
     pub fn install_domain_services(&mut self, services: DomainServices) {
         self.domain_services = Some(services);
     }

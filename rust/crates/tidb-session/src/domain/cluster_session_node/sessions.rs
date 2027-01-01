@@ -77,10 +77,6 @@ impl DomainSessions for Domain {
         process.transaction_observer().use_external_owner();
         session.attach_process(connection_id, process);
         session.attach_privileges(self.privileges.clone());
-        session.install_domain_services(crate::domain_services::DomainServices {
-            ddl: Arc::clone(&self.ddl),
-            domain: self.binding_session_factory.clone(),
-        });
         // Go `GetBindingHandle(sctx)` reads the domain's handle at match time:
         // a session opened while the domain initializes (bootstrap, pooled
         // system sessions) matches no global binding until it exists.
@@ -258,6 +254,12 @@ impl DomainSessions for Domain {
             store: None,
         });
         let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);
+        // Go `CreateSessionWithDomain`: every session, a peer request's among
+        // them, has the domain.
+        session.install_domain_services(crate::domain_services::DomainServices {
+            ddl: Arc::clone(&self.ddl),
+            domain: self.binding_session_factory.clone(),
+        });
         session.set_transaction_store(Box::new(storage.clone()));
         // Go reads TIDB_TRX for internal work through the domain's session
         // manager (`InfoSyncer().GetSessionManager()`; `CLUSTER_TIDB_TRX`

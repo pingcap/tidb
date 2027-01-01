@@ -59,7 +59,7 @@ fn scan_context(stack: &UnistoreClusterStack, table: &str, indexes: &[&str]) -> 
 
 /// Go `FetchChunk4Test` over the whole table.
 fn fetch_chunk(scan: &Arc<ScanContext>) -> Chunk {
-    use operator::{compose, AsyncPipeline, Context, Operator};
+    use tidb_dxf_operator::{compose, AsyncPipeline, Context, Operator};
     let start = tidb_tablecodec::table_key::gen_table_record_prefix(scan.physical_id);
     let end = tidb_kv::Key::from_bytes(start.clone()).prefix_next().as_bytes().to_vec();
     let wctx = Arc::new(Context::new());

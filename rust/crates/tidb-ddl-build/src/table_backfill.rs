@@ -253,9 +253,7 @@ fn indexes_by_id(table: &TableCommon, index_ids: &[i64]) -> Result<Vec<Index>, K
 
 fn index_by_id(table: &TableCommon, index_id: i64) -> Result<&Index, KvTableError> {
     table
-        .indexes()
-        .iter()
-        .find(|index| index.read().id == index_id)
+        .index_by_id(index_id)
         .ok_or_else(|| KvTableError::Decode(format!("index {index_id} is not on the table")))
 }
 

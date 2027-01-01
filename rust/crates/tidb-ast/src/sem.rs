@@ -196,6 +196,7 @@ impl crate::ShowStmtType {
             ShowStmtType::AffinityTableGroups => "SHOW AFFINITY TABLE GROUPS",
             ShowStmtType::AffinityTableGroupStatus => "SHOW AFFINITY TABLE GROUP STATUS",
             ShowStmtType::CreateAffinityTableGroup => "SHOW CREATE AFFINITY TABLE GROUP",
+            ShowStmtType::StorageClassTransitions => "SHOW STORAGE_CLASS TRANSITIONS",
             ShowStmtType::DistributionJobs => "SHOW DISTRIBUTION JOB",
             ShowStmtType::Regions => "SHOW TABLE REGIONS",
             ShowStmtType::Distributions => "SHOW DISTRIBUTIONS",

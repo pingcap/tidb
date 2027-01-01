@@ -261,6 +261,31 @@ pub struct JobStepContext {
     /// Go `jobCtx.jobArgs`: the arguments a handler hands to
     /// `updateSchemaVersion`.
     job_args: tidb_goruntime::sync::Mutex<Option<tidb_model::JobArgsValue>>,
+    /// Go `jobCtx.storageClassTransitionManager`.
+    pub(crate) storage_class_transition_manager: Option<std::sync::Arc<crate::storage_class_transition::StorageClassTransitionManager>>,
+    /// The explicit storage-class operations of a multi-schema change.
+    pub(crate) storage_class_transitions: tidb_goruntime::sync::Mutex<PendingStorageClassTransitions>,
+}
+
+impl JobStepContext {
+    /// A step's state under the owner's transition manager.
+    pub(crate) fn new(
+        storage_class_transition_manager: Option<std::sync::Arc<crate::storage_class_transition::StorageClassTransitionManager>>,
+    ) -> Self {
+        Self { storage_class_transition_manager, ..Self::default() }
+    }
+}
+
+/// Go `jobContext`'s `deferStorageClassTransitionStaging`,
+/// `pendingStorageClassTransitions` and `sharedMultiSchemaVersion`.
+#[derive(Debug, Default)]
+pub(crate) struct PendingStorageClassTransitions {
+    /// Whether a sub-job leaves its operation in `pending` for the batch to
+    /// stage once every sub-job has stepped.
+    pub(crate) defer_staging: bool,
+    pub(crate) pending: Vec<crate::storage_class_transition::PendingStorageClassTransition>,
+    /// The version the batch's first sub-job published.
+    pub(crate) shared_multi_schema_version: i64,
 }
 
 /// A shared [`JobStepContext`].
@@ -307,6 +332,20 @@ impl StepSession {
             *slot = Some(self.pool.open_step_session(start_ts, &self.buffer)?);
         }
         Ok(slot.as_ref().expect("just opened").clone())
+    }
+
+    /// Go `flushPendingStorageClassTransitions`: stages what the sub-jobs of a
+    /// multi-schema change left for the end of their batch.
+    pub(crate) fn flush_pending_storage_class_transitions(&self, start_ts: u64) -> Result<(), tidb_terror::MysqlError> {
+        let pending = {
+            let mut transitions =
+                self.step_ctx.storage_class_transitions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            transitions.defer_staging = false;
+            std::mem::take(&mut transitions.pending)
+        };
+        pending.iter().try_for_each(|pending| {
+            pending.stage(&self.sess(start_ts)?, self.step_ctx.storage_class_transition_manager.as_deref())
+        })
     }
 
     /// Go `w.sess.Execute(ctx, sql, label)` in the step's transaction.

@@ -779,15 +779,14 @@ fn async_notify_event(
         }
     }
     // Go `notifier.PubSchemeChangeToStore` over `eventPublishStore`.
-    let mut err = serde_json::to_vec(&event)
-        .map_err(|error| DdlPlanError::Encode(error.to_string()))
-        .and_then(|event| {
-            use tidb_sqlescape::SqlArg;
-            let args = [SqlArg::Signed(job.id), SqlArg::Signed(sub_job_id), SqlArg::bytes(Some(&event))];
-            txn.execute(tidb_ddl_notifier::TABLE_STORE_INSERT, "ddl_notifier", &args)
-                .map_err(DdlPlanError::from_mysql_error)
-        })
-        .err();
+    let mut err = tidb_ddl_notifier::table_store_insert(
+        job.id,
+        sub_job_id,
+        &event,
+        |error| DdlPlanError::Encode(error.to_string()),
+        |sql, args| txn.execute(sql, "ddl_notifier", args).map_err(DdlPlanError::from_mysql_error),
+    )
+    .err();
     tidb_failpoint::inject_call_ref::<AfterAsyncNotifyEvent>(
         "github.com/pingcap/tidb/pkg/ddl/afterAsyncNotifyEvent",
         |f| f(job, &mut err),

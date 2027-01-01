@@ -1958,6 +1958,8 @@ fn a_utf8mb4_column_validates_its_bytes_and_a_binary_column_does_not() {
 #[test]
 fn every_information_schema_cell_matches_its_declared_column_type() {
     let _config = crate::testkit::no_status_server();
+    // TIKV_STORAGE_CLASS_TRANSITIONS exists under `enable-storage-class` alone.
+    tidb_config::config_tree::config::update_global(|config| config.enable_storage_class = true);
     let mut session = Session::new();
     session
         .run(

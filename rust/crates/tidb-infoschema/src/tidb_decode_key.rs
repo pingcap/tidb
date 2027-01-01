@@ -217,9 +217,7 @@ fn decode_index(
     let mut output = Map::new();
     if let Some(table) = table {
         let index = table
-            .indexes()
-            .iter()
-            .find(|index| index.read().id == index_id)
+            .index_by_id(index_id)
             .ok_or_else(|| {
                 format!(
                     "index not found when decoding index key: {}",

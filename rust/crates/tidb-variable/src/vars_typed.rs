@@ -2160,8 +2160,15 @@ mod tests {
             vars.set_system("tidb_pipelined_dml_resource_policy", value.to_owned())
         };
         assert!(!vars.bulk_dml_enabled());
-        vars.set_system("tidb_dml_type", "bulk".to_owned()).unwrap();
-        assert!(vars.bulk_dml_enabled());
+        let bulk = vars.set_system("tidb_dml_type", "bulk".to_owned());
+        if tidb_config_kerneltype::is_classic() {
+            bulk.unwrap();
+            assert!(vars.bulk_dml_enabled());
+        } else {
+            let want = "tidb_dml_type is not supported in the next generation of TiDB";
+            assert_eq!(bulk.unwrap_err().message, want);
+            assert!(!vars.bulk_dml_enabled());
+        }
         vars.set_system("tidb_dml_type", "standard".to_owned()).unwrap();
         assert!(!vars.bulk_dml_enabled());
         // not supported yet.

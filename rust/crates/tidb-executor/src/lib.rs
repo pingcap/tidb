@@ -74,6 +74,7 @@ pub mod staticrecordset;
 pub mod stmt_ctx_build;
 mod statement_request;
 pub mod statement_ru_calculator;
+mod storage_class_transition;
 mod statement_ru_expr;
 mod statement_ru_mpp;
 pub mod statement_ru_plan_walk;

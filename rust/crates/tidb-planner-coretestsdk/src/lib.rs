@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Complete Rust mapping of Go `pkg/planner/util/coretestsdk`.
+//! Go `pkg/planner/util/coretestsdk`: the planner tests' table fixtures.
 //!
-//! This crate is planner test support. It supplies the pinned package's exact
-//! metadata fixtures through the planner's existing [`TableSource`] seam; it
-//! does not add a production optimizer path.
+//! Go's `PlannerSuite` over them (`CreatePlannerSuite`, `CreatePlannerSuiteElems`, `MockContext`,
+//! `MockPartitionInfoSchema`) has no port: the tests here plan through a
+//! session or the plan builder's own `TestCatalog`.
 
 // Every test binary runs on jemalloc, as the server binary does.
-use tidb_model::TableInfoHolder;
 #[cfg(test)]
 use tidb_jemalloc as _;
 
@@ -30,15 +29,10 @@ use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_model::serde_helpers::GoValueSlice;
 use tidb_model::table::ViewInfo;
 use tidb_model::{
-    ColumnInfo, DBInfo, IndexColumn, IndexInfo, PartitionDefinition, PartitionInfo, SchemaState,
+    ColumnInfo, IndexColumn, IndexInfo, PartitionDefinition, PartitionInfo, SchemaState,
     TableInfo,
 };
 use tidb_parser::auth::UserIdentity;
-use tidb_infoschema::table_source::{SourceColumn, TableSource};
-use tidb_infoschema::table_source::SourceView;
-use tidb_infoschema::table_source::SourceTable;
-
-const DEFAULT_DIV_PRECISION_INCREMENT: u32 = 4;
 
 fn long_type() -> FieldType {
     FieldType::parser(FieldTypeCode::Long)
@@ -363,16 +357,6 @@ fn definition(id: i64, name: &str) -> PartitionDefinition {
     }
 }
 
-/// Go `MockPartitionInfoSchema`.
-pub fn mock_partition_info_schema(definitions: Vec<PartitionDefinition>) -> MockInfoSchema {
-    MockInfoSchema::new(vec![partitioned_table(
-        1,
-        "t",
-        PartitionType::RANGE,
-        definitions,
-    )])
-}
-
 /// Go `MockRangePartitionTable`.
 pub fn mock_range_partition_table() -> TableInfo {
     let mut p1 = definition(41, "p1");
@@ -498,263 +482,6 @@ pub fn get_field_value(prefix: &str, row: &str) -> String {
         }
     }
     String::new()
-}
-
-fn source_table(table: GoShared<TableInfo>) -> SourceTable {
-    let info = table.read();
-    let columns = std::sync::Arc::new(info.columns.iter_deref().map(SourceColumn::new).collect());
-    let (partition_definition_names, partition_definition_ids) = info
-        .partition
-        .as_ref()
-        .map(|partition| {
-            let definitions = partition.read().definitions.snapshot();
-            (
-                definitions
-                    .iter()
-                    .map(|definition| definition.name.original().to_owned())
-                    .collect(),
-                definitions.iter().map(|definition| definition.id).collect(),
-            )
-        })
-        .unwrap_or_default();
-    { let mut fixture = SourceTable {
-        db_info: Some(test_db_info()),
-        table_info: Some(table.clone()),
-        db_name: "test".to_owned(),
-        physical_table_id: info.id,
-        columns,
-        ..SourceTable::default()
-    }; fixture.set_is_partitioned(info.partition.is_some()); fixture.set_partition_definition_names(partition_definition_names); fixture.set_partition_definition_ids(partition_definition_ids); fixture }
-}
-
-fn test_db_info() -> GoShared<DBInfo> {
-    GoShared::new(DBInfo {
-        name: CiString::new("test"),
-        state: SchemaState::PUBLIC,
-        ..DBInfo::default()
-    })
-}
-
-/// Rust infoschema counterpart for the package fixtures.
-#[derive(Clone, Debug, Default)]
-pub struct MockInfoSchema {
-    tables: Vec<GoShared<TableInfo>>,
-    sources: Vec<SourceTable>,
-    views: Vec<SourceView>,
-}
-
-impl MockInfoSchema {
-    /// Go `infoschema.MockInfoSchema` over the supplied tables.
-    #[must_use]
-    pub fn new(tables: Vec<TableInfo>) -> Self {
-        let tables: Vec<_> = tables.into_iter().map(GoShared::new).collect();
-        let mut sources = Vec::new();
-        let mut views = Vec::new();
-        for table in &tables {
-            let info = table.read();
-            if let Some(view) = &info.view {
-                let view = view.read();
-                views.push(SourceView {
-                    db_info: Some(test_db_info()),
-                    table_info: Some(table.clone()),
-                    db_name: "test".to_owned(),
-                    view_name: info.name.original().to_owned(),
-                    select_sql: view.select_stmt.clone(),
-                    table_id: info.id,
-                    view_cols: view
-                        .cols
-                        .iter()
-                        .map(|name| name.original().to_owned())
-                        .collect(),
-                    columns: info.columns.iter_deref().map(SourceColumn::new).collect(),
-                    definer: view.definer.clone(),
-                    security_definer: view.security == tidb_ast::ViewSecurity::DEFINER,
-                });
-            } else {
-                drop(info);
-                sources.push(source_table(table.clone()));
-            }
-        }
-        Self {
-            tables,
-            sources,
-            views,
-        }
-    }
-
-    /// All model tables in source order, including views.
-    #[must_use]
-    pub fn tables(&self) -> &[GoShared<TableInfo>] {
-        &self.tables
-    }
-}
-
-impl TableSource for MockInfoSchema {
-    fn current_database(&self) -> &str {
-        "test"
-    }
-
-    fn find_table(&self, db_name: &str, table_name: &str) -> Option<&SourceTable> {
-        db_name.eq_ignore_ascii_case("test").then(|| {
-            self.sources
-                .iter()
-                .find(|table| table.table_name().eq_ignore_ascii_case(table_name))
-        })?
-    }
-
-    fn database_exists(&self, db_name: &str) -> bool {
-        db_name.eq_ignore_ascii_case("test")
-    }
-
-    fn find_view(&self, db_name: &str, view_name: &str) -> Option<&SourceView> {
-        db_name.eq_ignore_ascii_case("test").then(|| {
-            self.views
-                .iter()
-                .find(|view| view.view_name.eq_ignore_ascii_case(view_name))
-        })?
-    }
-}
-
-/// Rust counterpart of Go's planner-test mock context.
-#[derive(Clone, Debug)]
-pub struct MockContext {
-    info_schema: MockInfoSchema,
-    current_database: String,
-    div_precision_increment: u32,
-}
-
-impl MockContext {
-    /// The bound infoschema.
-    #[must_use]
-    pub const fn info_schema(&self) -> &MockInfoSchema {
-        &self.info_schema
-    }
-
-    /// Go `SessionVars.CurrentDB`.
-    #[must_use]
-    pub fn current_database(&self) -> &str {
-        &self.current_database
-    }
-
-    /// The statement's snapshot of Go `SessionVars.DivPrecisionIncrement`.
-    #[must_use]
-    pub const fn div_precision_increment(&self) -> u32 {
-        self.div_precision_increment
-    }
-}
-
-impl TableSource for MockContext {
-    fn current_database(&self) -> &str {
-        &self.current_database
-    }
-
-    fn find_table(&self, db_name: &str, table_name: &str) -> Option<&SourceTable> {
-        self.info_schema.find_table(db_name, table_name)
-    }
-
-    fn database_exists(&self, db_name: &str) -> bool {
-        self.info_schema.database_exists(db_name)
-    }
-
-    fn find_view(&self, db_name: &str, view_name: &str) -> Option<&SourceView> {
-        self.info_schema.find_view(db_name, view_name)
-    }
-}
-
-/// Go `MockContext`.
-pub fn mock_context() -> MockContext {
-    MockContext {
-        info_schema: MockInfoSchema::default(),
-        current_database: "test".to_owned(),
-        div_precision_increment: DEFAULT_DIV_PRECISION_INCREMENT,
-    }
-}
-
-/// Stateless façade for Go's reusable configured parser.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PlannerParser;
-
-impl PlannerParser {
-    /// Parses with window functions and strict DOUBLE checking enabled.
-    pub fn parse(&self, sql: &str) -> Result<tidb_ast::Stmt, tidb_parser::ParseError> {
-        tidb_parser::parse(sql)
-    }
-}
-
-/// Go `PlannerSuite` adapted to Rust ownership.
-#[derive(Clone, Debug)]
-pub struct PlannerSuite {
-    parser: PlannerParser,
-    info_schema: MockInfoSchema,
-    context: MockContext,
-}
-
-impl PlannerSuite {
-    /// Go `GetParser`.
-    pub const fn get_parser(&self) -> &PlannerParser {
-        &self.parser
-    }
-
-    /// Go `GetIS`.
-    pub const fn get_is(&self) -> &MockInfoSchema {
-        &self.info_schema
-    }
-
-    /// Go `GetSCtx`.
-    pub const fn get_sctx(&self) -> &MockContext {
-        &self.context
-    }
-
-    /// Go `GetCtx`; both context accessors alias the same Rust value.
-    pub const fn get_ctx(&self) -> &MockContext {
-        &self.context
-    }
-
-    /// Go `Close`. Rust starts no stats goroutine, so dropping/closing is
-    /// intentionally harmless.
-    pub fn close(&mut self) {}
-}
-
-/// Go `CreatePlannerSuite`.
-pub fn create_planner_suite(context: MockContext, info_schema: MockInfoSchema) -> PlannerSuite {
-    PlannerSuite {
-        parser: PlannerParser,
-        info_schema,
-        context,
-    }
-}
-
-/// Go `CreatePlannerSuiteElems`.
-pub fn create_planner_suite_elems() -> PlannerSuite {
-    let mut tables = vec![
-        mock_signed_table(),
-        mock_unsigned_table(),
-        mock_view(),
-        mock_no_pk_table(),
-        mock_range_partition_table(),
-        mock_hash_partition_table(),
-        mock_list_partition_table(),
-        mock_state_none_column_table(),
-        mock_global_index_hash_partition_table(),
-    ];
-    let mut id = 1_i64;
-    for table in &mut tables {
-        table.id = id;
-        id += 1;
-        if let Some(partition) = &table.partition {
-            let mut partition = partition.write();
-            let mut definitions = partition.definitions.snapshot();
-            for definition in &mut definitions {
-                definition.id = id;
-                id += 1;
-            }
-            partition.definitions = GoSharedSlice::from_vec(definitions);
-        }
-    }
-    let schema = MockInfoSchema::new(tables);
-    let mut context = mock_context();
-    context.info_schema = schema.clone();
-    create_planner_suite(context, schema)
 }
 
 #[cfg(test)]
@@ -1059,27 +786,5 @@ mod tests {
             state_none.columns.iter_deref().nth(2).unwrap().read().state,
             SchemaState::NONE
         );
-    }
-
-    #[test]
-    fn suite_reassigns_table_and_partition_ids_in_source_order() {
-        let mut suite = create_planner_suite_elems();
-        assert!(std::ptr::eq(suite.get_sctx(), suite.get_ctx()));
-        assert_eq!(suite.get_ctx().current_database(), "test");
-        assert_eq!(suite.get_ctx().div_precision_increment(), 4);
-        let ids: Vec<_> = suite
-            .get_is()
-            .tables()
-            .iter()
-            .map(|table| table.read().id)
-            .collect();
-        assert_eq!(ids, [1, 2, 3, 4, 5, 8, 11, 14, 15]);
-        assert!(suite.get_is().find_table("TEST", "T").is_some());
-        assert!(suite.get_is().find_view("test", "V").is_some());
-        suite
-            .get_parser()
-            .parse("SELECT row_number() OVER ()")
-            .unwrap();
-        suite.close();
     }
 }

@@ -135,15 +135,11 @@
         assert!(catalog
             .kv_table_by_id(table_id)
             .unwrap()
-            .indexes()
-            .iter()
-            .any(|index| index.read().id == 7));
+            .index_by_id(7).is_some());
         assert!(!original
             .kv_table_by_id(table_id)
             .unwrap()
-            .indexes()
-            .iter()
-            .any(|index| index.read().id == 7));
+            .index_by_id(7).is_some());
         assert!(!Arc::ptr_eq(&first, &after_index), "the view is rebuilt");
         assert!(
             after_index

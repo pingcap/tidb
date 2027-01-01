@@ -832,9 +832,7 @@ impl TableInfo {
 
     /// Go `FindIndexNameByID`: the (lower-cased) name of index `id`, or "".
     pub fn find_index_name_by_id(&self, id: i64) -> String {
-        self.indices
-            .iter_deref()
-            .find(|index| index.read().id == id)
+        self.find_index_by_id(id)
             .map_or_else(String::new, |index| {
                 index.read().name.lowercase().to_owned()
             })

@@ -31,7 +31,7 @@ use tidb_model::index::IndexInfo;
 use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
-use tidb_table::tables::{Index, TableCommon};
+use tidb_table::tables::TableCommon;
 
 fn index(id: i64, name: &str) -> IndexInfo {
     IndexInfo {
@@ -42,66 +42,23 @@ fn index(id: i64, name: &str) -> IndexInfo {
     }
 }
 
-/// Go `infoschema.MockInfoSchema(tblInfos)`: the schema `test` with each
-/// table built over its `TableInfo` (`tables.MockTableFromMeta`).
 fn catalog() -> SessionExtendedInfoSchema {
-    let database = GoShared::new(DBInfo {
-            id: 1,
-            name: CiString::new("test"),
-            deprecated_tables: vec![
-                TableInfo {
-                    id: 1,
-                    name: CiString::new("table1"),
-                    indices: vec![index(1, "index1")].into(),
-                    ..TableInfo::default()
-                },
-                TableInfo {
-                    id: 2,
-                    name: CiString::new("table2"),
-                    ..TableInfo::default()
-                },
-                TableInfo {
-                    id: 3,
-                    name: CiString::new("table3"),
-                    indices: vec![index(4, "index4")].into(),
-                    partition: Some(GoShared::new(PartitionInfo {
-                        enable: true,
-                        definitions: vec![
-                            PartitionDefinition {
-                                id: 5,
-                                name: CiString::new("p0"),
-                                ..PartitionDefinition::default()
-                            },
-                            PartitionDefinition {
-                                id: 6,
-                                name: CiString::new("p1"),
-                                ..PartitionDefinition::default()
-                            },
-                        ]
-                        .into(),
-                        ..PartitionInfo::default()
-                    })),
-                    ..TableInfo::default()
-                },
-            ]
-            .into(),
-            ..DBInfo::default()
-        });
-    let mut catalog =
-        SessionExtendedInfoSchema::init_with_db_infos(vec![database.clone()], Vec::new(), Vec::new(), 1);
-    for table in database.read().deprecated_tables.iter_deref() {
-        // Go `MockTableFromMeta`: the table over its `TableInfo`, with an
-        // index per `IndexInfo` (these tables have no columns).
-        let table = table.read().clone();
-        let name = table.name.original().to_owned();
-        let indices = table.indices.iter_deref().collect::<Vec<_>>();
-        let mut built = TableCommon::loaded(table, Vec::new());
-        for index in indices {
-            built.add_index(Index::new(index.read().clone(), Vec::new()), false);
-        }
-        catalog.register_kv_in("test", &name, built).unwrap();
-    }
-    catalog
+    let table = |id, name: &str, indices: Vec<IndexInfo>| TableInfo {
+        id,
+        name: CiString::new(name),
+        indices: indices.into(),
+        ..TableInfo::default()
+    };
+    let definition = |id, name| PartitionDefinition { id, name: CiString::new(name), ..PartitionDefinition::default() };
+    let partitioned = TableInfo {
+        partition: Some(GoShared::new(PartitionInfo {
+            enable: true,
+            definitions: vec![definition(5, "p0"), definition(6, "p1")].into(),
+            ..PartitionInfo::default()
+        })),
+        ..table(3, "table3", vec![index(4, "index4")])
+    };
+    tidb_infoschema::mock_info_schema(&[&table(1, "table1", vec![index(1, "index1")]), &table(2, "table2", Vec::new()), &partitioned])
 }
 
 fn record_key(table_id: i64, handle: TableHandle) -> Vec<u8> {

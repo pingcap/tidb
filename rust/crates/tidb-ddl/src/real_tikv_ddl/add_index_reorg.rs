@@ -218,9 +218,7 @@ fn check_column_data(
 ) -> Result<Option<MysqlError>, MysqlError> {
     let old_column = check
         .table
-        .columns
-        .iter_deref()
-        .find(|column| column.read().id == check.old_column_id)
+        .find_column_by_id(check.old_column_id)
         .map(|column| column.read().clone_like_go())
         .ok_or_else(|| MysqlError::unknown("the modified column is absent"))?;
     match crate::cluster_ddl::modify_column::check_modify_column_data(
@@ -1097,7 +1095,7 @@ fn reorg_panic_message(reorg: &AddIndexReorg) -> String {
         return format!("reorganize partition for table `{name}` panic");
     }
     if let Some(column) = &reorg.column {
-        let old_column = table.columns.iter_deref().find(|stored| stored.read().id == column.old_column_id);
+        let old_column = table.find_column_by_id(column.old_column_id);
         let old_name = old_column.map(|stored| stored.read().name.original().to_owned()).unwrap_or_default();
         return format!("modify table `{name}` column `{old_name}` panic");
     }

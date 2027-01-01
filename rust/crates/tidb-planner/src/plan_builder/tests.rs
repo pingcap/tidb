@@ -658,7 +658,7 @@ fn indexed_virtual_generated_expression_is_substituted_by_the_ordinary_rule() {
 #[test]
 fn test_partitioned_table_sets_the_partition_processor_flag() {
     let mut harness = Harness::new(catalog());
-    harness.catalog.tables[0].set_is_partitioned(true);
+    crate::plan_builder::test_catalog::set_partitioned(&mut harness.catalog.tables[0]);
     harness.catalog.tables[0].set_partition_definition_names(vec!["p0".to_owned(), "p1".to_owned()]);
     harness.catalog.tables[0].partition_def_idx = Some(1);
     let mut builder = harness.builder();
@@ -672,7 +672,7 @@ fn test_partitioned_table_sets_the_partition_processor_flag() {
 fn test_dynamic_partition_pruning_retains_global_index_paths() {
     let mut harness = Harness::new(catalog());
     let table = &mut harness.catalog.tables[0];
-    table.set_is_partitioned(true);
+    crate::plan_builder::test_catalog::set_partitioned(table);
     table.set_partition_definition_names(vec!["p0".to_owned(), "p1".to_owned()]);
     table.table_indices()[0].write().global = true;
 
@@ -717,7 +717,7 @@ fn test_partition_clause_matches_partition_metadata() {
         .expect_err("a partition clause on a nonpartitioned table is rejected");
     assert!(error.equal(&tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED));
 
-    harness.catalog.tables[0].set_is_partitioned(true);
+    crate::plan_builder::test_catalog::set_partitioned(&mut harness.catalog.tables[0]);
     harness.catalog.tables[0].set_partition_definition_names(vec!["p0".to_owned()]);
     let mut builder = harness.builder();
     builder

@@ -539,26 +539,47 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
     }
 
     /// Go `structure.NewHashReverseIter`.
-    pub fn hash_reverse_iter(&mut self, key: &[u8]) -> Result<ReverseHashIterator<T::Error>, T::Error> {
-        self.new_hash_reverse_iter(key, None)
+    pub fn new_hash_reverse_iter(&mut self, key: &[u8]) -> Result<ReverseHashIterator<T::Error>, T::Error> {
+        self.reverse_iter(key, &[], &[])
     }
 
-    fn new_hash_reverse_iter(
+    /// Go `structure.NewHashReverseIterWithLowerBound`: the scan ends at
+    /// `lower_bound_field`, inclusive; an empty one leaves it unbounded.
+    pub fn new_hash_reverse_iter_with_lower_bound(
         &mut self,
         key: &[u8],
-        field: Option<&[u8]>,
+        lower_bound_field: &[u8],
+    ) -> Result<ReverseHashIterator<T::Error>, T::Error> {
+        self.reverse_iter(key, &[], lower_bound_field)
+    }
+
+    /// Go `structure.NewHashReverseIterBeginWithField`, inclusive of `field`.
+    pub fn new_hash_reverse_iter_begin_with_field(
+        &mut self,
+        key: &[u8],
+        field: &[u8],
+    ) -> Result<ReverseHashIterator<T::Error>, T::Error> {
+        self.reverse_iter(key, field, &[])
+    }
+
+    /// Go `structure.newHashReverseIter`; its callers give one bound at most.
+    fn reverse_iter(
+        &mut self,
+        key: &[u8],
+        field: &[u8],
+        lower_bound_field: &[u8],
     ) -> Result<ReverseHashIterator<T::Error>, T::Error> {
         let data_prefix = self.hash_data_key_prefix(key);
         // Go starts at PrefixNext of either the whole hash prefix or the
         // encoded begin field; the raw contract expresses the same bound as
         // an inclusive upper key.
-        let upper = match field {
-            None | Some(&[]) => None,
-            Some(field) => Some(self.hash_data_key(key, field)),
+        let iterator = if lower_bound_field.is_empty() {
+            let upper = (!field.is_empty()).then(|| self.hash_data_key(key, field));
+            self.transaction.reverse_scan_prefix(&data_prefix, upper.as_deref())?
+        } else {
+            let lower = self.hash_data_key(key, lower_bound_field);
+            self.transaction.reverse_scan_prefix_with_lower_bound(&data_prefix, Some(&lower))?
         };
-        let iterator = self
-            .transaction
-            .reverse_scan_prefix(&data_prefix, upper.as_deref())?;
         Ok(ReverseHashIterator {
             iterator,
             prefix: self.prefix.clone(),

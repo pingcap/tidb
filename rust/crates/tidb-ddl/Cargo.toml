@@ -25,12 +25,14 @@ tidb-traceevent = { path = "../tidb-traceevent" }
 tidb-tracing = { path = "../tidb-tracing" }
 foldhash.workspace = true
 tidb-go-semver = { path = "../tidb-go-semver" }
+tidb-generic = { path = "../tidb-generic" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-ddl-ingest = { path = "../tidb-ddl-ingest" }
 tidb-ddl-copr = { path = "../tidb-ddl-copr" }
 tidb-distsql = { path = "../tidb-distsql" }
 tidb-errctx = { path = "../tidb-errctx" }
 tidb-execdetails = { path = "../tidb-execdetails" }
+tidb-extworkload = { path = "../tidb-extworkload" }
 tidb-memory = { path = "../tidb-memory" }
 prost.workspace = true
 tidb-ingestor-ingestctrl = { path = "../tidb-ingestor-ingestctrl" }

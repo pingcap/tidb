@@ -441,7 +441,7 @@ impl PointGetExecutor {
             Ok(handle) => handle,
             Err(error) => return ExecError::unsupported(format!("{error:?}")),
         };
-        let Some(index) = self.output.table.plan_indexes().find(|index| index.read().id == index_id) else {
+        let Some(index) = self.output.table.index_by_id(index_id) else {
             return ExecError::internal("a unique-index point get lost its index");
         };
         let tbl = self.output.table.read_meta().clone();
@@ -833,8 +833,7 @@ pub(crate) fn unique_index_point_values(
     desc: bool,
 ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
     let index = table
-        .plan_indexes()
-        .find(|index| index.read().id == index_id)
+        .index_by_id(index_id)
         .ok_or_else(|| DriverError::unsupported("physical point-get index ID is absent"))?;
     if !index.read().unique || index.read().has_prefix_index() {
         return Err(DriverError::unsupported(
@@ -965,8 +964,7 @@ pub(crate) fn prune_partitions(
     let index = match point.index_id {
         Some(index_id) => Some(
             table
-                .plan_indexes()
-                .find(|index| index.read().id == index_id)
+                .index_by_id(index_id)
                 .ok_or_else(|| DriverError::unsupported("point partition index is absent"))?,
         ),
         None => None,

@@ -477,6 +477,28 @@ fn discard_revertible_sub_job_failure(
     err
 }
 
+/// The step's deferred storage-class operations, empty before and after a
+/// multi-schema change's step.
+struct StorageClassTransitionBatch(crate::job_txn::JobStepContextRef);
+
+impl StorageClassTransitionBatch {
+    fn new(step_ctx: &crate::job_txn::JobStepContextRef) -> Self {
+        let batch = Self(std::sync::Arc::clone(step_ctx));
+        *batch.lock() = Default::default();
+        batch
+    }
+
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, crate::job_txn::PendingStorageClassTransitions> {
+        self.0.storage_class_transitions.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for StorageClassTransitionBatch {
+    fn drop(&mut self) {
+        *self.lock() = Default::default();
+    }
+}
+
 /// Go `onMultiSchemaChange`.
 pub(super) fn on_multi_schema_change(
     txn: &mut JobTxn<'_>,
@@ -492,6 +514,7 @@ pub(super) fn on_multi_schema_change(
     };
     let sub_jobs = sub_jobs_of(&active.job);
     let revertible = info.read().revertible;
+    let storage_class_transitions = StorageClassTransitionBatch::new(&txn.session().step_ctx);
     if revertible {
         if active.job.is_rollingback() {
             // Roll back or cancel the sub-jobs in reverse order.
@@ -631,6 +654,7 @@ pub(super) fn on_multi_schema_change(
         let step_ctx = std::sync::Arc::clone(&txn.session().step_ctx);
         *step_ctx.multi_schema_diff.lock().unwrap() = Some(Vec::new());
         let take_multi_schema_infos = || step_ctx.multi_schema_diff.lock().unwrap().take().unwrap_or_default();
+        storage_class_transitions.lock().defer_staging = true;
         // Step every sub-job past its revertible point at once, under the
         // one schema version the first of them publishes.
         let mut merged = job_only_write(active.job.id, Vec::new());
@@ -682,13 +706,20 @@ pub(super) fn on_multi_schema_change(
             let proxy_version = step.write.schema_version;
             if version == 0 && proxy_version != 0 {
                 version = proxy_version;
+                storage_class_transitions.lock().shared_multi_schema_version = proxy_version;
             }
             sub.write().from_proxy_job(&proxy.job, proxy_version);
             active.job.resume_reason = proxy.job.resume_reason.clone();
             if proxy.job.is_pausing_or_paused_by_system_for_kv_disk_full() {
                 // Promoting the pause commits changes made by preceding
-                // sub-jobs, so their shared multi-table diff must be committed
-                // with them.
+                // sub-jobs, so their deferred history and shared multi-table
+                // diff must be committed with them.
+                if let Err(error) = subs.session().flush_pending_storage_class_transitions(start_ts) {
+                    let error = DdlPlanError::from_mysql_error(error);
+                    take_multi_schema_infos();
+                    set_step_outcome(txn, super::step_savepoint::discard_step_outcome(Some(error.clone()), None));
+                    return Err(error);
+                }
                 if action_types.len() > 1 && version != 0 {
                     let mut diff = SchemaDiff {
                         version,
@@ -783,6 +814,13 @@ pub(super) fn on_multi_schema_change(
                 return Err(error);
             }
             merged.diff = diff;
+        }
+        if let Err(error) = txn.session().flush_pending_storage_class_transitions(start_ts) {
+            // Staging is part of the same transaction as the table changes:
+            // the whole batch retries cleanly.
+            let error = DdlPlanError::from_mysql_error(error);
+            set_step_outcome(txn, super::step_savepoint::discard_step_outcome(Some(error.clone()), None));
+            return Err(error);
         }
         merged.schema_version = version;
         active.job.mark_non_revertible();
