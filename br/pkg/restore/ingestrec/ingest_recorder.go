@@ -214,9 +214,10 @@ func (i *IngestRecorder) UpdateIndexInfo(ctx context.Context, infoSchema infosch
 				col := tblInfo.Columns[column.Offset]
 				if col.Hidden {
 					// (expression)
-					// the generated expression string can be directly add into sql
+					// the generated expression string can be directly add into sql,
+					// but ColumnList is later used as a format string, so escape %.
 					columnListBuilder.WriteByte('(')
-					columnListBuilder.WriteString(col.GeneratedExprString)
+					columnListBuilder.WriteString(strings.ReplaceAll(col.GeneratedExprString, "%", "%%"))
 					columnListBuilder.WriteByte(')')
 				} else {
 					// columnName
