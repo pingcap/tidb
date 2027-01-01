@@ -45,6 +45,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
@@ -663,10 +664,23 @@ func (s *mvScan) distSQLScanConcurrency() int {
 	return max(total/indexes, 1)
 }
 
+func (s *mvScan) newChunkTracker() func(int64) {
+	var tracked int64
+	return func(usage int64) {
+		if s.memTracker == nil {
+			return
+		}
+		prev := tracked
+		// Consume can panic on quota after applying the delta.
+		tracked = usage
+		s.memTracker.Consume(tracked - prev)
+	}
+}
+
 func (s *mvScan) processChunks(
 	ctx context.Context, result distsql.SelectResult, fields []*types.FieldType,
 	pass mvScanPass, out *mvScanResult, newWorker func(mvChunkWorker) func(*chunk.Chunk) error,
-) error {
+) (err error) {
 	defer terror.Call(result.Close)
 	vars := s.se.GetSessionVars()
 	n := s.chunkWorkerConcurrency()
@@ -683,12 +697,27 @@ func (s *mvScan) processChunks(
 	}
 	newChunk := func() *chunk.Chunk { return chunk.New(fields, vars.InitChunkSize, vars.MaxChunkSize) }
 	if n == 1 {
-		process := newProcessor(vars.StmtCtx, out, nil)
+		defer func() {
+			if r := recover(); r != nil {
+				recoveredErr, ok := r.(error)
+				if !ok || !(exeerrors.ErrMemoryExceedForQuery.Equal(recoveredErr) ||
+					exeerrors.ErrMemoryExceedForInstance.Equal(recoveredErr) ||
+					exeerrors.ErrQueryInterrupted.Equal(recoveredErr) ||
+					exeerrors.ErrMaxExecTimeExceeded.Equal(recoveredErr)) {
+					panic(r)
+				}
+				err = recoveredErr
+			}
+		}()
+		trackChunk := s.newChunkTracker()
+		defer trackChunk(0)
+		process := newProcessor(vars.StmtCtx, out, trackChunk)
 		chk := newChunk()
 		for {
 			if err := result.Next(ctx, chk); err != nil || chk.NumRows() == 0 {
 				return err
 			}
+			trackChunk(chk.MemoryUsage())
 			if err := process(chk); err != nil {
 				return err
 			}
@@ -724,16 +753,7 @@ func (s *mvScan) processChunks(
 		sc.SetErrLevels(vars.StmtCtx.ErrLevels())
 		contexts[i] = sc
 		locals[i] = out.newLocal()
-		var tracked int64
-		trackChunk := func(usage int64) {
-			if s.memTracker == nil {
-				return
-			}
-			prev := tracked
-			// Consume can panic on quota after applying the delta.
-			tracked = usage
-			s.memTracker.Consume(tracked - prev)
-		}
+		trackChunk := s.newChunkTracker()
 		process := newProcessor(sc, locals[i], trackChunk)
 		group.Go(func() error {
 			chk := newChunk()
