@@ -769,7 +769,8 @@ func (l *Lightning) handleGetOneTask(w http.ResponseWriter, req *http.Request, t
 		return
 	}
 
-	json, err := json.Marshal(task)
+	// return the same config as the one printed in the log
+	json, err := json.Marshal(task.Redacted())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "unable to serialize task", err)
 		return
