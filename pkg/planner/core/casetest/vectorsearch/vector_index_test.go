@@ -497,3 +497,132 @@ func TestVectorSearchHeavyFunction(t *testing.T) {
 		}
 	})
 }
+
+func TestANNIndexTopKOverflow(t *testing.T) {
+	store := testkit.CreateMockStoreWithSchemaLease(t, 1*time.Second, mockstore.WithMockTiFlash(2))
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t_ann_overflow")
+	tk.MustExec(`
+		create table t_ann_overflow (
+			id int primary key,
+			v vector(2) not null,
+			vector index idx_l2 ((vec_l2_distance(v))) using hnsw
+		)
+	`)
+	tk.MustExec("insert into t_ann_overflow values (1, '[1,0]'), (2, '[3,0]'), (3, '[8,0]')")
+
+	dom := domain.GetDomain(tk.Session())
+	testkit.SetTiFlashReplica(t, dom, "test", "t_ann_overflow")
+	tk.MustExec("set @@tidb_isolation_read_engines = 'tiflash'")
+
+	explainText := func(sql string) string {
+		rows := tk.MustQuery("explain format = 'brief' " + sql).Rows()
+		lines := make([]string, 0, len(rows))
+		for _, row := range rows {
+			parts := make([]string, 0, len(row))
+			for _, col := range row {
+				parts = append(parts, fmt.Sprint(col))
+			}
+			lines = append(lines, strings.Join(parts, "\t"))
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	// Control: fits within uint32 (including exact math.MaxUint32 boundary) uses ANN index.
+	for _, tc := range []struct {
+		name      string
+		sql       string
+		wantLimit string
+	}{
+		{
+			name:      "small limit without index hint",
+			sql:       "select id from t_ann_overflow order by vec_l2_distance(v, '[1,0]') limit 3",
+			wantLimit: "annIndex:L2(v..[1,0], limit:3)",
+		},
+		{
+			name:      "small limit with index hint",
+			sql:       "select id from t_ann_overflow use index(idx_l2) order by vec_l2_distance(v, '[1,0]') limit 3",
+			wantLimit: "annIndex:L2(v..[1,0], limit:3)",
+		},
+		{
+			name:      "exact max uint32 with index hint",
+			sql:       "select id from t_ann_overflow use index(idx_l2) order by vec_l2_distance(v, '[1,0]') limit 4294967295",
+			wantLimit: "annIndex:L2(v..[1,0], limit:4294967295)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := explainText(tc.sql)
+			require.Contains(t, plan, tc.wantLimit)
+		})
+	}
+
+	// Overflow cases without USE INDEX: Count + Offset > math.MaxUint32 (including uint64 wraparound)
+	// must skip ANN and preserve the original LIMIT and OFFSET on the fallback TopN plan.
+	for _, tc := range []struct {
+		name       string
+		sql        string
+		wantOffset string
+		wantCount  string
+	}{
+		{
+			name:       "limit wraps uint32 to 1",
+			sql:        "select id from t_ann_overflow order by vec_l2_distance(v, '[1,0]') limit 4294967297",
+			wantOffset: "offset:0",
+			wantCount:  "count:4294967297",
+		},
+		{
+			name:       "offset plus limit wraps uint32 to 1",
+			sql:        "select id from t_ann_overflow order by vec_l2_distance(v, '[1,0]') limit 1, 4294967296",
+			wantOffset: "offset:1",
+			wantCount:  "count:4294967296",
+		},
+		{
+			name:       "offset plus max uint32 wraps uint32 to 0",
+			sql:        "select id from t_ann_overflow order by vec_l2_distance(v, '[1,0]') limit 1, 4294967295",
+			wantOffset: "offset:1",
+			wantCount:  "count:4294967295",
+		},
+		{
+			name:       "uint64 addition overflow large count",
+			sql:        "select id from t_ann_overflow order by vec_l2_distance(v, '[1,0]') limit 1, 18446744073709551615",
+			wantOffset: "offset:1",
+			wantCount:  "count:18446744073709551615",
+		},
+		{
+			name:       "uint64 addition overflow large offset",
+			sql:        "select id from t_ann_overflow order by vec_l2_distance(v, '[1,0]') limit 18446744073709551615, 1",
+			wantOffset: "offset:18446744073709551615",
+			wantCount:  "count:1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := explainText(tc.sql)
+			require.NotContains(t, plan, "annIndex:")
+			require.Contains(t, plan, tc.wantOffset)
+			require.Contains(t, plan, tc.wantCount)
+		})
+	}
+
+	// Overflow cases with explicit USE INDEX(idx_l2): consistent with other inapplicable
+	// vector index queries (e.g. WHERE filters or mismatched distance metric), forcing the
+	// vector index fails to find a physical plan rather than silently truncating TopK.
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "use index with limit wrapping uint32 to 1",
+			sql:  "explain format = 'brief' select id from t_ann_overflow use index(idx_l2) order by vec_l2_distance(v, '[1,0]') limit 4294967297",
+		},
+		{
+			name: "use index with offset plus limit wrapping uint32 to 1",
+			sql:  "explain format = 'brief' select id from t_ann_overflow use index(idx_l2) order by vec_l2_distance(v, '[1,0]') limit 1, 4294967296",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk.MustExecToErr(tc.sql)
+		})
+	}
+}

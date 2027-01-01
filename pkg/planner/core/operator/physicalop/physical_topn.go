@@ -363,6 +363,12 @@ func getPhysTopN(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) []b
 		if len(ds.PushedDownConds) > 0 {
 			return ret
 		}
+		// tipb.ANNQueryInfo.TopK is a uint32; skip the ANN index candidate when
+		// Count + Offset exceeds math.MaxUint32 (or overflows uint64) so the
+		// query falls back to a full scan with the original LIMIT and OFFSET.
+		if lt.Count > math.MaxUint32 || lt.Offset > math.MaxUint32-lt.Count {
+			return ret
+		}
 		resultProp := &property.PhysicalProperty{
 			TaskTp:            property.MppTaskType,
 			ExpectedCnt:       math.MaxFloat64,
