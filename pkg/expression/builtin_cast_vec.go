@@ -1745,7 +1745,7 @@ func (b *builtinCastStringAsDecimalSig) vecEvalDecimal(ctx EvalContext, input *c
 		isNegative := len(val) > 0 && val[0] == '-'
 		dec := new(types.MyDecimal)
 		if !(b.inUnion && mysql.HasUnsignedFlag(b.tp.GetFlag()) && isNegative) {
-			if err := tc.HandleTruncate(dec.FromString([]byte(val))); err != nil {
+			if err := tc.HandleTruncate(dec.FromStringSaturated([]byte(val))); err != nil {
 				return err
 			}
 			dec, err := types.ProduceDecWithSpecifiedTp(tc, dec, b.tp)

@@ -124,3 +124,23 @@ truncate table test;
 insert into test values(0xffffff);
 -- error 1105
 select a from test where false not like convert(a, char);
+
+# issue #75872, a decimal string with more than 81 integer digits must not be cast to zero
+drop table if exists t_75872, t_75872_dec;
+create table t_75872 (id int primary key, s varchar(256));
+insert into t_75872 values (1, concat('1', repeat('0', 81))), (2, concat('-1', repeat('0', 81))), (3, concat('1', repeat('0', 80))), (4, concat(repeat('0', 82), '5')), (5, concat('1', repeat('0', 81), 'abc'));
+select id, cast(s as decimal(24,2)) from t_75872 order by id;
+select cast(json_quote(s) as json) is not null, cast(cast(json_quote(s) as json) as decimal(24,2)) from t_75872 where id = 1;
+select cast(concat('1', repeat('0', 81)) as decimal(65,0));
+create table t_75872_dec (id int, d decimal(24,2));
+set @old_sql_mode = @@sql_mode;
+set sql_mode = 'STRICT_TRANS_TABLES';
+-- error 1690
+insert into t_75872_dec select id, s from t_75872 where id = 1;
+insert into t_75872_dec select id, s from t_75872 where id = 4;
+set sql_mode = '';
+insert into t_75872_dec select id, s from t_75872 where id in (1, 2);
+select * from t_75872_dec order by id;
+select * from t_75872_dec where d = concat('1', repeat('0', 81));
+set sql_mode = @old_sql_mode;
+drop table t_75872, t_75872_dec;

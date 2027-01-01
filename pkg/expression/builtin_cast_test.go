@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,6 +240,39 @@ func TestCastFunctions(t *testing.T) {
 		res, err = f.Eval(ctx, chunk.Row{})
 		require.NoError(t, err)
 	}
+
+	// cast(string as decimal) with more integer digits than MyDecimal holds, on
+	// both the row and the vectorized path.
+	// https://github.com/pingcap/tidb/issues/75872
+	long := "1" + strings.Repeat("0", 81)
+	decTp := types.NewFieldTypeBuilder().SetType(mysql.TypeNewDecimal).SetFlag(mysql.BinaryFlag).SetFlen(24).SetDecimal(2).SetCharset(charset.CharsetBin).SetCollate(charset.CollationBin).BuildP()
+	strTp := types.NewFieldType(mysql.TypeVarString)
+	inputs := []string{long, "-" + long, long + "abc", strings.Repeat("0", 82) + "5"}
+	outputs := []string{"9999999999999999999999.99", "-9999999999999999999999.99", "9999999999999999999999.99", "5.00"}
+	decCast := BuildCastFunction(ctx, &Column{RetType: strTp, Index: 0}, decTp)
+	input := chunk.NewChunkWithCapacity([]*types.FieldType{strTp}, len(inputs))
+	for _, in := range inputs {
+		input.AppendString(0, in)
+	}
+	result := chunk.NewColumn(decTp, len(inputs))
+	// Vectorized also sets up the buffers that VecEvalDecimal needs.
+	require.True(t, decCast.Vectorized())
+	require.NoError(t, decCast.VecEvalDecimal(ctx, input, result))
+	for i, in := range inputs {
+		dec, isNull, err := decCast.EvalDecimal(ctx, input.GetRow(i))
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equalf(t, outputs[i], dec.String(), "row, input: %q", in)
+		require.Equalf(t, outputs[i], result.Decimals()[i].String(), "vectorized, input: %q", in)
+	}
+	// Without truncate-as-warning (strict DML) both paths return the error.
+	warnFlags := sc.TypeFlags()
+	sc.SetTypeFlags(warnFlags.WithTruncateAsWarning(false))
+	_, _, err = decCast.EvalDecimal(ctx, input.GetRow(0))
+	require.Truef(t, types.ErrOverflow.Equal(err), "err: %v", err)
+	err = decCast.VecEvalDecimal(ctx, input, result)
+	require.Truef(t, types.ErrOverflow.Equal(err), "err: %v", err)
+	sc.SetTypeFlags(warnFlags)
 
 	// cast(1234 as char(0))
 	tp.SetFlen(0)

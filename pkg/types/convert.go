@@ -690,7 +690,7 @@ func ConvertJSONToDecimal(ctx Context, j BinaryJSON) (*MyDecimal, error) {
 	case JSONTypeCodeFloat64:
 		err = res.FromFloat64(j.GetFloat64())
 	case JSONTypeCodeString:
-		err = res.FromString(j.GetString())
+		err = res.FromStringSaturated(j.GetString())
 	}
 	err = ctx.HandleTruncate(err)
 	if err != nil {

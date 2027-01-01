@@ -544,6 +544,48 @@ func (d *MyDecimal) FromString(str []byte) error {
 	return err
 }
 
+// FromStringSaturated parses str like FromString, but does not keep only the low
+// digits of an integer part that is too long for MyDecimal: FromString parses 1
+// followed by 81 zeros as 0, while this sets d to the largest value with the sign
+// of str. Leading zeros do not count towards the length, and, as in MySQL, an
+// exponent does not bring a too long integer part back into range. The error is
+// the one FromString reports.
+func (d *MyDecimal) FromStringSaturated(str []byte) error {
+	maxDigits := wordBufLen * digitsPerWord
+	if len(str) <= maxDigits {
+		return d.FromString(str)
+	}
+	begin := 0
+	for begin < len(str) && isSpace(str[begin]) {
+		begin++
+	}
+	negative := false
+	if begin < len(str) && (str[begin] == '+' || str[begin] == '-') {
+		negative = str[begin] == '-'
+		begin++
+	}
+	end := begin
+	for end < len(str) && isDigit(str[end]) {
+		end++
+	}
+	if end-begin <= maxDigits {
+		return d.FromString(str)
+	}
+	first := begin
+	for first < end-1 && str[first] == '0' {
+		first++
+	}
+	if end-first <= maxDigits {
+		// The full slice expression makes append copy, so str is not modified.
+		return d.FromString(append(str[:begin:begin], str[first:]...))
+	}
+	err := d.FromString(str)
+	maxDecimal(maxDigits, 0, d)
+	d.negative = negative
+	d.resultFrac = 0
+	return err
+}
+
 // Shift shifts decimal digits in given number (with rounding if it need), shift > 0 means shift to left shift,
 // shift < 0 means right shift. In fact it is multiplying on 10^shift.
 //

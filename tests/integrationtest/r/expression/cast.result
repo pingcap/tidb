@@ -193,3 +193,36 @@ truncate table test;
 insert into test values(0xffffff);
 select a from test where false not like convert(a, char);
 Error 1105 (HY000): Cannot convert string '\xFF\xFF\xFF' from binary to utf8mb4
+drop table if exists t_75872, t_75872_dec;
+create table t_75872 (id int primary key, s varchar(256));
+insert into t_75872 values (1, concat('1', repeat('0', 81))), (2, concat('-1', repeat('0', 81))), (3, concat('1', repeat('0', 80))), (4, concat(repeat('0', 82), '5')), (5, concat('1', repeat('0', 81), 'abc'));
+select id, cast(s as decimal(24,2)) from t_75872 order by id;
+id	cast(s as decimal(24,2))
+1	9999999999999999999999.99
+2	-9999999999999999999999.99
+3	9999999999999999999999.99
+4	5.00
+5	9999999999999999999999.99
+select cast(json_quote(s) as json) is not null, cast(cast(json_quote(s) as json) as decimal(24,2)) from t_75872 where id = 1;
+cast(json_quote(s) as json) is not null	cast(cast(json_quote(s) as json) as decimal(24,2))
+1	9999999999999999999999.99
+select cast(concat('1', repeat('0', 81)) as decimal(65,0));
+cast(concat('1', repeat('0', 81)) as decimal(65,0))
+99999999999999999999999999999999999999999999999999999999999999999
+create table t_75872_dec (id int, d decimal(24,2));
+set @old_sql_mode = @@sql_mode;
+set sql_mode = 'STRICT_TRANS_TABLES';
+insert into t_75872_dec select id, s from t_75872 where id = 1;
+Error 1690 (22003): %s value is out of range in '%s'
+insert into t_75872_dec select id, s from t_75872 where id = 4;
+set sql_mode = '';
+insert into t_75872_dec select id, s from t_75872 where id in (1, 2);
+select * from t_75872_dec order by id;
+id	d
+1	9999999999999999999999.99
+2	-9999999999999999999999.99
+4	5.00
+select * from t_75872_dec where d = concat('1', repeat('0', 81));
+id	d
+set sql_mode = @old_sql_mode;
+drop table t_75872, t_75872_dec;

@@ -1903,7 +1903,7 @@ func (b *builtinCastStringAsDecimalSig) evalDecimal(ctx EvalContext, row chunk.R
 	res = new(types.MyDecimal)
 	ec := errCtx(ctx)
 	if !(b.inUnion && mysql.HasUnsignedFlag(b.tp.GetFlag()) && isNegative) {
-		err = res.FromString([]byte(val))
+		err = res.FromStringSaturated([]byte(val))
 		if err == types.ErrTruncated {
 			err = types.ErrTruncatedWrongVal.GenWithStackByArgs("DECIMAL", []byte(val))
 		}
