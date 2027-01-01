@@ -653,7 +653,7 @@ pub fn match_sql_binding_core<C: BindingMatchContext + ?Sized>(
         return Some((matched.hints.clone(), matched.bind_sql.clone()));
     }
     let matched = global_handle?.matching_binding(&no_db_digest, &table_names, current_db, fuzzy_enabled)?;
-    if tidb_vardef::ENABLE_BINDING_USAGE.load(std::sync::atomic::Ordering::Relaxed) {
+    if tidb_vardef::snapshot::current().enable_binding_usage().load(std::sync::atomic::Ordering::Relaxed) {
         matched.update_last_used_at(chrono::Utc::now());
     }
     Some((matched.hints.clone(), matched.bind_sql.clone()))

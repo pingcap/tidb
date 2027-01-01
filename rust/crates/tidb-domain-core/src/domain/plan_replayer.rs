@@ -186,11 +186,14 @@ fn delete_plan_replayer_status(pool: &DomainSysSessionPool, token: &str) {
 }
 
 /// Go `insertPlanReplayerStatus`.
-pub(super) fn insert_plan_replayer_status(exec: &dyn RestrictedSqlExecutor, records: &[PlanReplayerStatusRecord]) {
-    let instance = match tidb_domain_serverinfo::serverinfo_syncer::get_server_info_global() {
-        Ok(info) => tidb_go_net::join_host_port_number(&info.static_info.ip, info.static_info.port as u64),
-        Err(error) => {
-            tidb_logutil::bg_logger().warn("failed to get server info", &[zap_error(error)]);
+pub(super) fn insert_plan_replayer_status(dom: &Domain, exec: &dyn RestrictedSqlExecutor, records: &[PlanReplayerStatusRecord]) {
+    let instance = match dom.server_info() {
+        Some(syncer) => {
+            let info = syncer.get_local_server_info();
+            tidb_go_net::join_host_port_number(&info.static_info.ip, info.static_info.port as u64)
+        }
+        None => {
+            tidb_logutil::bg_logger().warn("failed to get server info", &[zap_error("infoSyncer is not initialized")]);
             "unknown".to_owned()
         }
     };
@@ -621,6 +624,7 @@ impl Domain {
             return;
         };
         runtime.workers.get_or_init(|| {
+            let _scope = tidb_vardef::snapshot::enter(self.vardef());
             let (collecting, dumping) = (Arc::clone(&runtime.handle), Arc::clone(&runtime.handle));
             let (pool, dom) = (self.advanced_sys_session_pool(), Arc::downgrade(self));
             let concurrency = tidb_config::config_tree::config::get_global_config()
@@ -642,7 +646,7 @@ impl Domain {
                     let run = |_| {
                         let (worker, dom) = (dumping.dump.worker(&pool), Weak::clone(&dom));
                         tidb_worker_stack::sql_worker_thread("planReplayerTaskDumpWorker")
-                            .spawn(move || worker.run(&dom))
+                            .spawn(tidb_vardef::snapshot::inherit(move || worker.run(&dom)))
                             .expect("the dump worker's thread starts")
                     };
                     let workers: Vec<_> = (0..concurrency).map(run).collect();
@@ -701,6 +705,7 @@ impl Domain {
             return;
         }
         self.dump_file_gc_loop.get_or_init(|| {
+            let _scope = tidb_vardef::snapshot::enter(self.vardef());
             spawn("dumpFileGcCheckerLoop", move |stop| {
                 tidb_logutil::bg_logger().info("dumpFileGcChecker started", &[]);
                 while !stop.wait(checker.gc_lease) {
@@ -718,7 +723,7 @@ fn spawn(name: &'static str, run: impl FnOnce(&UsageWorkerStop) + Send + 'static
     let stop = Arc::new(UsageWorkerStop::default());
     let running = Arc::clone(&stop);
     let thread = tidb_worker_stack::sql_worker_thread(name)
-        .spawn(tidb_util::misc::recovered("domain", name, move || run(&running)))
+        .spawn(tidb_vardef::snapshot::inherit(tidb_util::misc::recovered("domain", name, move || run(&running))))
         .expect("the domain's worker thread starts");
     DomainWorker::new(stop, thread)
 }

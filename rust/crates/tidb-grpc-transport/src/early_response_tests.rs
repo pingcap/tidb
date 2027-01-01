@@ -25,7 +25,7 @@ use hyper::{HeaderMap, Request, Response};
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{body::Body, Code, Status};
 
-use super::super::{Dialer, Slot};
+use super::super::{Dialer, Settings, Slot};
 
 /// A request body that the test feeds.
 struct Frames(mpsc::UnboundedReceiver<Result<Frame<Bytes>, Status>>);
@@ -65,15 +65,15 @@ fn message(text: &'static str) -> Result<Frame<Bytes>, Status> {
 
 async fn begin() -> Begun {
     let (client, server) = tokio::io::duplex(65536);
-    let dialer = Dialer {
+    let dialer = Dialer::new(Settings {
         origin: "http://localhost".parse().unwrap(),
         tls: None,
         stream_window: None,
         connection_window: None,
         keepalive: Duration::ZERO,
         keepalive_timeout: Duration::ZERO,
-        timeout: Duration::from_secs(5),
-    };
+        dial_timeout: Duration::from_secs(5),
+    });
     let connection = dialer.start(client);
     let (ask, asked) = oneshot::channel::<Asked>();
     // The first request is the test's; every other one is answered at once.

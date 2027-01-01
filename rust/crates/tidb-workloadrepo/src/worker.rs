@@ -142,6 +142,7 @@ pub(crate) struct Worker {
     pub(crate) state: Mutex<State>,
     pub(crate) etcd_client: Option<Arc<EtcdClient>>,
     sesspool: Arc<DomainSysSessionPool>,
+    server_info: Option<Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>,
     pub(crate) new_owner: NewOwner,
     wg: WaitGroupEnhancedWrapper,
     pub(crate) instance_id: OnceLock<String>,
@@ -238,7 +239,7 @@ pub fn setup_repository(dom: &Arc<Domain>) -> Repository {
                 as Arc<dyn Manager>
         })
     };
-    let worker = Worker::new(etcd_client, new_owner, dom.advanced_sys_session_pool(), workload_tables());
+    let worker = Worker::new(etcd_client, new_owner, dom, workload_tables());
     init(dom, &worker);
     // Go's variables have set the worker by now: the domain loads them first.
     let globals = dom.global_vars();
@@ -347,13 +348,14 @@ impl Worker {
     pub(crate) fn new(
         etcd_client: Option<Arc<EtcdClient>>,
         new_owner: NewOwner,
-        sesspool: Arc<DomainSysSessionPool>,
+        dom: &Arc<Domain>,
         workload_tables: Vec<RepositoryTable>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
             etcd_client,
-            sesspool,
+            sesspool: dom.advanced_sys_session_pool(),
+            server_info: dom.server_info(),
             new_owner,
             wg: WaitGroupEnhancedWrapper::new("workloadrepo"),
             instance_id: OnceLock::new(),
@@ -405,7 +407,8 @@ impl Worker {
     /// Go `readInstanceID`.
     fn read_instance_id(&self) -> Result<(), String> {
         if self.instance_id.get().is_none() {
-            let server_info = tidb_domain_serverinfo::serverinfo_syncer::get_server_info_global()?;
+            let syncer = self.server_info.as_ref().ok_or_else(|| "infoSyncer is not initialized".to_owned())?;
+            let server_info = syncer.get_local_server_info();
             let _ = self.instance_id.set(server_info.static_info.id.clone());
         }
         Ok(())

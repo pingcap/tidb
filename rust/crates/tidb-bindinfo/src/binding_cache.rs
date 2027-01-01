@@ -477,7 +477,7 @@ impl BindingCacheUpdater {
     /// A batch's failure; a panic is only logged.
     pub fn update_binding_usage_info_to_storage(&self) -> Result<(), DriverError> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if !tidb_vardef::ENABLE_BINDING_USAGE.load(Ordering::SeqCst) {
+            if !tidb_vardef::snapshot::current().enable_binding_usage().load(Ordering::SeqCst) {
                 return Ok(());
             }
             crate::binding_utils::update_binding_usage_info_to_storage(&**self.s_pool(), &self.get_all_bindings())

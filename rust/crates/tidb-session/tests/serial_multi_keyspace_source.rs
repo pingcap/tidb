@@ -330,6 +330,60 @@ fn two_keyspaces_keep_their_own_plan_replayer_files() {
         assert!(file("config.toml").unwrap().starts_with(b"# Withheld"), "the server's configuration");
         storage.delete_file(&context, &path).unwrap();
     }
+
+    // Start the background workers outside any session. Give both tenants
+    // the same expired capture and start only the first cleaner initially.
+    struct RestoreLease(i64);
+    impl Drop for RestoreLease {
+        fn drop(&mut self) {
+            tidb_vardef::set_plan_replayer_gc_lease(self.0);
+        }
+    }
+    let _lease = RestoreLease(tidb_vardef::get_plan_replayer_gc_lease());
+    tidb_vardef::set_plan_replayer_gc_lease(200_000_000);
+    let expired = "replayer/capture_normal_replayer_expired_1.zip";
+    let storage = tenants.each_ref().map(|(_, tenant)| {
+        let _scope = tidb_vardef::snapshot::enter(tenant.scope());
+        let storage = tidb_planner_extstore::get_global_ext_storage().unwrap();
+        storage.write_file(&context, expired, b"expired").unwrap();
+        storage
+    });
+    for (i, (keyspace, tenant)) in tenants.iter().enumerate() {
+        let domain = tenant.factory();
+        domain.setup_plan_replayer_handle();
+        domain.start_plan_replayer_handle();
+        domain.setup_dump_file_gc_checker();
+        domain.dump_file_gc_checker_loop();
+        eventually("expired capture remains", || !storage[i].file_exists(&context, expired).unwrap());
+        if i == 0 {
+            assert!(storage[1].file_exists(&context, expired).unwrap());
+        }
+
+        let mut session = tenant.new_session().unwrap();
+        session.run("use test").unwrap();
+        let sql = format!("select a from of_{keyspace} where a = 1");
+        let (_, digest) = tidb_parser::normalize_digest(&sql);
+        let digest = digest.as_str();
+        session.run(&format!("plan replayer capture '{digest}' '*'")).unwrap();
+        session.run("set @@tidb_enable_plan_replayer_capture = on").unwrap();
+        session.run(&sql).unwrap();
+        let status = format!("select token from mysql.plan_replayer_status where sql_digest = '{digest}'");
+        let mut rows = Vec::new();
+        eventually("background capture missing", || {
+            rows = row_text(session.run(&status));
+            !rows.is_empty()
+        });
+        assert_eq!(rows.len(), 1);
+        let token = &rows[0][0];
+        assert!(token.starts_with("capture_normal_replayer_"), "{token}");
+        let path = format!("replayer/{token}");
+        let archive = storage[i].read_file(&context, &path).unwrap();
+        let files = tidb_replayer::zip::read_zip(&archive).unwrap();
+        assert!(files.iter().any(|(name, _)| name == &format!("schema/test.of_{keyspace}.schema.txt")));
+        assert!(!storage[1 - i].file_exists(&context, &path).unwrap());
+        storage[i].delete_file(&context, &path).unwrap();
+    }
+    drop(tenants);
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
 

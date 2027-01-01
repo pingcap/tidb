@@ -276,7 +276,7 @@ pub fn dump_plan_replayer_info(
             record.failed_reason.clone_from(&err_msg);
         }
     }
-    insert_plan_replayer_status(sctx.restricted_sql, &records);
+    insert_plan_replayer_status(dom, sctx.restricted_sql, &records);
     result
 }
 
@@ -493,7 +493,7 @@ pub(super) fn dump_variables(
     session_vars: &PlanReplayerSessionVars,
     zw: &mut Archive,
 ) -> Result<(), MysqlError> {
-    let noop = tidb_vardef::ENABLE_NOOP_VARIABLES.load(std::sync::atomic::Ordering::Relaxed);
+    let noop = tidb_vardef::snapshot::current().enable_noop_variables().load(std::sync::atomic::Ordering::Relaxed);
     let mut var_map = BTreeMap::new();
     for v in tidb_variable::sysvar::sys_vars() {
         if (v.is_noop() && !noop) || (sctx.sys_var_hidden_for_sem)(v.name) {
