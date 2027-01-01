@@ -1058,6 +1058,29 @@ impl CachedStore {
         StoreLiveness::from_encoded(self.liveness.load(Ordering::Acquire))
     }
 
+    fn epoch_moved_past(&self, expected: Option<u32>) -> bool {
+        expected.is_some_and(|expected| expected != self.epoch.load(Ordering::Acquire))
+    }
+
+    /// What a route to `target_peer`, a peer on this store, records about it.
+    fn route_target(
+        &self,
+        stores: &FxHashMap<StoreId, CachedStore>,
+        region: &RegionWithLeader,
+        target_peer: &metapb::Peer,
+        self_zone_label: &str,
+    ) -> RouteTarget {
+        RouteTarget {
+            store_id: self.meta.id,
+            address: self.address,
+            endpoint_type: self.endpoint_type,
+            access_location: crate::store::zone_access_location(self_zone_label, &self.zone_label),
+            health_status: Some(self.health_status),
+            token_count: Some(self.token_count),
+            access_index: access_index_in(stores, region, target_peer, self.endpoint_type),
+        }
+    }
+
     fn new(meta: Store) -> Self {
         let resolve_state = if is_tombstone_store(&meta) {
             StoreResolveState::Tombstone
@@ -3737,23 +3760,30 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         self.cached_store_state(store_id, expected)
     }
 
+    /// `read` of a store the cache has resolved, under one store-cache read;
+    /// `None` for a store it has not, which the caller loads.
+    fn read_resolved_store<T>(
+        &self,
+        store_id: StoreId,
+        read: impl FnOnce(&FxHashMap<StoreId, CachedStore>, &CachedStore) -> T,
+    ) -> Option<Result<T>> {
+        let stores = self.store_cache.read().unwrap();
+        let store = stores.get(&store_id)?;
+        match store.resolve_state() {
+            StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok(read(&stores, store))),
+            StoreResolveState::Tombstone => Some(Err(store_tombstone_error(store_id))),
+            StoreResolveState::Unresolved => None,
+        }
+    }
+
     /// Whether `store_id` is reachable, and whether its failure epoch moved
     /// past `expected`; `None` when the store is not resolved in the cache.
-    pub(crate) fn cached_store_state(
+    fn cached_store_state(
         &self,
         store_id: StoreId,
         expected: Option<u32>,
     ) -> Option<Result<(Option<StoreLiveness>, bool)>> {
-        self.store_cache.read().unwrap().get(&store_id).and_then(|store| {
-            match store.resolve_state() {
-                StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok((
-                    Some(store.liveness()),
-                    expected.is_some_and(|expected| expected != store.epoch.load(Ordering::Acquire)),
-                ))),
-                StoreResolveState::Tombstone => Some(Err(store_tombstone_error(store_id))),
-                StoreResolveState::Unresolved => None,
-            }
-        })
+        self.read_resolved_store(store_id, |_, store| (Some(store.liveness()), store.epoch_moved_past(expected)))
     }
 
     /// What a route to `target_peer` records about its store, under one
@@ -3781,24 +3811,28 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         target_peer: &metapb::Peer,
         self_zone_label: &str,
     ) -> Option<Result<RouteTarget>> {
-        let stores = self.store_cache.read().unwrap();
-        let store = stores.get(&target_peer.store_id)?;
-        match store.resolve_state() {
-            StoreResolveState::Resolved | StoreResolveState::NeedCheck => Some(Ok(RouteTarget {
-                store_id: store.meta.id,
-                address: store.address,
-                endpoint_type: store.endpoint_type,
-                access_location: crate::store::zone_access_location(
-                    self_zone_label,
-                    &store.zone_label,
-                ),
-                health_status: Some(store.health_status),
-                token_count: Some(store.token_count),
-                access_index: access_index_in(&stores, region, target_peer, store.endpoint_type),
-            })),
-            StoreResolveState::Tombstone => Some(Err(store_tombstone_error(target_peer.store_id))),
-            StoreResolveState::Unresolved => None,
-        }
+        self.read_resolved_store(target_peer.store_id, |stores, store| {
+            store.route_target(stores, region, target_peer, self_zone_label)
+        })
+    }
+
+    /// The route to `region`'s `leader`, and what decides whether a request
+    /// may take it: [`Self::cached_store_state`] and
+    /// [`Self::cached_route_target`] under one store-cache read.
+    pub(crate) fn cached_leader_target(
+        &self,
+        region: &RegionWithLeader,
+        leader: &metapb::Peer,
+        expected_epoch: Option<u32>,
+        self_zone_label: &str,
+    ) -> Option<Result<(StoreLiveness, bool, RouteTarget)>> {
+        self.read_resolved_store(leader.store_id, |stores, store| {
+            (
+                store.liveness(),
+                store.epoch_moved_past(expected_epoch),
+                store.route_target(stores, region, leader, self_zone_label),
+            )
+        })
     }
 
     /// [`Self::route_target`] for a store the caller already holds.

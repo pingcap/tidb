@@ -1579,14 +1579,14 @@ where
         } else {
             configured_busy_threshold_ms
         };
-        let Some(Ok((leader_liveness, leader_epoch_stale))) =
-            self.region_cache.cached_store_state(leader.store_id, leader_epoch)
+        let Some(Ok((leader_liveness, leader_epoch_stale, target))) =
+            self.region_cache.cached_leader_target(&region, leader, leader_epoch, &self.zone_label)
         else {
             return Err(region);
         };
         if source_leader_needs_mixed_fallback(
             leader_epoch_stale,
-            leader_liveness,
+            Some(leader_liveness),
             selector_state,
             leader.id,
         ) || (request.is_read
@@ -1598,11 +1598,6 @@ where
         {
             return Err(region);
         }
-        let Some(Ok(target)) =
-            self.region_cache.cached_route_target(&region, leader, &self.zone_label)
-        else {
-            return Err(region);
-        };
         let Some(kv_client) = self.rpc_client.cached(&target.address) else {
             return Err(region);
         };
