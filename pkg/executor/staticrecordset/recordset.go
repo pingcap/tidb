@@ -36,6 +36,10 @@ type staticRecordSet struct {
 
 	sqlText   string
 	sourceCtx context.Context
+
+	returnedRows uint64
+	foundRows    uint64
+	eofReached   bool
 }
 
 // New creates a new staticRecordSet
@@ -74,7 +78,30 @@ func (s *staticRecordSet) Next(ctx context.Context, req *chunk.Chunk) (err error
 		logutil.Logger(ctx).Warn("execute sql panic", zap.String("sql", s.sqlText), zap.Stack("stack"))
 	}()
 
-	return exec.Next(ctx, s.executor, req)
+	err = exec.Next(ctx, s.executor, req)
+	if err != nil {
+		return err
+	}
+	if numRows := req.NumRows(); numRows != 0 {
+		s.returnedRows += uint64(numRows)
+		return nil
+	}
+	if !s.eofReached {
+		rows := s.returnedRows
+		if s.executor != nil {
+			if total, ok := s.executor.FoundRows(); ok {
+				rows = total
+			}
+		}
+		s.foundRows = rows
+		s.eofReached = true
+	}
+	return nil
+}
+
+// FoundRows reports the final row count once the record set has reached EOF.
+func (s *staticRecordSet) FoundRows() (uint64, bool) {
+	return s.foundRows, s.eofReached
 }
 
 // NewChunk create a chunk base on top-level executor's exec.NewFirstChunk().
