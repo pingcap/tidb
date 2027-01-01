@@ -652,10 +652,9 @@ func TestGlobalStatsNDV(t *testing.T) {
 		tk.MustExec(fmt.Sprintf("insert into tu select a + %d, b + %d, c + %d from tu", n, n, n))
 	}
 	tk.MustExec("insert into th select a, b from tu")
-	// The key bc of tn repeats with a NULL column, and the stats of the
-	// partial index ub of tp include the rows outside its condition. Their
-	// NDVs are thus below the row count. A partitioned table cannot have a
-	// partial index.
+	// The key bc of tn repeats with a NULL column, and the partial index ub
+	// of tp has only the rows its condition accepts. Their NDVs are thus
+	// below the row count. A partitioned table cannot have a partial index.
 	tk.MustExec("create table tn (b int not null, c int, unique key bc(b, c)) partition by hash(b) partitions 2")
 	tk.MustExec("insert into tn values (1, null), (1, null), (2, 1), (3, 1)")
 	tk.MustExec("create table tp (b int, c int, unique key ub(b) where c > 0)")
@@ -694,7 +693,7 @@ func TestGlobalStatsNDV(t *testing.T) {
 		"p1 b 2", "p1 bc 2", "p1 c 1",
 	}, ndvs("tn"))
 	tk.MustExec("analyze table tp")
-	require.Equal(t, []string{" b 2", " c 2", " ub 2"}, ndvs("tp"))
+	require.Equal(t, []string{" b 2", " c 2", " ub 1"}, ndvs("tp"))
 	tk.MustExec("analyze table tg partition p1")
 	require.Equal(t, []string{
 		"global a 8", "global c 6", "global uc 6",

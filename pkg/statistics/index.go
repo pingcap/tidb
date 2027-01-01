@@ -256,9 +256,9 @@ func uniqueBySchema(tblInfo *model.TableInfo, isIndex bool, id int64, localOnly 
 }
 
 // isUniqueKey returns true for a public unique or primary index with no prefix
-// column and no condition, as the stats of a partial index include the rows
-// outside its condition. A composite key repeats when a column is NULL, so all
-// columns of a composite key must be NOT NULL.
+// column and no condition, as a partial index has only the rows its condition
+// accepts. A composite key repeats when a column is NULL, so all columns of a
+// composite key must be NOT NULL.
 func isUniqueKey(tblInfo *model.TableInfo, idx *model.IndexInfo) bool {
 	if idx.State != model.StatePublic || !(idx.Unique || idx.Primary) ||
 		idx.HasPrefixIndex() || idx.HasCondition() {
