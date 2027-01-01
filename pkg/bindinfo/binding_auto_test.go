@@ -372,6 +372,16 @@ func TestExplainExploreAnalyze(t *testing.T) {
 	checkExecInfo(`explain explore analyze select * from t where b<10`, true)
 	checkExecInfo(`explain explore select count(1) from t where b<10`, false)
 	checkExecInfo(`explain explore analyze select count(1) from t where b<10`, true)
+
+	// The plans are generated under the session's sql_select_limit and have a Limit for it, so
+	// they are executed under the same limit.
+	tk.MustExec(`set sql_select_limit = 2`)
+	rows := tk.MustQuery(`explain explore analyze select * from t where b<10`).Rows()
+	require.NotEmpty(t, rows)
+	for _, row := range rows {
+		require.Contains(t, row[2], "Limit")
+		require.Equal(t, "2", row[7])
+	}
 }
 
 func TestExplainExploreVerifyAndBind(t *testing.T) {

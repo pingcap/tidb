@@ -130,6 +130,14 @@ func TestStartState(t *testing.T) {
 	v, err = adjustFix(fixcontrol.Fix44855, "on")
 	require.NoError(t, err)
 	require.Equal(t, "OFF", v)
+	// The state carries the session's value as it is, whatever characters it has.
+	sessVars.OptimizerFixControl[fixcontrol.Fix44855] = " a,b "
+	sessVars.OptimizerFixControl[fixcontrol.Fix44262] = "OFF"
+	state, err = getStartState(sessVars, vars, fixes, 0)
+	require.NoError(t, err)
+	require.Equal(t, map[uint64]string{fixcontrol.Fix44855: " a,b ", fixcontrol.Fix45132: "1000", fixcontrol.Fix44262: "OFF"},
+		fixControlUnderState(state, sessVars.OptimizerFixControl))
+	sessVars.OptimizerFixControl[fixcontrol.Fix44855] = "on"
 	sessVars.OptimizerFixControl[fixcontrol.Fix45132] = "40"
 	state, err = getStartState(sessVars, vars, fixes, 0)
 	require.NoError(t, err)

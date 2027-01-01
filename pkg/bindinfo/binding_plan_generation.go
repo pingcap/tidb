@@ -416,26 +416,7 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state,
 		ev.set(sctx.GetSessionVars(), state.varValues[i])
 	}
 
-	fixControlStrBuilder := strings.Builder{}
-	for i, fixID := range state.fixIDs {
-		if state.fixValues[i] == fixUnset {
-			continue
-		}
-		if fixControlStrBuilder.Len() > 0 {
-			fixControlStrBuilder.WriteString(",")
-		}
-		fmt.Fprintf(&fixControlStrBuilder, "%v:%v", fixID, state.fixValues[i])
-	}
-	exploredFixControl, _, err := fixcontrol.ParseToMap(fixControlStrBuilder.String())
-	if err != nil {
-		return nil, err
-	}
-	// Overlay the explored values on a copy of the session's own map, so the fix controls that
-	// are not explored keep their configured values instead of falling back to their defaults.
-	fixControlMap := make(map[uint64]string, len(baseFixControl)+len(exploredFixControl))
-	maps.Copy(fixControlMap, baseFixControl)
-	maps.Copy(fixControlMap, exploredFixControl)
-	sctx.GetSessionVars().OptimizerFixControl = fixControlMap
+	sctx.GetSessionVars().OptimizerFixControl = fixControlUnderState(state, baseFixControl)
 
 	if sel, isSel := stmt.(*ast.SelectStmt); isSel {
 		hasIndexHint := false
@@ -501,6 +482,23 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state,
 		planText:   planText,
 		planHints:  planHints,
 	}, nil
+}
+
+// fixControlUnderState overlays the fix-control values of the state on a copy of the session's own
+// map, so the fix controls that are not explored keep their configured values instead of falling
+// back to their defaults. The values are copied as they are: a value taken from the session may
+// not survive being written to a tidb_opt_fix_control string and parsed again.
+func fixControlUnderState(state *state, baseFixControl map[uint64]string) map[uint64]string {
+	fixControlMap := make(map[uint64]string, len(baseFixControl)+len(state.fixIDs))
+	maps.Copy(fixControlMap, baseFixControl)
+	for i, fixID := range state.fixIDs {
+		if state.fixValues[i] == fixUnset {
+			delete(fixControlMap, fixID)
+			continue
+		}
+		fixControlMap[fixID] = state.fixValues[i]
+	}
+	return fixControlMap
 }
 
 // exploreVar describes how plan generation explores one optimizer variable.
