@@ -3395,6 +3395,11 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceBuildFailureCleansShadow(t *te
 }
 
 func TestMaterializedViewRefreshCompleteFailureKeepsRefreshInfoReadTSO(t *testing.T) {
+	t.Run("data change failure", testMaterializedViewRefreshDataChangeFailure)
+	t.Run("policy check failure", testMaterializedViewMaskingPolicyRefreshGuard)
+}
+
+func testMaterializedViewRefreshDataChangeFailure(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
@@ -3900,7 +3905,7 @@ func testMaterializedViewRefreshStringMinMax(t *testing.T) {
 	}
 }
 
-func TestMaterializedViewMaskingPolicyRefreshGuard(t *testing.T) {
+func testMaterializedViewMaskingPolicyRefreshGuard(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
