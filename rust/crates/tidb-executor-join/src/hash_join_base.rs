@@ -475,3 +475,6 @@ pub(crate) fn fetch_build_side_rows<R: BuildSideRows>(
         rows.send(chunk)?;
     }
 }
+
+#[cfg(test)]
+mod progress;

@@ -238,6 +238,7 @@ pub fn server_info_key_path(id: &str) -> String {
 
 /// Go `Syncer`, the server-info half.
 pub struct Syncer {
+    fixed_members: Option<Box<HashMap<String, ServerInfo>>>,
     etcd: Option<Arc<EtcdClient>>,
     min_start_ts_etcd: Option<Arc<EtcdClient>>,
     info: Mutex<ServerInfo>,
@@ -250,6 +251,13 @@ pub struct Syncer {
 }
 
 impl Syncer {
+    /// A fixed membership view for tests of keyspaces sharing a node.
+    pub fn with_static_members(info: ServerInfo, members: Vec<ServerInfo>) -> Self {
+        let mut syncer = Self::new(info, None);
+        syncer.fixed_members = Some(Box::new(members.into_iter().map(|member| (member.static_info.id.clone(), member)).collect()));
+        syncer
+    }
+
     /// Go `NewSyncer`. A `None` client is Go's `etcdCli == nil`: every
     /// etcd-touching method becomes a no-op and the reads answer from the
     /// local info alone, which is how a single-node deployment runs.
@@ -280,6 +288,7 @@ impl Syncer {
         let server_info_path = server_info_key_path(&info.static_info.id);
         let endpoint_claim = StatusEndpointClaim::new(&info, claim_enabled);
         Self {
+            fixed_members: None,
             min_start_ts_etcd: etcd.clone(),
             etcd,
             info: Mutex::new(info),
@@ -501,6 +510,9 @@ impl Syncer {
     /// Without a client the map is this node alone, which is Go's
     /// single-node answer.
     pub fn get_all_server_info(&self) -> Result<HashMap<String, ServerInfo>, String> {
+        if let Some(members) = &self.fixed_members {
+            return Ok((**members).clone());
+        }
         if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo") {
             let res: HashMap<String, serde_json::Value> =
                 serde_json::from_str(&value.string()).map_err(|error| error.to_string())?;

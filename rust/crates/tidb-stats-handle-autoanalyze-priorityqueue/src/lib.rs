@@ -866,6 +866,7 @@ struct QueueState {
 
 /// Go `AnalysisPriorityQueue` synchronized state and APIs.
 pub struct AnalysisPriorityQueue {
+    vardef: Arc<tidb_vardef::VardefSnapshot>,
     source: Arc<dyn PriorityQueueSource>,
     state: Mutex<QueueState>,
     stopped: Condvar,
@@ -939,7 +940,17 @@ struct QueueWorker {
 impl AnalysisPriorityQueue {
     /// Go `NewAnalysisPriorityQueue` without starting `Initialize`.
     pub fn new(source: Arc<dyn PriorityQueueSource>) -> Arc<Self> {
+        Self::new_for_keyspace(source, tidb_vardef::snapshot::process())
+    }
+
+    /// Bind the queue to its domain. Notifier callbacks may run on another
+    /// thread and must see later changes to this domain's auto-analyze flag.
+    pub fn new_for_keyspace(
+        source: Arc<dyn PriorityQueueSource>,
+        vardef: Arc<tidb_vardef::VardefSnapshot>,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            vardef,
             source,
             state: Mutex::new(QueueState::default()),
             stopped: Condvar::new(),
@@ -1279,7 +1290,7 @@ impl AnalysisPriorityQueue {
             // With auto analyze enabled the initialization is not finished
             // yet. With it disabled the events can be ignored: a later
             // initialization makes the jobs of all tables.
-            return if tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst) {
+            return if self.vardef.run_auto_analyze().load(std::sync::atomic::Ordering::SeqCst) {
                 Err(DdlHandleError::NotReadyRetryLater)
             } else {
                 Ok(())

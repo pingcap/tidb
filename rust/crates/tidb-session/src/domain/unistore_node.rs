@@ -250,6 +250,9 @@ impl BootstrapImage {
         let stack = tidb_ddl::embedded_store::in_process_stack_from_image(
             security, None, &MockOptions::default(),
         ).map_err(|error| error.message)?;
+        // The bootstrap's resource group write lands in the mock resource
+        // manager, as the stack's own boot initializes it.
+        tidb_domain_infosync::info_syncer::init_resource_manager_client(None);
         // The image is a fresh bootstrap's store: Go `bootstrap(s)` commits
         // the legacy ECDSA session-token gate first, as a stack's own
         // bootstrap does.
@@ -388,7 +391,12 @@ pub fn unistore_cluster_session_stack_from(
         tidb_kv::tikv_region_store::TikvRegionStore::new((*tikv_store).clone(), Vec::new()),
     );
     // Go `initResourceManagerClient(nil)`: the mock resource manager.
-    tidb_domain_infosync::resource_manager_client::init_resource_manager_client(None);
+    let info_syncer = Arc::new(tidb_domain_infosync::info_syncer::InfoSyncer::new(
+        tidb_keyspace::KeyspaceCodec::keyspace_id(tikv_store.as_ref()),
+    ));
+    info_syncer.init_resource_manager_client(None);
+    tidb_domain_infosync::info_syncer::set_global_info_syncer(Arc::clone(&info_syncer));
+    let _info_syncer = tidb_domain_infosync::info_syncer::enter(Arc::clone(&info_syncer));
     // Go `initDomainSysVars` and `LoadSysVarCacheLoop`: the domain owns the
     // sysvar cache from here, and the SetGlobal hooks run.
     users.global_vars().arm_domain_hooks();
@@ -412,7 +420,9 @@ pub fn unistore_cluster_session_stack_from(
                 true,
             )
             .map_err(|error| engine(MysqlError::unknown(error)))?;
-            let bootstrap_splits = crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
+            let bootstrap_splits = crate::bootstrap_publish::publish_bootstrap_for_keyspace(
+                &opener, IN_PROCESS_TIMEOUT, &users.global_vars().vardef(),
+            )
                 .map_err(|error| engine(MysqlError::unknown(error)))?;
             crate::bootstrap_publish::log_bootstrap_successful(bootstrap_started);
             crate::upgrade_run::finish_bootstrap(&opener)
@@ -420,7 +430,7 @@ pub fn unistore_cluster_session_stack_from(
             bootstrap_splits
         }
         Some(image) => {
-            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener)
+            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, &users.global_vars().vardef())
                 .map_err(|error| engine(MysqlError::unknown(error)))?;
             image.splits.clone()
         }
@@ -452,13 +462,16 @@ pub fn unistore_cluster_session_stack_from(
         opener,
         txn_timeout: IN_PROCESS_TIMEOUT,
         read_timeout: IN_PROCESS_TIMEOUT,
+        process_identity: None,
+        connection_ids: None,
+        info_syncer: Arc::clone(&info_syncer),
         etcd: None,
         unprefixed_etcd: None,
         auto_id_service,
         region_store,
         discovery: Arc::new(tidb_domain::cluster_discovery::EmbeddedStoreDiscovery::new((*tikv_store).clone())),
         resource_group_provider: Arc::new(
-            tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::default(),
+            tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::new(Arc::clone(&info_syncer)),
         ),
         global_config_pd: None,
         ddl_id: None,

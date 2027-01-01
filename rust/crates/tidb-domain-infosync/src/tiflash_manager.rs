@@ -12,18 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `infosync/tiflash_manager.go` and the `infosync` entry points over it:
-//! the TiFlash placement rules DDL jobs set (`ConfigureTiFlashPDForTable`,
+//! Go `infosync/tiflash_manager.go`: the TiFlash replica manager behind the
+//! `infosync` entry points ([`crate::info_syncer`], Go `info.go`) that set
+//! the TiFlash placement rules DDL jobs need (`ConfigureTiFlashPDForTable`,
 //! `ConfigureTiFlashPDForPartitions`), the GC worker deletes
 //! (`DeleteTiFlashPlacementRules`) and the replica poller's group config
 //! (`SetTiFlashGroupConfig`).
 
 use tidb_kv::driver::tikv_store::block_on_pd;
+use crate::info_syncer::{get_tiflash_stores_stat, tiflash_replica_manager};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
 use tidb_log::{Field, Value};
 use tikv_client::pd_http;
+
+use crate::tiflash_keyspace;
 
 /// Go `TiFlashReplicaManager`, the operations this node calls.
 pub trait TiFlashReplicaManager: Send + Sync {
@@ -56,6 +60,11 @@ pub trait TiFlashReplicaManager: Send + Sync {
     /// Go `GetRegionCountFromPD`: PD's `/stats/region` count over the
     /// table's record range.
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String>;
+    /// The keyspace whose tables TiFlash is asked about (Go
+    /// `m.codec.GetKeyspaceID()`).
+    fn keyspace_id(&self) -> u32 {
+        tikv_client::tikv::NULLSPACE_ID
+    }
     /// Go `CalculateTiFlashProgress`: `(full replica progress, one replica
     /// progress)`.
     fn calculate_tiflash_progress(
@@ -80,10 +89,7 @@ pub trait TiFlashReplicaManager: Send + Sync {
     fn security(&self) -> tidb_pd_client::ClusterSecurity {
         tidb_pd_client::ClusterSecurity::default()
     }
-    /// Go `codec.GetKeyspaceID()`: the null keyspace under API V1.
-    fn keyspace_id(&self) -> u32 {
-        tikv_client::tikv::NULLSPACE_ID
-    }
+
 }
 
 /// Go `tiflashProgressCache` with the four methods both of Go's managers
@@ -118,8 +124,8 @@ pub struct TiFlashReplicaManagerCtx {
     pd_http_client: pd_http::Client,
     security: tidb_pd_client::ClusterSecurity,
     tiflash_progress_cache: TiFlashProgressCache,
-    /// Go `codec`: the store's.
-    codec: tikv_client::request::Keyspace,
+    /// Go `codec`: the store's keyspace, `None` for an API-V1 store.
+    codec: Option<tikv_client::request::ApiV2Codec>,
 }
 
 impl TiFlashReplicaManagerCtx {
@@ -130,16 +136,14 @@ impl TiFlashReplicaManagerCtx {
             pd_http_client: crate::pd_http::info_syncer_pd_http_client(pd_http_client),
             security: security.clone(),
             tiflash_progress_cache: TiFlashProgressCache::default(),
-            codec: tikv_client::request::Keyspace::Disable,
+            codec: None,
         }
     }
 
-    /// Go `initTiFlashReplicaManager(codec)`: the rules and requests of a
-    /// store's keyspace.
+    /// This manager for the keyspace of `codec`, the store's.
     #[must_use]
-    pub fn with_codec(mut self, codec: tikv_client::request::Keyspace) -> Self {
-        self.codec = codec;
-        self
+    pub fn with_codec(self, codec: Option<tikv_client::request::ApiV2Codec>) -> Self {
+        Self { codec, ..self }
     }
 
     /// Go `helper.SyncTableSchemaToTiFlash`: only a failed request is an
@@ -174,8 +178,8 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     /// Go `SetPlacementRule` -> `doSetPlacementRule`: the group config, then
     /// the rule; a zero-count rule is deleted.
     fn set_placement_rule(&self, rule: &pd_http::Rule) -> Result<(), String> {
-        let rule = &encode_rule(self.codec, rule);
         self.set_tiflash_group_config()?;
+        let rule = &tiflash_keyspace::encode_rule(self.codec.as_ref(), rule);
         if rule.count == 0 {
             return block_on_pd(self.pd_http_client.delete_placement_rule(&rule.group_id, &rule.id));
         }
@@ -189,7 +193,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         let rule_ops: Vec<_> = rules
             .iter()
             .map(|rule| pd_http::RuleOp {
-                rule: encode_rule(self.codec, rule),
+                rule: tiflash_keyspace::encode_rule(self.codec.as_ref(), rule),
                 action: if rule.count == 0 {
                     pd_http::RULE_OP_DEL
                 } else {
@@ -204,7 +208,7 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     fn get_placement_rule(&self, table_id: i64) -> Result<pd_http::Rule, String> {
         block_on_pd(
             self.pd_http_client
-                .get_placement_rule(tidb_placement::TIFLASH_RULE_GROUP_ID, &encode_rule_id(self.codec, make_rule_id(table_id))),
+                .get_placement_rule(tidb_placement::TIFLASH_RULE_GROUP_ID, &tiflash_keyspace::rule_id(self.codec.as_ref(), table_id)),
         )
     }
 
@@ -215,8 +219,8 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
         let key_ranges: Vec<_> = table_ids
             .iter()
             .map(|&table_id| {
-                let (start, end) = tiflash_region_range(self.codec, table_id);
-                pd_http::new_key_range(start, end)
+                let (start, end) = tiflash_keyspace::region_range(self.codec.as_ref(), table_id);
+                pd_http::KeyRange::new(start, end)
             })
             .collect();
         block_on_pd(self.pd_http_client.accelerate_schedule_in_batch(&key_ranges))
@@ -250,24 +254,23 @@ impl TiFlashReplicaManager for TiFlashReplicaManagerCtx {
     }
 
     fn get_region_count_from_pd(&self, table_id: i64) -> Result<i64, String> {
-        let (start, end) = tiflash_region_range(self.codec, table_id);
+        let (start, end) = tiflash_keyspace::region_range(self.codec.as_ref(), table_id);
         block_on_pd(
             self.pd_http_client
-                .get_region_status_by_key_range(&pd_http::new_key_range(start, end), true),
+                .get_region_status_by_key_range(&pd_http::KeyRange::new(start, end), true),
         )
         .map(|stats| stats.count)
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        tiflash_keyspace::keyspace_id(self.codec.as_ref())
     }
 
     fn security(&self) -> tidb_pd_client::ClusterSecurity {
         self.security.clone()
     }
 
-    fn keyspace_id(&self) -> u32 {
-        match self.codec {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => keyspace_id,
-            _ => tikv_client::tikv::NULLSPACE_ID,
-        }
-    }
+
 }
 
 /// Go `mockTiFlashTableInfo`: the regions TiFlash has synced for one table,
@@ -817,59 +820,12 @@ impl TiFlashReplicaManager for MockTiFlashReplicaManagerCtx {
 /// manager's answer without a mock TiFlash.
 pub const MOCK_TIFLASH_NOT_ACCESSIBLE: &str = "MockTiFlash is not accessible";
 
-/// The info syncer's `tiflashReplicaManager`.
-static TIFLASH_REPLICA_MANAGER: Mutex<Option<Arc<dyn TiFlashReplicaManager>>> = Mutex::new(None);
-
-/// Go `InfoSyncer.initTiFlashReplicaManager`: PD's manager, or a mock when
-/// the node has no PD.
-pub fn init_tiflash_replica_manager(manager: Option<Arc<dyn TiFlashReplicaManager>>) {
-    *TIFLASH_REPLICA_MANAGER
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) =
-        Some(manager.unwrap_or_else(|| Arc::new(MockTiFlashReplicaManagerCtx::default())));
-}
-
-/// The node's TiFlash replica manager; a node that installed none gets a mock.
-pub fn tiflash_replica_manager() -> Arc<dyn TiFlashReplicaManager> {
-    Arc::clone(
-        TIFLASH_REPLICA_MANAGER
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(|| Arc::new(MockTiFlashReplicaManagerCtx::default())),
-    )
-}
-
-fn tiflash_enabled() -> bool {
+pub(crate) fn tiflash_enabled() -> bool {
     tidb_config::config_tree::config::get_global_config().cse.is_tiflash_enabled()
 }
 
-fn info(message: &str, fields: &[Field]) {
+pub(crate) fn info(message: &str, fields: &[Field]) {
     tidb_logutil::bg_logger().info(message, fields);
-}
-
-/// Go `infosync.SetMockTiFlash`: the mock manager's TiFlash.
-pub fn set_mock_tiflash(tiflash: Arc<MockTiFlash>) {
-    tiflash_replica_manager().set_mock_tiflash(tiflash);
-}
-
-/// Go `infosync.GetTiFlashStoresStat`.
-pub fn get_tiflash_stores_stat() -> Result<pd_http::StoresInfo, String> {
-    tiflash_replica_manager().get_stores_stat()
-}
-
-/// Go `infosync.SyncTiFlashTableSchema`: the table's schema synced to every
-/// store labelled `engine=tiflash`.
-pub fn sync_tiflash_table_schema(table_id: i64) -> Result<(), String> {
-    let manager = tiflash_replica_manager();
-    let tikv_stats = manager.get_stores_stat()?;
-    let tiflash_stores: Vec<pd_http::StoreInfo> = tikv_stats
-        .stores
-        .into_iter()
-        .filter(|store| {
-            tidb_util_engine::is_tiflash_write_http_resp(&store.store)
-        })
-        .collect();
-    manager.sync_tiflash_table_schema(table_id, &tiflash_stores)
 }
 
 /// Go `helper.ColumnarStatusResp`: the response from the TiKV's status API.
@@ -937,6 +893,7 @@ pub fn collect_columnar_status(
     Ok(columnar_status)
 }
 
+pub use tidb_util_engine::{is_tiflash_http_resp, is_tiflash_write_http_resp};
 /// The loop Go's `calculateColumnarProgressWithCtx` and
 /// `CalculateColumnarIndexProgress` share: the `ready_of` count of every
 /// TiKV store over their total, a failed store an error unless it is a
@@ -1332,7 +1289,7 @@ pub fn make_rule_id(id: i64) -> String {
 
 /// Go `MakeNewRule` (over `makeBaseRule`): the TiFlash learner rule of one
 /// physical table. The raw keys are the record range, which the manager's
-/// [`encode_rule`] puts in its keyspace; the rule's JSON carries them
+/// [`tiflash_keyspace::encode_rule`] puts in its keyspace; the rule's JSON carries them
 /// memcomparable-encoded in hex.
 pub fn make_new_rule(id: i64, count: u64, location_labels: &[String]) -> pd_http::Rule {
     pd_http::Rule {
@@ -1354,26 +1311,9 @@ pub fn make_new_rule(id: i64, count: u64, location_labels: &[String]) -> pd_http
     }
 }
 
-/// Go `encodeRule`: the rule with its range and ID in `codec`'s keyspace.
-fn encode_rule(codec: tikv_client::request::Keyspace, rule: &pd_http::Rule) -> pd_http::Rule {
-    let mut rule = rule.clone();
-    (rule.start_key, rule.end_key) = codec.encode_range(&rule.start_key, &rule.end_key);
-    rule.id = encode_rule_id(codec, rule.id);
-    rule
-}
-
-/// Go `encodeRuleID`: `table-<tableID>-r` under API V1 and
-/// `keyspace-<keyspaceID>-table-<tableID>-r` under API V2.
-fn encode_rule_id(codec: tikv_client::request::Keyspace, rule_id: String) -> String {
-    match codec {
-        tikv_client::request::Keyspace::Enable { keyspace_id } => format!("keyspace-{keyspace_id}-{rule_id}"),
-        _ => rule_id,
-    }
-}
-
 /// The record range of `table_id` as PD's region APIs take it:
 /// `EncodeRegionRange` over `GenTableRecordPrefix` .. `EncodeTablePrefix(id+1)`.
-fn tiflash_region_range(codec: tikv_client::request::Keyspace, table_id: i64) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn tiflash_region_range(codec: tikv_client::request::Keyspace, table_id: i64) -> (Vec<u8>, Vec<u8>) {
     codec.encode_region_range(
         &tidb_tablecodec::table_key::gen_table_record_prefix(table_id),
         &tidb_tablecodec::table_key::encode_table_prefix(table_id + 1),
@@ -1433,11 +1373,12 @@ mod tests {
     fn a_keyspaces_rules_and_ranges_carry_the_keyspace() {
         use tikv_client::request::Keyspace;
         let rule = make_new_rule(100, 1, &[]);
-        let v1 = super::encode_rule(Keyspace::Disable, &rule);
+        let v1 = tiflash_keyspace::encode_rule(None, &rule);
         assert_eq!((v1.id.as_str(), &v1.start_key, &v1.end_key), ("table-100-r", &rule.start_key, &rule.end_key));
 
         let codec = Keyspace::try_enable(42).unwrap();
-        let v2 = super::encode_rule(codec, &rule);
+        let api = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
+        let v2 = tiflash_keyspace::encode_rule(Some(&api), &rule);
         assert_eq!(v2.id, "keyspace-42-table-100-r");
         assert_eq!(v2.start_key, [&[b'x', 0, 0, 42][..], &rule.start_key].concat());
         assert_eq!(v2.end_key, [&[b'x', 0, 0, 42][..], &rule.end_key].concat());

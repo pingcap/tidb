@@ -10,8 +10,7 @@ pub(crate) use gostd::context::thread_token;
 use thiserror::Error;
 use tokio::sync::Notify;
 
-static BACKGROUND_RPC_CANCELLATION: crate::go::TaskLocal<Cancellation> = crate::go::TaskLocal::new();
-static RPC_CANCELLATION: crate::go::TaskLocal<Cancellation> = crate::go::TaskLocal::new();
+use crate::trace::scopes::{BACKGROUND_RPC_CANCELLATION, RPC_CANCELLATION};
 
 /// client-go `Client.SendRequest`'s `ctx`: the sending request's scope (its
 /// Backoffer's context, with the caller's deadline), for a transport that

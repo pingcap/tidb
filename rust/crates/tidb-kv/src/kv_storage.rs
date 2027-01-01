@@ -311,6 +311,8 @@ impl Oracle for NoOracle {}
 
 /// Go `kv.Storage`.
 pub trait Storage: Send + Sync {
+    /// Keyspace for internal transactions. In-memory test stores have no keyspace.
+    fn keyspace_id(&self) -> u32 { u32::MAX }
     /// Go `GetOracle`.
     fn get_oracle(&self) -> &dyn Oracle {
         &NoOracle
@@ -385,6 +387,7 @@ impl std::fmt::Debug for dyn Storage {
 /// A shared storage handle is the storage, as Go's `kv.Storage` interface
 /// value is whatever pointer carries it.
 impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
+    fn keyspace_id(&self) -> u32 { (**self).keyspace_id() }
     fn get_oracle(&self) -> &dyn Oracle {
         (**self).get_oracle()
     }

@@ -174,6 +174,7 @@ pub trait DdlExec: Sized {
     /// here comes after the implicit commit, as Go's do.
     fn execute_ddl(&mut self, sql: &str, stmt: &Stmt) -> Result<(), MysqlError> {
         let Stmt::Ddl(ddl) = stmt else { return Err(unplanned_ddl()) };
+        crate::multi_keyspace::refuse_pd_backed_ddl(ddl).map_err(MysqlError::from)?;
         match &**ddl {
             DdlStmt::AlterDatabase { name, options } => self.execute_alter_database(sql, stmt, name, options),
             DdlStmt::CreateView(_) => self.execute_create_view(sql, stmt),

@@ -80,7 +80,8 @@ pub fn run_in_new_txn(
     retryable: bool,
     mut f: impl FnMut(&Context, &mut dyn Transaction) -> Result<(), crate::Error>,
 ) -> Result<(), crate::Error> {
-    let mut attempts = InnerTxnAttempts::new(&GLOBAL_INNER_TXN_START_TS);
+    let registry = GLOBAL_INNER_TXN_START_TS.of(store.keyspace_id());
+    let mut attempts = InnerTxnAttempts::new(&registry);
     let mut result = Ok(());
     for i in 0..MAX_RETRY_CNT.load(Relaxed) {
         // Go `store.Begin()` knows no context, so no caller's span.

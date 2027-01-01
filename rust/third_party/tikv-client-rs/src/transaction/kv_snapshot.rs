@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use crate::backoff::{Backoff, DEFAULT_REGION_BACKOFF};
@@ -98,7 +98,7 @@ struct KvSnapshotMu {
     priority: Priority,
     rpc_interceptor: Option<RpcInterceptorChain>,
     runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
-    effective_rpc_interceptor: Option<RpcInterceptorChain>,
+    read_interceptors: ReadInterceptors,
     variables: Arc<Variables>,
     resource_group_name: Option<String>,
     snapshot_resource_group_name: Option<String>,
@@ -128,7 +128,52 @@ struct KvSnapshotMu {
     cache: SnapshotCache,
 }
 
+/// The interceptor chains of a snapshot's requests
+/// ([`snapshot_runtime_interceptor`]), built by the first read after the
+/// snapshot's interceptor or statistics settings change rather than for
+/// every read.
+#[derive(Default)]
+struct ReadInterceptors {
+    get: OnceLock<RpcInterceptorChain>,
+    scan: OnceLock<RpcInterceptorChain>,
+}
+
+fn read_chain(
+    rpc_interceptor: Option<RpcInterceptorChain>,
+    runtime_stats: Option<Arc<SnapshotRuntimeStats>>,
+) -> RpcInterceptorChain {
+    snapshot_runtime_interceptor(rpc_interceptor, runtime_stats)
+        .expect("a snapshot read always carries the snapshot-read hook")
+}
+
 impl KvSnapshotMu {
+    /// Drops the cached chains so the next read builds them from the
+    /// current settings.
+    fn refresh_read_interceptors(&mut self) {
+        self.read_interceptors = ReadInterceptors::default();
+    }
+
+    /// The chain a Get or BatchGet runs: the snapshot's own chain, with the
+    /// snapshot-read hook (read SLI and runtime statistics).
+    fn get_interceptors(&self) -> RpcInterceptorChain {
+        self.get_interceptors_ref().clone()
+    }
+
+    fn get_interceptors_ref(&self) -> &RpcInterceptorChain {
+        self.read_interceptors
+            .get
+            .get_or_init(|| read_chain(self.rpc_interceptor.clone(), self.runtime_stats.clone()))
+    }
+
+    /// The chain a scan runs: the snapshot's own chain, with the
+    /// snapshot-read hook (read SLI only).
+    fn scan_interceptors(&self) -> RpcInterceptorChain {
+        self.read_interceptors
+            .scan
+            .get_or_init(|| read_chain(self.rpc_interceptor.clone(), None))
+            .clone()
+    }
+
     fn resource_group(&self) -> ResourceGroup<'_> {
         ResourceGroup {
             name: self.snapshot_resource_group_name.as_deref().or(self.resource_group_name.as_deref()),
@@ -449,7 +494,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 priority,
                 rpc_interceptor: None,
                 runtime_stats: None,
-                effective_rpc_interceptor: snapshot_runtime_interceptor(None, None),
+                read_interceptors: ReadInterceptors::default(),
                 variables: crate::kv::default_variables(),
                 resource_group_name: None,
                 snapshot_resource_group_name: None,
@@ -740,7 +785,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         let mut plan = self.read_plan(
             mu,
             request,
-            mu.effective_rpc_interceptor.clone(),
+            Some(mu.get_interceptors()),
             ru_details,
             replica_read_config,
             mu.read_replica_scope.clone(),
@@ -991,7 +1036,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             let mut plan = self.read_plan(
                 mu,
                 request(mu.timestamp.clone()),
-                mu.effective_rpc_interceptor.clone(),
+                Some(mu.get_interceptors()),
                 mu.ru_details.clone(),
                 mu.replica_read_config.clone(),
                 mu.read_replica_scope.clone(),
@@ -1114,7 +1159,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             let mut plan = self.read_plan(
                 mu,
                 request,
-                snapshot_runtime_interceptor(mu.rpc_interceptor.clone(), None),
+                Some(mu.scan_interceptors()),
                 mu.scan_ru_details(),
                 mu.scan_replica_read_config(),
                 std::borrow::Cow::Borrowed(""),
@@ -1268,8 +1313,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     pub fn set_rpc_interceptor_chain(&self, chain: Option<RpcInterceptorChain>) {
         let mut mu = self.write_mu();
         mu.rpc_interceptor = chain;
-        mu.effective_rpc_interceptor =
-            snapshot_runtime_interceptor(mu.rpc_interceptor.clone(), mu.runtime_stats.clone());
+        mu.refresh_read_interceptors();
     }
 
     /// client-go `KVSnapshot.SetPipelined`: some of the transaction's own locks
@@ -1549,16 +1593,14 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 mu.rpc_interceptor = Some(chain);
             }
         }
-        mu.effective_rpc_interceptor =
-            snapshot_runtime_interceptor(mu.rpc_interceptor.clone(), mu.runtime_stats.clone());
+        mu.refresh_read_interceptors();
     }
 
     /// See [`crate::Transaction::set_snapshot_runtime_stats`].
     pub fn set_snapshot_runtime_stats(&self, stats: Option<Arc<SnapshotRuntimeStats>>) {
         let mut mu = self.write_mu();
         mu.runtime_stats = stats;
-        mu.effective_rpc_interceptor =
-            snapshot_runtime_interceptor(mu.rpc_interceptor.clone(), mu.runtime_stats.clone());
+        mu.refresh_read_interceptors();
     }
 
     /// See [`crate::Transaction::set_snapshot_variables`].
@@ -1583,6 +1625,53 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     pub fn set_task_id(&self, task_id: u64) {
         let mut mu = self.write_mu();
         mu.task_id = task_id;
+    }
+
+    /// Every setting a read takes from the snapshot, for comparing two
+    /// snapshots' configuration: values by `Debug`, handles by presence.
+    #[cfg(test)]
+    pub(crate) fn settings_fingerprint(&self) -> String {
+        let mu = self.read_mu();
+        format!(
+            "ts={:?} keyspace={:?}/{:?} lock_bo={:?} region_bo={:?} read_ts_validator={} \
+             visibility={} priority={:?} interceptors={:?} runtime_stats={} variables={:?} \
+             group={:?}/{:?} resource_control={} ru={} exec={} caller={} replica={:?} \
+             adjuster={} not_fill_cache={} isolation={:?} task={} tag={:?} tagger={} \
+             read_timeout={:?} scope={:?} source={:?} async_batch_get={} sample={} key_only={} \
+             scan_batch={} cached={}",
+            mu.timestamp,
+            self.store.keyspace,
+            self.store.keyspace_name,
+            mu.lock_backoff,
+            mu.region_backoff,
+            self.read_timestamp_validator(&mu).is_some(),
+            mu.visibility_validator.is_some(),
+            mu.priority,
+            mu.rpc_interceptor.as_ref().map(RpcInterceptorChain::len),
+            mu.runtime_stats.is_some(),
+            Arc::as_ptr(&mu.variables),
+            mu.resource_group_name,
+            mu.snapshot_resource_group_name,
+            mu.resource_control.is_some(),
+            mu.ru_details.is_some(),
+            mu.exec_details.is_some(),
+            mu.caller_context.is_some(),
+            mu.replica_read_config,
+            mu.replica_read_adjuster.is_some(),
+            mu.not_fill_cache,
+            mu.isolation_level,
+            mu.task_id,
+            mu.resource_group_tag,
+            mu.resource_group_tagger.is_some(),
+            mu.read_timeout,
+            mu.read_replica_scope,
+            mu.request_source,
+            mu.enable_async_batch_get,
+            mu.sample_step,
+            mu.key_only,
+            mu.scan_batch_size,
+            mu.cache.cached.len(),
+        )
     }
 }
 
@@ -1645,6 +1734,63 @@ mod tests {
             None,
         );
         (transaction, snapshot)
+    }
+
+    /// A read's chain is the snapshot's own, carrying the snapshot-read hook
+    /// (read SLI and, for Get and BatchGet, the runtime statistics; not a
+    /// linked interceptor since upstream's typed hook); it follows each
+    /// setter.
+    #[test]
+    fn a_reads_interceptor_chain_follows_the_snapshots_settings() {
+        let (pd_client, _) = recording_store();
+        let (_transaction, snapshot) = read_pair(&pd_client, 7);
+        let names = |snapshot: &KvSnapshot<MockPdClient>| {
+            let mu = snapshot.read_mu();
+            let get = mu.get_interceptors();
+            let scan = mu.scan_interceptors();
+            assert!(get.snapshot_read().is_some() && scan.snapshot_read().is_some());
+            (get.names(), scan.names())
+        };
+        let none: Vec<String> = Vec::new();
+        assert_eq!(names(&snapshot), (none.clone(), none.clone()));
+
+        snapshot.add_rpc_interceptor(crate::new_rpc_interceptor("call", |_, _, next| next()));
+        snapshot.set_snapshot_runtime_stats(Some(Arc::new(SnapshotRuntimeStats::default())));
+        // Setting up a snapshot builds no chain; its first read does.
+        {
+            let mu = snapshot.read_mu();
+            assert!(mu.read_interceptors.get.get().is_none());
+            assert!(mu.read_interceptors.scan.get().is_none());
+        }
+        let (get, scan) = names(&snapshot);
+        assert_eq!(get, ["call"]);
+        assert_eq!(scan, ["call"]);
+
+        snapshot.add_rpc_interceptor(crate::new_rpc_interceptor("topsql", |_, _, next| next()));
+        let (get, _) = names(&snapshot);
+        assert_eq!(get, ["call", "topsql"]);
+
+        snapshot.set_snapshot_runtime_stats(None);
+        snapshot.set_rpc_interceptor_chain(None);
+        assert_eq!(names(&snapshot), (none.clone(), none));
+    }
+
+    /// The statistics collector of the cached chain is the installed one:
+    /// each Get counts once in the statistics in force when it was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reads_count_in_the_statistics_installed_when_they_are_sent() {
+        let (pd_client, requests) = recording_store();
+        let (_transaction, snapshot) = read_pair(&pd_client, 7);
+        let first = Arc::new(SnapshotRuntimeStats::default());
+        let second = Arc::new(SnapshotRuntimeStats::default());
+        snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&first)));
+        snapshot.get(b"a".to_vec()).await.unwrap();
+        snapshot.get(b"b".to_vec()).await.unwrap();
+        snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&second)));
+        snapshot.get(b"c".to_vec()).await.unwrap();
+        assert_eq!(first.rpc_count(crate::CmdType::Get), 2);
+        assert_eq!(second.rpc_count(crate::CmdType::Get), 1);
+        assert_eq!(requests.lock().unwrap().len(), 3);
     }
 
     /// Applies the same setters to a transaction and a snapshot.

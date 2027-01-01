@@ -310,6 +310,14 @@ impl Lfu {
             .or_else(|| self.state.tables.get(table_id))
     }
 
+    /// What [`Self::get`] answers, without counting a use of the table.
+    pub fn peek(&self, table_id: i64) -> Option<Arc<Table>> {
+        self.primary()
+            .as_ref()
+            .and_then(|cache| cache.peek(&table_id).flatten())
+            .or_else(|| self.state.tables.get(table_id))
+    }
+
     /// Go `Get` when the caller only uses the presence flag.
     pub fn contains_table(&self, table_id: i64) -> bool {
         let resident = self

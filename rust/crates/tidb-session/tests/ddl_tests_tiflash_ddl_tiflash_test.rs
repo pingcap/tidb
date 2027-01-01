@@ -524,10 +524,10 @@ fn test_tiflash_backoff() {
     tk.session().set_tiflash_poll_for_test(false);
     // A pass already running when the switch flips may still refresh once.
     wait_poll_rounds(1);
-    tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(meta.id, 0.0);
+    tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(meta.id, 0.0);
     for _ in 0..2 {
         wait_poll_rounds(1);
-        assert_ne!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(meta.id), Some(1.0));
+        assert_ne!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(meta.id), Some(1.0));
     }
 }
 
@@ -717,11 +717,11 @@ fn test_tiflash_batch_unsupported() {
 }
 
 fn must_exist(tid: i64) {
-    assert!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(tid).is_some(), "{tid}'s progress is cached");
+    assert!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(tid).is_some(), "{tid}'s progress is cached");
 }
 
 fn must_absent(tid: i64) {
-    assert!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(tid).is_none(), "{tid}'s progress is not cached");
+    assert!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(tid).is_none(), "{tid}'s progress is not cached");
 }
 
 /// Keeps the replica poller out of the way of a test that writes the progress
@@ -737,7 +737,7 @@ fn pause_tiflash_poller() {
 #[test]
 fn test_tiflash_progress() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
-    use tidb_domain_infosync::tiflash_manager::{delete_tiflash_table_sync_progress, update_tiflash_progress_cache};
+    use tidb_domain_infosync::info_syncer::{delete_tiflash_table_sync_progress, update_tiflash_progress_cache};
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     pause_tiflash_poller();
     tiflash.set_not_available(true);
@@ -772,7 +772,7 @@ fn test_tiflash_progress() {
 #[test]
 fn test_tiflash_progress_for_partition_table() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
-    use tidb_domain_infosync::tiflash_manager::{delete_tiflash_table_sync_progress, update_tiflash_progress_cache};
+    use tidb_domain_infosync::info_syncer::{delete_tiflash_table_sync_progress, update_tiflash_progress_cache};
     let (mut tk, tiflash) = TestKit::new_with_tiflash_context();
     tiflash.set_not_available(true);
     tk.must_exec("create database tiflash_d");
@@ -872,11 +872,11 @@ fn test_tiflash_progress_after_available() {
     // after available, progress should can be updated.
     tiflash.reset_sync_status(meta.id, false);
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE * 3);
-    assert_eq!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(meta.id), Some(0.0));
+    assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(meta.id), Some(0.0));
 
     tiflash.reset_sync_status(meta.id, true);
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE * 3);
-    assert_eq!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(meta.id), Some(1.0));
+    assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(meta.id), Some(1.0));
 }
 
 /// Go `TestTiFlashProgressAfterAvailableForPartitionTable`.
@@ -896,11 +896,11 @@ fn test_tiflash_progress_after_available_for_partition_table() {
     // after available, progress should can be updated.
     tiflash.reset_sync_status(p0, false);
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE * 3);
-    assert_eq!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(p0), Some(0.0));
+    assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(p0), Some(0.0));
 
     tiflash.reset_sync_status(p0, true);
     wait_poll_rounds(ROUND_TO_BE_AVAILABLE * 3);
-    assert_eq!(tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(p0), Some(1.0));
+    assert_eq!(tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(p0), Some(1.0));
 }
 
 /// Go `TestTiFlashProgressCache`.
@@ -915,7 +915,7 @@ fn test_tiflash_progress_cache() {
     wait_tables_available_with_table_name(&tk, 1, &[], "test", &["ddltiflash".to_owned()], TRANSITION_TIMEOUT);
 
     let meta = table_meta(&tk, "test", "ddltiflash");
-    tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(meta.id, 0.0);
+    tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(meta.id, 0.0);
     // after available, it will still update progress cache.
     tidb_goruntime::testify::eventually(|| {
         tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(meta.id) == Some(1.0)
@@ -955,7 +955,7 @@ fn test_tiflash_progress_available_list() {
     let updated = || {
         ids.iter()
             .filter(|id| {
-                let progress = tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(**id);
+                let progress = tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(**id);
                 assert!(progress.is_some());
                 progress == Some(0.0)
             })

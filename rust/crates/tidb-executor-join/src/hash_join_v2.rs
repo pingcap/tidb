@@ -2264,3 +2264,7 @@ pub(crate) fn trigger_intest(err_probability: i32) -> Result<(), ExecError> {
     });
     err
 }
+
+#[cfg(test)]
+#[path = "executor/build_progress.rs"]
+mod build_progress;

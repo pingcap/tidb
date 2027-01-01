@@ -62,6 +62,33 @@ pub fn set_pool_per_thread(connections: usize) {
     let _ = POOL_PER_THREAD.set(connections.max(1));
 }
 
+/// The embedder's switch for per-worker pools without a local reactor
+/// ([`set_worker_pools_gate`]).
+static WORKER_POOLS_GATE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Installs a check that runs before a caller without a local reactor
+/// selects (looks up or dials) its worker's pool. When it answers false, the
+/// request takes the store's own client: neither a worker's pool nor the
+/// saturation signal's homed shared pool ([`SHARED_HOME`]), so a gated store
+/// keeps one batch queue whether or not the embedder is saturated. The first
+/// installation wins.
+///
+/// TEMPORARY, since the 2026-12-17 sync of the multi-keyspace fork: TiDB
+/// turns per-worker pools off in a multi-keyspace process, the policy it had
+/// before this client chose worker pools without a local reactor.
+/// [`homed_client`] keys a pool on the store identity (`Arc::ptr_eq`) and
+/// the worker, so two keyspaces with separate store identities would open
+/// two pools on one worker, even to the same address. Multi-keyspace step 3
+/// revisits this; its check is that the connection count stays flat as
+/// compatible keyspaces open and close.
+pub fn set_worker_pools_gate(allowed: fn() -> bool) {
+    let _ = WORKER_POOLS_GATE.set(allowed);
+}
+
+fn worker_pools_allowed() -> bool {
+    WORKER_POOLS_GATE.get().map_or(true, |allowed| allowed())
+}
+
 /// The embedder's load signal ([`set_saturation_signal`]).
 static SATURATED: OnceLock<fn() -> bool> = OnceLock::new();
 
@@ -164,10 +191,13 @@ fn homed_client(identity: &Arc<ConnectionInfo>, home: usize) -> Option<Arc<KvRpc
 /// handshakes).
 pub(super) fn homed_pool(shared: &KvRpcClient, request: &dyn Request) -> Option<Arc<KvRpcClient>> {
     let reactor = local_reactor();
+    // The gate comes first: a gated caller neither looks up nor dials a
+    // worker pool (see `set_worker_pools_gate`, temporary).
     if reactor.is_none()
         && !(POOL_PER_THREAD.get().is_some()
             && crate::go::transport::shared().is_some()
-            && crate::go::spawner().is_some())
+            && crate::go::spawner().is_some()
+            && worker_pools_allowed())
     {
         return None;
     }
@@ -333,6 +363,8 @@ async fn dial(
 
 #[cfg(test)]
 mod tests {
+    mod store_switch;
+
     use super::*;
     use std::cell::RefCell;
     use std::future::{poll_fn, Future};

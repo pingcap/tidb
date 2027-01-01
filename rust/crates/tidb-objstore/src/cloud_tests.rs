@@ -132,6 +132,9 @@ fn s3_request_is_sent_again_after_503() {
     storage.write_file(&ctx, "f", b"data").unwrap();
     let lines = || seen.lock().unwrap().iter().map(|s| s.line.clone()).collect::<Vec<_>>();
     assert_eq!(lines(), ["PUT /b/p/f", "PUT /b/p/f"]);
+    // The second is signed anew, a second or more later.
+    let date = |n: usize| seen.lock().unwrap()[n].header("x-amz-date").unwrap().to_owned();
+    assert!(date(0) < date(1), "{} {}", date(0), date(1));
     assert_eq!(storage.read_file(&ctx, "f").unwrap(), b"data");
     assert_eq!((stats.requests.get.load(SeqCst), stats.requests.put.load(SeqCst)), (1, 2));
 }
@@ -537,4 +540,17 @@ fn an_unsigned_s3_request_is_not_counted() {
         signer.sign(request()).await.unwrap();
         assert_eq!(stats.requests.get.load(SeqCst), 1);
     });
+}
+
+/// A read ends with its context: `read_to_end` and the import's reader read
+/// again after `Interrupted`, so a cancelled read must not say that.
+#[test]
+fn a_cancelled_read_is_not_tried_again() {
+    let (endpoint, _) = serve(|_, _| answer("200 OK", "", "abc"));
+    let storage = open(s3_backend(&endpoint), &Options::default()).0.unwrap();
+    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    let mut reader = storage.open(&ctx, "f", None).unwrap();
+    cancel.cancel();
+    let error = reader.read(&mut [0; 8]).unwrap_err();
+    assert_eq!((error.kind(), error.to_string().as_str()), (std::io::ErrorKind::Other, "context canceled"));
 }

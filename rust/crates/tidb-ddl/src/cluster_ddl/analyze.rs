@@ -150,7 +150,7 @@ fn analyze_table_inner(
     let pool = txn.session().pool;
     let tbl_name = tbl_info.name.lowercase().to_owned();
 
-    let has_done_ch = with_job_ctx(job.id, |ctx| ctx.analyze_done.is_some());
+    let has_done_ch = with_job_ctx(txn.job_key(job.id), |ctx| ctx.analyze_done.is_some());
     if !has_done_ch {
         let status = match query_analyze_status_since(pool.as_ref(), job.start_ts, db_name, &tbl_name) {
             Ok(status) => status,
@@ -235,12 +235,12 @@ fn analyze_table_inner(
                 let _ = done_tx.send(Some(error.message));
             }
         }));
-        with_job_ctx(job.id, |ctx| {
+        with_job_ctx(txn.job_key(job.id), |ctx| {
             ctx.analyze_done = Some(done_rx);
             ctx.analyze_cancel = Some(cancel_analyze);
         });
     }
-    let done_ch = with_job_ctx(job.id, |ctx| ctx.analyze_done.take())
+    let done_ch = with_job_ctx(txn.job_key(job.id), |ctx| ctx.analyze_done.take())
         .expect("the analyze done channel is set");
     let wait = txn.session().wait(default_analyze_check_interval(), |timeout| match done_ch.recv_timeout(timeout) {
         Ok(error) => Some(error.is_some()),
@@ -259,7 +259,7 @@ fn analyze_table_inner(
             (true, false)
         }
         StepWait::Timeout => {
-            with_job_ctx(job.id, |ctx| ctx.analyze_done = Some(done_ch));
+            with_job_ctx(txn.job_key(job.id), |ctx| ctx.analyze_done = Some(done_ch));
             (false, false)
         }
     }

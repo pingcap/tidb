@@ -62,7 +62,10 @@ pub trait SimpleExec: crate::admin::AdminExec {
                 }
             }
             tidb_ast::FlushStmtType::Status => self.session_vars_mut().keys_examined = 0,
-            tidb_ast::FlushStmtType::ClientErrorsSummary => tidb_errno::infoschema::flush_stats(),
+            tidb_ast::FlushStmtType::ClientErrorsSummary => {
+                let scope = if tidb_keyspace::is_multi_keyspace_mode() { self.slow_query_keyspace() } else { String::new() };
+                tidb_errno::infoschema::flush_stats_in(&scope);
+            }
             // Go `executeFlushStatsDelta` dumps the domain's buffered deltas:
             // the session's node routes the statement to its statistics
             // service.

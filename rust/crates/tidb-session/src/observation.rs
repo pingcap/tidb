@@ -303,6 +303,7 @@ impl Session {
             }
             keep_arc(&mut hooks.source, &observation.source);
             hooks.restricted_sql = self.vars.restricted_sql;
+            hooks.ru_version = self.domain_ru_version();
             hooks.statement_started = observation.started;
             keep_arc(&mut hooks.ru_details, &observation.ru_details);
             // Compared before it is cloned: the kept user is usually this one.
@@ -332,6 +333,7 @@ impl Session {
                 statement_started: observation.started,
                 ru_details: Arc::clone(&observation.ru_details),
                 user: self.vars.user.clone(),
+                ru_version: self.domain_ru_version(),
                 // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`:
                 // the process row's `State` is the status the build left.
                 process: self
@@ -562,7 +564,10 @@ impl Session {
         // no SQL digest.
         // Shared: the digest is one reference, not a copy per tagger.
         let sql_digest = (!normalized.is_empty()).then_some(digest);
-        let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
+        // A bound session keeps its domain's Arc. An unbound session reads
+        // the settings each time: wrapping them in a fresh Arc here would
+        // make every tagger lookup miss, even for identical settings.
+        let unbound = self.keyspace.is_none().then(tidb_keyspace::KeyspaceContext::unbound);
         // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
@@ -572,7 +577,7 @@ impl Session {
         // The ring keeps each tagger also as the KV context's handle type,
         // which the context borrows: no count is taken unless it changes.
         let mut taggers = self.statement_handles.statement_taggers.borrow_mut();
-        let tagger: &tidb_kv::StatementResourceGroupTagger = {
+        let (tagger, keyspace) = {
             // More than the distinct statements an application's
             // transaction cycles through.
             const KEPT: usize = 16;
@@ -588,14 +593,20 @@ impl Session {
             });
             let index = match kept.iter().rposition(|(kept_prefix, tagger, _)| {
                 *kept_prefix == prefix
-                    && tagger.keyspace_name == keyspace_name
+                    && match &self.keyspace {
+                        Some(bound) => Arc::ptr_eq(&tagger.keyspace, bound),
+                        None => Some(tagger.keyspace.as_ref()) == unbound.as_ref(),
+                    }
                     && tagger.sql_digest.as_ref() == sql_digest
                     && tagger.plan.as_ref().map(std::sync::Weak::as_ptr) == plan.map(Arc::as_ptr)
             }) {
                 Some(index) => index,
                 None => {
                     let tagger = Arc::new(SessionStatementTagger {
-                        keyspace_name,
+                        keyspace: match &self.keyspace {
+                            Some(bound) => Arc::clone(bound),
+                            None => Arc::new(unbound.expect("unbound session read its keyspace settings")),
+                        },
                         sql_digest: sql_digest.cloned(),
                         plan: plan.map(Arc::downgrade),
                     });
@@ -607,7 +618,7 @@ impl Session {
                     kept.len() - 1
                 }
             };
-            &kept[index].2
+            (&kept[index].2, &kept[index].1.keyspace)
         };
         // Go `setRequestSource` sets the open transaction's type for a user
         // session only; an internal one's reaches its own transactions at
@@ -643,6 +654,7 @@ impl Session {
                 // The session sets its transaction's group per statement
                 // itself (`LazyTxn::set_resource_group_name`).
                 resource_group_name,
+                keyspace_name,
                 allow_shared_lock_upgrade: context_shared_lock_upgrade,
                 write_runaway,
             } = context;
@@ -665,6 +677,9 @@ impl Session {
             }
             *txn_priority = None;
             *resource_group_name = None;
+            if keyspace_name != keyspace.name() {
+                keyspace.name().clone_into(keyspace_name);
+            }
             *context_shared_lock_upgrade = allow_shared_lock_upgrade;
             *write_runaway = None;
         });
@@ -869,6 +884,7 @@ impl Session {
         {
             return;
         }
+        let ru_version = self.domain_ru_version();
         let mut started = false;
         if let Some(observation) = &mut self.statement_observation {
             started = observation.label.is_empty();
@@ -884,6 +900,7 @@ impl Session {
                     &self.statement_stats,
                     self.vars.restricted_sql,
                     self.vars.user.as_deref(),
+                    ru_version,
                 );
             }
             observation.label = std::borrow::Cow::Borrowed(stmt.label());
@@ -1467,6 +1484,7 @@ fn observe_control_statement_begin(
     stats: &Arc<tidb_topsql_stmtstats::StatementStats>,
     restricted_sql: bool,
     user: Option<&tidb_parser::auth::UserIdentity>,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
 ) {
     let mut phases = observation
         .phases
@@ -1489,6 +1507,7 @@ fn observe_control_statement_begin(
         },
         &observation.ru_details,
         user,
+        ru_version,
     );
     phases.execution_started = true;
     phases.executor.executor_ready(tidb_goruntime::time::Instant::now());
@@ -1654,10 +1673,17 @@ mod tests {
 impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
     /// Go `ExecStmt.FinishExecuteStmt`: use the session's store codec, not global identity.
     fn observed_keyspace_id(&self) -> u32 {
-        if tidb_keyspace::is_keyspace_name_empty(&tidb_keyspace::get_keyspace_name_by_settings()) {
+        if tidb_keyspace::is_keyspace_name_empty(self.keyspace_context().name()) {
             0
         } else {
             self.store_keyspace_id
+        }
+    }
+
+    fn observed_keyspace_name(&self) -> std::borrow::Cow<'_, str> {
+        match &self.keyspace {
+            Some(keyspace) => std::borrow::Cow::Borrowed(keyspace.name()),
+            None => std::borrow::Cow::Owned(self.keyspace_context().name().to_owned()),
         }
     }
 
@@ -1689,6 +1715,10 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
 
     fn observed_resource_group(&self) -> String {
         self.active_resource_group.clone()
+    }
+
+    fn observed_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.domain_ru_version()
     }
 
     fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str> {
@@ -1841,6 +1871,7 @@ pub(crate) struct SessionStatementHooks {
     statement_started: tidb_goruntime::time::Instant,
     ru_details: Arc<tikv_client::RuDetails>,
     user: Option<Arc<tidb_parser::auth::UserIdentity>>,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
     process: Option<tidb_sessmgr::StatementStateUpdater>,
     autocommit: bool,
     in_trans_after_build: crate::txn::InTransAfterBuild,
@@ -1922,6 +1953,7 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
             &plan,
             &self.ru_details,
             self.user.as_deref(),
+            self.ru_version,
         );
     }
 
@@ -1962,7 +1994,9 @@ impl tidb_sessionctx::StatementHooks for SessionStatementHooks {
 /// One statement's resource-group tags ([`tidb_kv::StatementTagger`]): its
 /// keyspace, SQL digest and plan digest.
 pub(crate) struct SessionStatementTagger {
-    keyspace_name: Option<&'static [u8]>,
+    /// The session's keyspace (Go `GetKeyspaceNameBytesBySettings`), which a
+    /// multi-keyspace node does not share between its tenants.
+    keyspace: Arc<tidb_keyspace::KeyspaceContext>,
     /// Go `StatementContext.SQLDigest`: none for a statement with no
     /// normalized text.
     sql_digest: Option<tidb_parser::Digest>,
@@ -1985,7 +2019,7 @@ impl SessionStatementTagger {
 
 impl tidb_kv::StatementTagger for SessionStatementTagger {
     fn get_resource_group_tagger(&self) -> tidb_kv::ResourceGroupTagBuilder {
-        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace_name);
+        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
         let mut digest = [0u8; 64];
         let len = self.plan_digest(&mut digest);
         tagger.set_plan_digest(&digest[..len]);
@@ -1999,7 +2033,7 @@ impl tidb_kv::StatementTagger for SessionStatementTagger {
         let Some(sql_digest) = &self.sql_digest else {
             return Vec::new();
         };
-        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace_name);
+        let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(self.keyspace.name_bytes());
         let mut digest = [0u8; 64];
         let len = self.plan_digest(&mut digest);
         tagger.set_plan_digest(&digest[..len]).set_sql_digest(sql_digest.as_bytes());

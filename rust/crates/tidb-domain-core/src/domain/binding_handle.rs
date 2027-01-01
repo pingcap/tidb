@@ -46,7 +46,9 @@ impl Domain {
             bg_logger().warn("campaign owner failed", &[zap_error(&error)]);
             error.to_string()
         })?;
+        let scope = self.vardef();
         Ok(Some(DomainLoop::spawn("bindinfo", "globalBindHandleWorkerLoop", move |exit| {
+            let _scope = tidb_vardef::snapshot::enter(scope);
             global_bind_handle_worker_loop(&handle, &*owner, &exit);
         })))
     }

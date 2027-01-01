@@ -631,15 +631,21 @@ fn statement_kv_context_cell_publishes_the_running_statement() {
     assert_ne!(StatementKvContextCell::default(), cell);
 }
 
+// RunInNewTxn tests share the retry limit, the commit failpoint and the
+// default store's record of the first start timestamp.
+static INNER_TXN_TEST: Mutex<()> = Mutex::new(());
+
 #[test]
 fn package_retry_and_inner_txn_defaults_are_pinned() {
+    let _serial = INNER_TXN_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     assert_eq!(MAX_RETRY_CNT.load(Relaxed), 100);
-    assert!(!GLOBAL_INNER_TXN_START_TS.contains(0));
+    assert!(!GLOBAL_INNER_TXN_START_TS.of(u32::MAX).contains(0));
 }
 
 /// Go `mockTxn`: every commit fails with a retryable error.
 #[derive(Default)]
 struct MockTxn {
+    start_ts: u64,
     resource_group: Arc<Mutex<Option<String>>>,
 }
 
@@ -647,7 +653,7 @@ type TxnResult<T> = Result<T, tidb_kv::Error>;
 
 impl Transaction for MockTxn {
     fn start_ts(&self) -> u64 {
-        0
+        self.start_ts
     }
     fn set_request_source(&mut self, _: &RequestSource) {}
     fn set_write_level(&mut self, _: TxnWriteLevel) {}
@@ -685,6 +691,29 @@ impl Storage for MockStorage {
     fn get_snapshot(&self, _: u64) -> Arc<dyn ClusterSnapshot> {
         Arc::new(MockSnapshot)
     }
+}
+
+/// Only the keyspace whose store began the transaction should report it.
+#[test]
+fn an_inner_transaction_is_tracked_in_its_store_keyspace() {
+    let _serial = INNER_TXN_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    const START: u64 = 0x7e57_0000_0001;
+    struct Tenant;
+    impl Storage for Tenant {
+        fn keyspace_id(&self) -> u32 { 7 }
+        fn begin(&self) -> TxnResult<Box<dyn Transaction>> {
+            Ok(Box::new(MockTxn { start_ts: START, ..Default::default() }))
+        }
+        fn get_snapshot(&self, _: u64) -> Arc<dyn ClusterSnapshot> { Arc::new(MockSnapshot) }
+    }
+    let error = run_in_new_txn(&Context::background(), &Tenant, false, |_, _| {
+        assert!(GLOBAL_INNER_TXN_START_TS.of(7).contains(START));
+        assert!(!GLOBAL_INNER_TXN_START_TS.of(8).contains(START));
+        assert!(!GLOBAL_INNER_TXN_START_TS.shared().contains(START));
+        Ok(())
+    }).unwrap_err();
+    assert_eq!(error.to_string(), ERR_TXN_RETRYABLE.to_string());
+    assert!(!GLOBAL_INNER_TXN_START_TS.of(7).contains(START));
 }
 
 /// Go `mockSnapshot`: every key is missing.
@@ -726,7 +755,14 @@ fn set_txn_resource_group_uses_the_package_option() {
 
 #[test]
 fn TestRetryExceedCountError() {
-    MAX_RETRY_CNT.store(5, Relaxed);
+    let _serial = INNER_TXN_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct RestoreRetryLimit(u32);
+    impl Drop for RestoreRetryLimit {
+        fn drop(&mut self) {
+            MAX_RETRY_CNT.store(self.0, Relaxed);
+        }
+    }
+    let _restore = RestoreRetryLimit(MAX_RETRY_CNT.swap(5, Relaxed));
     let ctx = with_internal_source_type(&Context::background(), INTERNAL_TXN_OTHERS);
     let run = |store: &dyn Storage, f: fn() -> TxnResult<()>| {
         run_in_new_txn(&ctx, store, true, |_, _| f()).unwrap_err().to_string()

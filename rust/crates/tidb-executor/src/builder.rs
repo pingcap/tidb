@@ -978,6 +978,7 @@ impl<'a> ExecutorBuilder<'a> {
                     let unknown = |error: String| {
                         retrieval_error(DriverError::Mysql(crate::driver::MysqlError::unknown(error)))
                     };
+                    crate::multi_keyspace::refuse_on_multi_keyspace_node("METRICS_SCHEMA").map_err(retrieval_error)?;
                     let rows = crate::metrics_reader::MetricRetriever {
                         table: &table,
                         extractor: &extractor,
@@ -2847,6 +2848,7 @@ fn build_hash_agg_from_child_exec(
     let memory = ctx.statement_memory();
     let runtime_stats = ctx.executor_runtime_stats_source().cloned();
     let ctx = ctx.clone();
+    let single_chunk = !is_unparallel_exec && single_chunk::eligible(plan.children().first(), &resolved, &group_by);
     tidb_metrics::executor::EXECUTOR_COUNTER_HASH_AGG_EXEC.inc();
     Ok(Some(Box::new(move |child| {
         let mut executor = tidb_executor_aggregate::agg_hash_executor::HashAggExec::new(
@@ -2867,6 +2869,9 @@ fn build_hash_agg_from_child_exec(
                 enable_parallel_hashagg_spill,
             },
         );
+        if single_chunk {
+            executor.enable_single_chunk_first_row();
+        }
         executor.set_runtime_stats(runtime_stats, plan_id);
         executor
     })))
@@ -5192,3 +5197,6 @@ fn build_union_scan_from_reader(
 
 #[cfg(test)]
 mod tests;
+
+#[path = "driver/physical_builder/single_chunk.rs"]
+mod single_chunk;

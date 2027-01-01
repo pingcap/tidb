@@ -59,6 +59,8 @@ pub trait AccountSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn target_has_dynamic_privilege(&self, user: &str, host: &str, name: &str) -> bool;
     /// Go `ExecRestrictedSQL`.
     fn exec_restricted_sql(&mut self, source: &str, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError>;
+    /// The username policy of the session's keyspace.
+    fn username_policy(&self) -> tidb_keyspace::UsernamePolicy;
     /// The statement's infoschema.
     fn lock_catalog(&self) -> Result<tidb_goruntime::sync::MutexGuard<'_, crate::SessionExtendedInfoSchema>, DriverError>;
     /// The `RESOURCE_GROUP` user attribute after Go's resource-group checks.
@@ -258,7 +260,7 @@ pub trait UserTableExec: AccountSession {
     /// looks for the name as the user-name policy spells it and rewrites
     /// `name` to that spelling when such an account exists.
     fn user_exists_with_retry_variants(&mut self, name: &mut String, host: &str) -> Result<bool, DriverError> {
-        let policy = tidb_keyspace::get_username_policy();
+        let policy = self.username_policy();
         for variant in policy.get_username_variants(name) {
             if self.user_exists(&variant, host)? {
                 *name = variant;
@@ -275,7 +277,7 @@ pub trait UserTableExec: AccountSession {
         name: &mut String,
         host: &str,
     ) -> Result<Option<(String, String)>, DriverError> {
-        let policy = tidb_keyspace::get_username_policy();
+        let policy = self.username_policy();
         for variant in policy.get_username_variants(name) {
             if let Some(row) = self.user_exists_internal(&variant, host)? {
                 *name = variant;

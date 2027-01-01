@@ -216,10 +216,16 @@ fn run_recoverable_job_step(
             vec![tidb_log::Field::new("ActionType", tidb_log::Value::Str(active.job.type_.to_string()))],
         );
     }
-    let (step, err) = split_error(
-        run_in_job_txn(snapshot, ctx, |txn| action_spec::run_step(txn, active, ctx)),
-        &active.job,
-    );
+    let delivered = (STEP_PD_WRITES.with(std::cell::Cell::get) == StepPdWrites::Refuse)
+        .then(|| active.job.clone());
+    let result = run_in_job_txn(snapshot, ctx, |txn| action_spec::run_step(txn, active, ctx));
+    if let (Some(job), Err(error)) = (delivered, &result) {
+        if is_multi_keyspace_refusal(error) {
+            active.job = job;
+            active.job.state = JobState::CANCELLING;
+        }
+    }
+    let (step, err) = split_error(result, &active.job);
     if step.reorg.is_some() {
         return OneJobStep::written(step, false, None);
     }
@@ -469,7 +475,18 @@ impl<S: MetaSnapshot> Worker<'_, S> {
         let entry_job_bytes = self.capture_step_savepoint()?;
         schema_state.step_panicked.store(false, std::sync::atomic::Ordering::Relaxed);
         let was_paused = self.active.job.is_paused();
-        let step = run_one_job_step(
+        // Set the PD policy around the full step, including rollback and
+        // sub-jobs. run_one_job_step catches a panic before we restore it.
+        let multi = tidb_keyspace::is_multi_keyspace_mode();
+        let cancelling = self.active.job.is_cancelling();
+        let can_cancel = !cancelling && !self.active.job.is_rollingback() && self.active.job.is_rollbackable();
+        let policy = match (multi, can_cancel) {
+            (false, _) => StepPdWrites::Allow,
+            (true, true) => StepPdWrites::Refuse,
+            (true, false) => StepPdWrites::Skip,
+        };
+        let previous = STEP_PD_WRITES.with(|cell| cell.replace(policy));
+        let mut step = run_one_job_step(
             self.snapshot,
             &mut self.active,
             &JobContext {
@@ -482,6 +499,7 @@ impl<S: MetaSnapshot> Worker<'_, S> {
                 started: schema_state.step_started,
             },
         );
+        STEP_PD_WRITES.with(|cell| cell.set(previous));
         if let Some(reorg) = step.reorg {
             return Ok(PersistedDdlJobPlan::Reorg(reorg));
         }
@@ -490,6 +508,20 @@ impl<S: MetaSnapshot> Worker<'_, S> {
             // Go saves the unchanged job and its scheduler takes it up again;
             // this owner releases its worker until the job is resumed.
             return Ok(PersistedDdlJobPlan::Paused);
+        }
+        if schema_state.step_kv_context.is_some() {
+            let id = schema_state.worker.sess_pool.keyspace_id();
+            if let Some(reason) = crate::real_tikv_ddl::external_delivery::refusal(self.snapshot, id, &step.write) {
+                // Never commit the step's statements when its PD journal
+                // has no baseline. Cancel from the delivered job.
+                if !cancelling && !self.active.job.is_rollingback() {
+                    self.active.job = restore_job(&entry_job_bytes, &self.active.job, None, false, None)?;
+                    self.active.job.state = JobState::RUNNING;
+                }
+                let refusal = DdlPlanError::Encode(reason);
+                step.res.outcome = Some(step_savepoint::discard_step_outcome(Some(refusal.clone()), None));
+                step.res.err = count_for_error(&mut self.active.job, refusal, &|| 0);
+            }
         }
         let outcome = resolve_step_outcome(&self.active.job, step.res);
         self.apply_step_outcome(step.write, &entry_job_bytes, outcome)
@@ -515,14 +547,18 @@ impl<S: MetaSnapshot> Worker<'_, S> {
     /// the job's SQL, request source and resource group.
     fn prepare_txn(&self) {
         let job = &self.active.job;
-        crate::job_ctx::attach_top_profiling_info(job.id, &job.query.to_utf8_lossy_go());
+        let job_key = self.schema_state.worker.job_key(job.id);
+        crate::job_ctx::attach_top_profiling_info(job_key, &job.query.to_utf8_lossy_go());
         let Some(step_kv_context) = &self.schema_state.step_kv_context else { return };
-        let source_type = crate::job_ctx::set_ddl_source_for_diagnosis(job.id, job.type_);
+        let source_type = crate::job_ctx::set_ddl_source_for_diagnosis(job_key, job.type_);
         step_kv_context.publish(tidb_kv::StatementKvContext {
-            resource_group_tagger: crate::job_ctx::get_resource_group_tagger_for_top_sql(job.id),
+            resource_group_tagger: crate::job_ctx::get_resource_group_tagger_for_top_sql(
+                job_key,
+                self.schema_state.keyspace.as_ref(),
+            ),
             request_source_type: Some(source_type.into()),
             resource_group_name: Some(crate::job_ctx::job_resource_group_name(
-                job.id,
+                job_key,
                 job.reorg_meta.as_ref().map(|meta| meta.read().resource_group_name.to_utf8_lossy_go()).as_deref(),
             )),
             ..tidb_kv::StatementKvContext::default()

@@ -57,6 +57,10 @@ static AUTO_ANALYZE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// The additional session state consumed by Go `RunAnalyzeStmt`.
 pub trait AutoAnalyzeSessionContext: tidb_syssession::SessionContext {
+    /// The dispatch setting of the session’s keyspace.
+    fn enable_dist_task_auto_analyze(&self) -> bool {
+        tidb_vardef::ENABLE_DIST_TASK_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst)
+    }
     /// This session as a [`Dispatcher`] uses it; `None` for a session that
     /// cannot dispatch (Go hands the dispatcher the whole
     /// `sessionctx.Context` and asserts that it is a `waitingProcess`).
@@ -297,7 +301,7 @@ impl Runner<'_> {
         let start = Instant::now();
         let dispatcher = self
             .dispatcher
-            .filter(|_| tidb_vardef::ENABLE_DIST_TASK_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst));
+            .filter(|_| context.enable_dist_task_auto_analyze());
         let result = match dispatcher {
             Some(dispatcher) => {
                 // The node that runs the task does not know about the version rewrite. Log the

@@ -498,6 +498,9 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
         }
         if largest > current {
             mutator.set_ddl_table_version(DdlTableVersion(largest))?;
+            if current == 0 && mutator.get_bootstrap_version()? == 0 {
+                tidb_ddl::real_tikv_ddl::bootstrap_journal(&mut tidb_meta::transaction::KvTransaction::new(txn))?;
+            }
         }
         Ok(())
     })
@@ -507,13 +510,14 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
 
 /// Go `InitTiDBSchemaCacheSize` (`pkg/session/session.go`): the stored
 /// `tidb_schema_cache_size`, written at its default when the store has none,
-/// becomes the process's before any domain loads its schema.
+/// becomes the process's before schema load only for its configured keyspace.
 ///
 /// # Errors
 ///
 /// The transaction failed.
 pub fn init_tidb_schema_cache_size<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
+    vardef: &tidb_vardef::VardefSnapshot,
 ) -> Result<(), String> {
     let mut size = 0;
     tidb_kv::run_in_new_txn(&ddl_txn_context(), opener, true, |_, txn| {
@@ -529,7 +533,9 @@ pub fn init_tidb_schema_cache_size<S: tidb_store_driver_txn::transaction::StoreC
         Ok(())
     })
     .map_err(|error| error.to_string())?;
-    tidb_vardef::SCHEMA_CACHE_SIZE.store(size, std::sync::atomic::Ordering::Release);
+    if !vardef.is_per_keyspace() {
+        tidb_vardef::SCHEMA_CACHE_SIZE.store(size, std::sync::atomic::Ordering::Release);
+    }
     Ok(())
 }
 

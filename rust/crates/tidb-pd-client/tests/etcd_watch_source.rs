@@ -59,7 +59,8 @@ fn a_watch_that_requires_a_leader_ends_without_one() {
             .add_service(WatchServer::new(LeaderlessWatch))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    let client = EtcdClient::connect([endpoint], Duration::from_secs(5)).unwrap();
+    let io = tidb_pd_client::IoRuntime::new(2, "etcd-watch-test").unwrap();
+    let client = EtcdClient::connect([endpoint], Duration::from_secs(5), io).unwrap();
 
     let ctx = Context::background();
     let options = WatchOptions { require_leader: true, ..WatchOptions::default() };

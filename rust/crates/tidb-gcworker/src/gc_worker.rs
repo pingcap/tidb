@@ -26,7 +26,7 @@ use tidb_ddl::ddl_delete_range::{
     DelRangeTask,
 };
 use tidb_domain_core::domain::Domain;
-use tidb_domain_infosync::{label_manager, placement_manager, tiflash_manager};
+use tidb_domain_infosync::{info_syncer, tiflash_manager};
 use tidb_gocontext::{CancelFunc, Context, GoContext as _};
 use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::chan::{Receiver, Sender};
@@ -290,6 +290,7 @@ pub(crate) struct GcJobContext<S: StoreClient + 'static> {
     /// weak because the process keeps every worker as a status-variable
     /// provider. `None` is Go's nil `store` of a job run without a worker.
     pub(crate) dom: Option<Weak<Domain>>,
+    pub(crate) rules: Option<crate::keyspace_rules::NodeGcRules>,
     /// Go `tikvStore`, `pdClient` and `pdGCControllerClient`.
     pub(crate) tikv_store: TikvStore<S>,
     /// Go `regionLockResolver`.
@@ -337,6 +338,28 @@ fn worker_identity<S: StoreClient + 'static>(store: &TikvStore<S>) -> GcResult<(
 impl<S: StoreClient + 'static> GcWorker<S> {
     /// Go `NewGCWorker(store, pdClient)`: `dom` is the domain of `store`.
     pub fn new(dom: &Arc<Domain>, store: &TikvStore<S>) -> GcResult<Self> {
+        Self::open(dom, store, None)
+    }
+
+    /// The server's GC worker. Publish PD changes through this store's journal.
+    pub fn new_with_journal(
+        dom: &Arc<Domain>,
+        store: &TikvStore<S>,
+        journal: Arc<dyn tidb_ddl_pdjournal::journal::MetaStore>,
+    ) -> GcResult<Self> {
+        let rules = crate::keyspace_rules::NodeGcRules {
+            journal,
+            codec: tidb_domain_infosync::info_syncer::store_codec(tidb_keyspace::KeyspaceCodec::keyspace_id(store)),
+            info_syncer: dom.info_syncer().cloned(),
+        };
+        Self::open(dom, store, Some(rules))
+    }
+
+    fn open(
+        dom: &Arc<Domain>,
+        store: &TikvStore<S>,
+        rules: Option<crate::keyspace_rules::NodeGcRules>,
+    ) -> GcResult<Self> {
         let (uuid, desc) = worker_identity(store)?;
         let resolver = new_region_lock_resolver(format!("gc-worker-{uuid}"), store);
         let keyspace_id = store
@@ -348,13 +371,17 @@ impl<S: StoreClient + 'static> GcWorker<S> {
             desc,
             keyspace_id,
             disable_gc: tidb_config::config_tree::config::get_global_config().disable_gc,
+            rules,
             dom: Some(Arc::downgrade(dom)),
             tikv_store: store.clone(),
             region_lock_resolver: resolver,
         });
-        tidb_variable::statusvar::register_statistics(Arc::new(GcStatistics(Arc::clone(
-            &worker.job,
-        ))));
+        let statistics = Arc::new(GcStatistics(Arc::clone(&worker.job)));
+        if let Some(meta) = store.store().keyspace_meta().filter(|meta| !meta.name.is_empty()) {
+            tidb_variable::statusvar::register_keyspace_statistics(&meta.name, statistics);
+        } else {
+            tidb_variable::statusvar::register_statistics(statistics);
+        }
         Ok(worker)
     }
 
@@ -1370,6 +1397,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
 
         let delete_range_concurrency = calc_delete_range_concurrency(concurrency, ranges.len());
         let delete_one = |range: &DelRangeTask| {
+            let _scope = self.rules.as_ref().map(|rules| tidb_domain_infosync::info_syncer::enter(rules.info_syncer()));
             // `createSession` fails only once the domain is closed.
             let Ok(se) = self.create_session() else {
                 return;
@@ -2281,13 +2309,22 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             let args = args.read();
             (args.old_partition_ids.clone(), args.old_rule_ids.clone())
         };
-        // TODO in Go too: the rules are read from PD and filtered.
-        let rules = label_manager::label_rule_manager()
+        #[cfg(test)]
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/holdLabelDelete").is_some() {
+            return Err(GcError::new("held back at the PD journal cutover"));
+        }
+        if let Some(node) = &self.rules {
+            let rules = node.get_label_rules(&rule_ids)?;
+            physical_table_ids.push(history_job.table_id);
+            let ids = get_gc_rules(&physical_table_ids, &rules, node.label_codec().as_ref());
+            return node.delete_label_rules(ids.iter().filter_map(|id| rules.get(id).cloned()).collect());
+        }
+        let rules = info_syncer::label_rule_manager()
             .get_label_rules(&rule_ids)
             .map_err(GcError::new)?;
         physical_table_ids.push(history_job.table_id);
-        let rule_ids = get_gc_rules(&physical_table_ids, &rules);
-        label_manager::label_rule_manager()
+        let rule_ids = get_gc_rules(&physical_table_ids, &rules, &tidb_ddl_label::CodecV1);
+        info_syncer::label_rule_manager()
             .update_label_rules(&tidb_ddl_label::new_rule_patch(Vec::new(), rule_ids))
             .map_err(GcError::new)
     }
@@ -2485,7 +2522,11 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             return Ok(());
         }
 
-        if let Err(error) = tiflash_manager::delete_tiflash_placement_rules(&physical_table_ids) {
+        let result = match &self.rules {
+            Some(node) => node.delete_tiflash_placement_rules(&physical_table_ids).map_err(|error| error.to_string()),
+            None => tiflash_manager::delete_tiflash_placement_rules(&physical_table_ids),
+        };
+        if let Err(error) = result {
             logger().error(
                 "delete placement rules failed",
                 &[
@@ -2498,7 +2539,11 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             .iter()
             .map(|&id| tidb_placement::new_bundle(id))
             .collect();
-        placement_manager::put_rule_bundles_with_default_retry(&bundles).map_err(GcError::new)?;
+        if let Some(node) = &self.rules {
+            node.put_rule_bundles(bundles)?;
+        } else {
+            info_syncer::put_rule_bundles_with_default_retry(&bundles).map_err(GcError::new)?;
+        }
 
         // Cache the ids whose rules are deleted.
         gc_placement_rule_cache
@@ -2684,26 +2729,16 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
 pub(crate) type GcAffinityJobCache = Mutex<HashMap<i64, Arc<Mutex<Option<Result<(), String>>>>>>;
 
 /// Go `getGCRules`: the ids of the rules whose key ranges are exactly the
-/// tables `ids`.
-pub fn get_gc_rules(ids: &[i64], rules: &BTreeMap<String, tidb_ddl_label::Rule>) -> Vec<String> {
-    let mut old_ranges = HashSet::new();
-    for &id in ids {
-        let mut start_key = Vec::new();
-        tidb_codec::encode_bytes(
-            &mut start_key,
-            &tidb_tablecodec::table_key::gen_table_prefix(id),
-        );
-        let mut end_key = Vec::new();
-        tidb_codec::encode_bytes(
-            &mut end_key,
-            &tidb_tablecodec::table_key::gen_table_prefix(id + 1),
-        );
-        old_ranges.insert(format!(
-            "{}{}",
-            tidb_goruntime::go_hex::encode_to_string(&start_key),
-            tidb_goruntime::go_hex::encode_to_string(&end_key)
-        ));
-    }
+/// tables `ids`, encoded with the same keyspace as the original DDL.
+pub fn get_gc_rules(
+    ids: &[i64],
+    rules: &BTreeMap<String, tidb_ddl_label::Rule>,
+    codec: &dyn tidb_ddl_label::LabelCodec,
+) -> Vec<String> {
+    let old_ranges = ids.iter().map(|&id| {
+        let (start, end) = tidb_ddl_label::table_range_hex(codec, id);
+        format!("{start}{end}")
+    }).collect::<HashSet<_>>();
 
     let mut gc_rules = Vec::new();
     for rule in rules.values() {
@@ -2764,6 +2799,7 @@ pub(crate) fn job_without_store<S: StoreClient + 'static>(
         keyspace_id: NULL_KEYSPACE_ID,
         disable_gc: false,
         dom: None,
+        rules: None,
         tikv_store: store.clone(),
         region_lock_resolver,
     }

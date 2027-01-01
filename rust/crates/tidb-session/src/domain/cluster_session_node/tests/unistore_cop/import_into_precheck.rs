@@ -53,7 +53,7 @@ fn test_check_requirements() {
         let sql = |text: &str| tidb_dxf_storage::exec_sql(&ctx, se, text, &[]).map(|_| ());
         sql("create table test.t(id int primary key)").unwrap();
         let conn = se.sql_executor();
-        let pre = PrecheckSession { ctx: &ctx, conn: conn.as_ref(), etcd: Some(&etcd) };
+        let pre = PrecheckSession { changefeed_scope: None, ctx: &ctx, conn: conn.as_ref(), etcd: Some(&etcd) };
         let mut c = controller(&stack, &source, "file");
         let empty = job::ImportParameters::default();
         let table_id = c.table.read_meta().id;
@@ -139,7 +139,7 @@ fn test_check_requirements_ttl() {
         let sql = |text: &str| tidb_dxf_storage::exec_sql(&ctx, se, text, &[]).map(|_| ());
         sql("create table test.t(id int primary key, created_at datetime) TTL = `created_at` + INTERVAL 1 DAY").unwrap();
         let conn = se.sql_executor();
-        let pre = PrecheckSession { ctx: &ctx, conn: conn.as_ref(), etcd: None };
+        let pre = PrecheckSession { changefeed_scope: None, ctx: &ctx, conn: conn.as_ref(), etcd: None };
         let mut c = controller(&stack, "", "query");
         c.plan.disable_precheck = true;
         let ttl = "target table has TTL enabled, please disable TTL before IMPORT INTO";

@@ -245,6 +245,7 @@ impl DomainSessions for Domain {
             follower: catalog_follower::CatalogFollower::new(
                 Arc::clone(&self.catalog),
                 loaded.schema_meta_version(),
+                loaded.schema_ts(),
                 loaded.skipped_tables().to_vec(),
             ),
             commit_hooks: Arc::new({
@@ -294,7 +295,7 @@ impl DomainSessions for Domain {
             // Go plans a stale read from the domain's current statistics.
             let statistics_view = Arc::clone(&self.statistics_view);
             session.set_historical_read_provider(Arc::new(move |ts, resource_group, schema| {
-                let hold = Arc::new(tidb_kv::ACTIVE_START_TS.hold(ts));
+                let hold = Arc::new(tidb_kv::ACTIVE_START_TS.of(transactions.keyspace_id()).hold(ts));
                 let snapshot = tidb_domain_core::cluster_transactions::get_snapshot_for_group(transactions.store(), ts, resource_group);
                 let (catalog, snapshot) = if let Some(schema) = schema {
                     (schema.clone(), snapshot)
@@ -350,7 +351,7 @@ impl DomainSessions for Domain {
             let stale_ts_transactions = Arc::clone(&transactions);
             session.set_stale_timestamp_provider(Arc::new(move || stale_ts_transactions.store().get_oracle().get_stale_timestamp()));
             session.set_snapshot_schema_provider(Arc::new(move |ts, resource_group| {
-                let _hold = tidb_kv::ACTIVE_START_TS.hold(ts);
+                let _hold = tidb_kv::ACTIVE_START_TS.of(transactions.keyspace_id()).hold(ts);
                 let snapshot = tidb_domain_core::cluster_transactions::get_snapshot_for_group(transactions.store(), ts, resource_group);
                 load_snapshot_catalog(
                     snapshot,
@@ -896,6 +897,11 @@ impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for ClusterSt
         Some(self)
     }
 
+    fn enable_dist_task_auto_analyze(&self) -> bool {
+        self.with_session(|session| {
+            Ok(session.session.vars().vardef().enable_dist_task_auto_analyze().load(std::sync::atomic::Ordering::SeqCst))
+        }).unwrap_or(false)
+    }
 }
 
 impl ClusterStatsSessionContext {
@@ -1391,7 +1397,7 @@ pub fn get_snapshot_info_schema(
     domain: &Domain,
     ts: u64,
 ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_driver_error::DriverError> {
-    let _hold = tidb_kv::ACTIVE_START_TS.hold(ts);
+    let _hold = domain.hold_start_ts(ts);
     let snapshot = domain.transactions.store().get_snapshot(ts);
     let cached_table_session: Arc<tidb_domain_core::cluster_session::CachedTableSessionFactory> =
         Arc::from(domain.cached_table_session_factory());
@@ -1416,7 +1422,7 @@ pub fn build_import_query_info_schema(
     q: &tidb_executor_importer::query_source::QuerySource,
     parent: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_driver_error::DriverError> {
-    let _hold = tidb_kv::ACTIVE_START_TS.hold(q.read_ts);
+    let _hold = domain.hold_start_ts(q.read_ts);
     let snapshot = domain.transactions.store().get_snapshot(q.read_ts);
     let mut metadata = SnapshotMetaSnapshot::new(snapshot);
     let loaded = q

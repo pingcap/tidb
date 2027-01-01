@@ -18,7 +18,7 @@ use super::*;
 
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone};
 use tidb_domain_core::domain::ru_stats::RuStatsWriter;
-use tidb_domain_infosync::resource_manager_client as rm_client;
+use tidb_domain_infosync::info_syncer as rm_client;
 
 /// Go `testRMClient.groups[…].RUStats`, in the mock PD's group.
 fn set_ru(group: &str, rru: f64, wru: f64) {

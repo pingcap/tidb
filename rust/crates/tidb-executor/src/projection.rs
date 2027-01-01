@@ -694,6 +694,8 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
 
 #[cfg(test)]
 mod tests {
+    mod session_wait;
+
     use tidb_expr::testutil::new_function_with_mock_ctx;
     use tidb_expr::schema::Schema;
     use super::*;

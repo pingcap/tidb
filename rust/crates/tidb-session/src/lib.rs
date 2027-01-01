@@ -1136,6 +1136,9 @@ pub struct Session {
     pub(crate) cross_ks: bool,
     /// Go `session.store.GetCodec().GetKeyspaceID`, immutable while NodeConn is borrowed.
     store_keyspace_id: u32,
+    /// The keyspace identity of the session's domain (design §6.1), read
+    /// once like `store_keyspace_id`; `None` follows the process's settings.
+    keyspace: Option<Arc<tidb_keyspace::KeyspaceContext>>,
 }
 
 use tidb_sessmgr::normalize_statement_digest;
@@ -1397,6 +1400,7 @@ impl Session {
             current_plan_nil: false,
             pending_explain_analyze: None,
             store_keyspace_id: node.keyspace_id(),
+            keyspace: node.keyspace_context(),
             node: Some(node),
             cross_ks: false,
         }
@@ -1514,6 +1518,7 @@ mod account_password;
 use tidb_bindinfo::binding;
 mod batch_dml;
 mod binding_arm;
+mod broadcast_keyspace;
 mod compiler_session;
 mod stmt_ctx_session;
 mod tiflash_cluster;
@@ -1534,6 +1539,8 @@ mod import_into;
 pub mod import_query;
 mod load_data;
 pub mod stats_statement_service;
+mod admission;
+mod session_keyspace;
 mod dispatch;
 mod gcutil;
 mod mview_session;
@@ -2225,6 +2232,9 @@ impl Session {
     pub fn broadcast(&mut self, sql: &str) -> Result<(), DriverError> {
         let ctx = self.statement_context(false);
         let viewer = self.viewer_state();
+        if viewer.keyspace.is_some() {
+            return self.broadcast_in_keyspace(sql);
+        }
         let result = self.with_catalog_mut(|is| {
             tidb_executor::simple::broadcast(&viewer, is, &ctx, sql)
         });
@@ -3850,6 +3860,12 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
     }
 
     fn snapshot_ts(&self) -> u64 { self.vars.snapshot_ts() }
+
+    fn keyspace_name(&self) -> String { self.keyspace_context().name().to_owned() }
+
+    fn resource_control_strict_mode(&self) -> bool {
+        self.vars.vardef().enable_resource_control_strict_mode().load(std::sync::atomic::Ordering::SeqCst)
+    }
 
     fn refresh_snapshot_info_schema(
         &self,

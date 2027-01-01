@@ -78,6 +78,11 @@ pub struct DdlStepWorker {
 }
 
 impl DdlStepWorker {
+    /// Job `job_id`'s key in the process: its DDL's keyspace and the job.
+    pub(crate) fn job_key(&self, job_id: i64) -> crate::job_ctx::JobKey {
+        crate::job_ctx::JobKey::new(self.sess_pool.keyspace_id(), job_id)
+    }
+
     /// Go `w.sess.GetAdvisoryLock(name, timeout)`: a lock this delivery
     /// already holds is held again.
     pub fn get_advisory_lock(
@@ -421,7 +426,7 @@ pub(super) fn on_recover_table(
             let removed = remove_recover_gc_delete_range(txn, recover_info.read().drop_job_id);
             cancel_on_recover_barrier_renew_err(removed, active, &renewer)?;
             let mut placement_bundles = Vec::new();
-            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+            let mut label_rules = LabelRuleSteps::new();
             let recovered = recover_table(
                 txn,
                 active,
@@ -590,7 +595,7 @@ pub(super) fn on_recover_schema(
             cancel_on_recover_barrier_renew_err(removed, active, &renewer)?;
 
             let mut placement_bundles = Vec::new();
-            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+            let mut label_rules = LabelRuleSteps::new();
             for recover_info in &recover_tables {
                 cancel_on_recover_barrier_renew_err(Ok(()), active, &renewer)?;
                 // Force-disable the TTL job schedule of each recovered table.
@@ -886,14 +891,17 @@ fn recover_table(
             info.old_table_name.clone(),
         )
     };
+    let label_table = table.read();
     let old_rules = label_rules::get_old_label_rules(
-        &label_rules.codec,
         label_rules.manager(),
-        &table.read(),
+        label_rules.codec(),
+        &label_table,
+        &tidb_ddl_build::partition::get_ids([&*label_table]),
         &old_schema_name,
         &old_table_name,
     )
     .map_err(|error| cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error)))?;
+    drop(label_table);
     clear_table_placement_and_bundles(&table, placement_bundles)?;
     let mut table_info = table.read().clone();
     table_info.state = SchemaState::PUBLIC;
@@ -915,11 +923,11 @@ fn recover_table(
     label_rules
         .push(
             label_rules::update_label_rules(
-                &label_rules.codec,
+                label_rules.codec(),
                 &active.job.schema_name.to_string(),
                 &table_info,
                 &old_rules,
-                old_rules.old_rule_ids(),
+                &old_rules.old_rule_ids(),
                 table_info.id,
             ),
             Some("failed to update the label rule to PD"),

@@ -52,7 +52,19 @@ pub fn fetch_schedule_state(schedule_state: &mut ScheduleStates, id: i64) -> Res
 
 /// Go `infosync.GetReplicationState` with the executor's error.
 pub fn replication_state(start_key: &[u8], end_key: &[u8]) -> Result<PlacementScheduleState, DriverError> {
-    get_replication_state(start_key, end_key).map_err(|error| DriverError::Mysql(crate::MysqlError::unknown(error)))
+    let pd_error = |error| DriverError::Mysql(crate::MysqlError::unknown(error));
+    let syncer = tidb_domain_infosync::info_syncer::get();
+    if let Some(codec) = syncer.codec().filter(|_| tidb_config_kerneltype::is_next_gen()) {
+        let raw = |key: &[u8]| {
+            if key.is_empty() {
+                return Ok(Vec::new());
+            }
+            tidb_codec::decode_bytes(key).map(|(_, raw)| raw).map_err(|err| pd_error(err.to_string()))
+        };
+        let (start, end) = codec.encode_region_range(&raw(start_key)?, &raw(end_key)?);
+        return get_replication_state(&start, &end).map_err(pd_error);
+    }
+    get_replication_state(start_key, end_key).map_err(pd_error)
 }
 
 /// Go `fetchTableScheduleState`: the least complete state of the table's own
@@ -188,4 +200,61 @@ pub fn placement_table<'a>(
         _ => table_name.to_owned(),
     };
     Ok((stored_database, stored_table, entry))
+}
+
+/// Go `fetchRangesPlacementPlocy`: the `global`, then the `meta` range, when
+/// a policy holds it (`infosync.GetReplicationState` is PENDING without
+/// PD), whose settings `settings_of` reads from the catalog. Then the
+/// unqualified global bundle a Go or older node left in PD, which on a
+/// next-generation kernel still places every keyspace's keys until the
+/// operator removes it (multi-keyspace design §6.2); its policy may be
+/// another keyspace's, and then the row names it.
+///
+/// # Errors
+/// PD's, the catalog's, or a range policy the catalog does not have.
+pub fn range_rows(
+    settings_of: &mut dyn FnMut(&str) -> Result<Option<String>, DriverError>,
+) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let pd_error = |error| DriverError::Mysql(crate::MysqlError::unknown(error));
+    let mut rows = Vec::new();
+    for range_bundle_id in [
+        tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_GLOBAL,
+        tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_META,
+    ] {
+        let policy_name =
+            tidb_ddl::cluster_ddl::placement_policy::get_range_placement_policy_name(range_bundle_id).map_err(pd_error)?;
+        if policy_name.is_empty() {
+            continue;
+        }
+        let Some(settings) = settings_of(&policy_name)? else {
+            return Err(DriverError::Mysql(crate::MysqlError::unknown(format!(
+                "Policy with name '{policy_name}' not found"
+            ))));
+        };
+        let (start, end) = tidb_placement::get_range_start_and_end_key_hex(range_bundle_id);
+        let state = replication_state(
+            &tidb_goruntime::go_hex::decode_string(&start).unwrap_or_default(),
+            &tidb_goruntime::go_hex::decode_string(&end).unwrap_or_default(),
+        )?;
+        rows.push(range_row(format!("RANGE {range_bundle_id}"), settings, state));
+    }
+    let legacy_policy =
+        tidb_ddl::cluster_ddl::placement_policy::get_legacy_global_placement_policy_name().map_err(pd_error)?;
+    if !legacy_policy.is_empty() {
+        let settings = settings_of(&legacy_policy)?.unwrap_or_else(|| format!("POLICY={legacy_policy}"));
+        rows.push(range_row(
+            format!("RANGE {} (legacy, every keyspace)", tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_GLOBAL),
+            settings,
+            get_replication_state(&[], &[]).map_err(pd_error)?,
+        ));
+    }
+    Ok(rows)
+}
+
+fn range_row(target: String, settings: String, state: PlacementScheduleState) -> Vec<Datum> {
+    vec![
+        Datum::Bytes(target.into_bytes()),
+        Datum::Bytes(settings.into_bytes()),
+        Datum::Bytes(state.to_string().into_bytes()),
+    ]
 }

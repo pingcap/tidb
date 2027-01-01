@@ -122,6 +122,14 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         self.etcd_client()
     }
 
+    fn changefeed_scope(&self) -> Result<Option<(Arc<tidb_pd_client::EtcdClient>, String)>, String> {
+        if !tidb_keyspace::is_multi_keyspace_mode() {
+            return Ok(None);
+        }
+        let cluster = self.domain.unprefixed_etcd_client().ok_or("cluster etcd unavailable")?;
+        Ok(Some((cluster, self.store().get_keyspace().to_owned())))
+    }
+
     fn local_server_info(&self) -> Option<serde_json::Value> {
         let info = self.domain.server_info()?.get_local_server_info();
         serde_json::to_value(info).ok()

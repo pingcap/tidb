@@ -25,6 +25,7 @@ use serde::Deserialize;
 
 use tidb_pd_client::EtcdClient;
 
+
 /// Prefix of TiCDC information in etcd.
 pub const CDC_PREFIX: &str = "/tidb/cdc/";
 /// Path component of changefeed information in etcd.
@@ -229,9 +230,17 @@ fn checkpoint_ts_for(etcd: &EtcdClient, changefeed: &Changefeed) -> Result<u64, 
     }
 }
 
-fn incompatible_changefeeds(etcd: &EtcdClient, safe_ts: u64) -> Result<CDCNameSet, String> {
+/// Restrict the cluster-wide TiCDC listing to the tenant before fetching
+/// any info or status, including when the caller is a SYSTEM executor.
+pub fn scoped_changefeeds(etcd: &EtcdClient, safe_ts: u64, keyspace: Option<&str>) -> Result<CDCNameSet, String> {
     let mut names = CDCNameSet::default();
+    if keyspace == Some("") {
+        return Err("changefeed check requires a keyspace".into());
+    }
     for changefeed in load_changefeeds(etcd)? {
+        if keyspace.is_some_and(|name| changefeed.namespace != name) {
+            continue;
+        }
         let checkpoint = checkpoint_ts_for(etcd, &changefeed)
             .map_err(|error| format!("failed to check changefeed {changefeed}: {error}"))?;
         if checkpoint < safe_ts {
@@ -262,9 +271,14 @@ fn incompatible_changefeeds(etcd: &EtcdClient, safe_ts: u64) -> Result<CDCNameSe
     Ok(names)
 }
 
+/// Running changefeeds from a cluster's unprefixed client, in one keyspace.
+pub fn running_in_keyspace(etcd: &EtcdClient, keyspace: &str) -> Result<CDCNameSet, String> {
+    scoped_changefeeds(etcd, INVALID_TS, Some(keyspace))
+}
+
 /// Gets all running TiCDC changefeeds.
 pub fn get_running_changefeeds(etcd: &EtcdClient) -> Result<CDCNameSet, String> {
-    incompatible_changefeeds(etcd, INVALID_TS)
+    scoped_changefeeds(etcd, INVALID_TS, None)
 }
 
 /// Gets TiCDC changefeeds whose checkpoint is older than `safe_ts`.
@@ -272,7 +286,7 @@ pub fn get_incompatible_changefeeds_with_safe_ts(
     etcd: &EtcdClient,
     safe_ts: u64,
 ) -> Result<CDCNameSet, String> {
-    incompatible_changefeeds(etcd, safe_ts)
+    scoped_changefeeds(etcd, safe_ts, None)
 }
 
 #[cfg(test)]
@@ -308,6 +322,39 @@ mod tests {
     fn sorted(mut values: Vec<String>) -> Vec<String> {
         values.sort();
         values
+    }
+
+    /// A tenant checks only its own changefeeds, even if another tenant
+    /// has malformed metadata or a checkpoint that would block this restore.
+    #[test]
+    fn a_keyspace_sees_its_own_changefeeds_only() {
+        let cluster = Etcd::new();
+        let running = |name: &str| scoped_changefeeds(&cluster.client, INVALID_TS, Some(name));
+        for (keyspace, id, checkpoint) in [("ks_a", "of-a", 43), ("ks_b", "of-b", 41)] {
+            cluster.put_value(
+                &format!("/tidb/cdc/default/{keyspace}/changefeed/info/{id}"),
+                r#"{"state":"normal","start-ts":1}"#,
+            );
+            cluster.put_value(
+                &format!("/tidb/cdc/default/{keyspace}/changefeed/status/{id}"),
+                &format!(r#"{{"checkpoint-ts":{checkpoint}}}"#),
+            );
+        }
+        // Neither a keyspace named like a part of another's nor a changefeed
+        // named after a keyspace is this one's.
+        cluster.put_value("/tidb/cdc/ks-c/ks_a1/changefeed/info/ks_c", r#"{"state":"normal"}"#);
+        cluster.put_value("/tidb/cdc/changefeed/info/legacy", "not a tenant entry");
+
+        assert_eq!(running("ks_a").unwrap().changefeed_names(), ["default/ks_a/of-a"]);
+        assert_eq!(running("ks_b").unwrap().changefeed_names(), ["default/ks_b/of-b"]);
+        assert!(running("ks_c").unwrap().is_empty());
+        assert!(scoped_changefeeds(&cluster.client, 42, Some("ks_a")).unwrap().is_empty());
+        let blocked = scoped_changefeeds(&cluster.client, 42, Some("ks_b")).unwrap().message_to_user();
+        assert!(blocked.contains("default/ks_b/of-b") && !blocked.contains("ks_a"), "{blocked}");
+        cluster.put_value("/tidb/cdc/default/ks_b/changefeed/info/bad", "malformed");
+        assert!(running("ks_b").is_err());
+        assert_eq!(running("ks_a").unwrap().changefeed_names(), ["default/ks_a/of-a"]);
+        assert!(running("").is_err());
     }
 
     /// Go's JSON reads a missing or null field as its zero value: a changefeed

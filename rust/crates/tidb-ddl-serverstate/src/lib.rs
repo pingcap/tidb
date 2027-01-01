@@ -406,6 +406,13 @@ mod tests {
     use prometheus::core::Collector;
     use tidb_metrics::ddl::RETRYABLE_ERROR_COUNT;
 
+    /// The I/O runtime the tests' etcd clients run on.
+    fn test_io() -> tidb_pd_client::IoRuntime {
+        static IO: std::sync::OnceLock<tidb_pd_client::IoRuntime> = std::sync::OnceLock::new();
+        IO.get_or_init(|| tidb_pd_client::IoRuntime::new(1, "serverstate-test-io").unwrap())
+            .clone()
+    }
+
     fn memory_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
         static GUARD: Mutex<()> = Mutex::new(());
         GUARD
@@ -490,7 +497,7 @@ mod tests {
     fn failed_key_operations_keep_go_final_retry_delay() {
         let _guard = metric_test_guard();
         let client =
-            Arc::new(EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(20)).unwrap());
+            Arc::new(EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(20), test_io()).unwrap());
         let syncer = EtcdSyncer::new(client, SERVER_GLOBAL_STATE);
         let context = Context::background();
 
@@ -545,7 +552,7 @@ mod tests {
     #[test]
     fn etcd_watch_channel_closes_with_its_context() {
         let client =
-            Arc::new(EtcdClient::connect(["127.0.0.1:1"], Duration::from_secs(1)).unwrap());
+            Arc::new(EtcdClient::connect(["127.0.0.1:1"], Duration::from_secs(1), test_io()).unwrap());
         let syncer = EtcdSyncer::new(client, SERVER_GLOBAL_STATE);
         let (context, cancel) = Context::with_cancel(&Context::background());
         syncer.watcher.watch(&context, syncer.client.as_ref(), &syncer.path);
@@ -584,7 +591,7 @@ mod tests {
         let endpoint = std::env::var("TIDB_ETCD_PROBE_PD")
             .expect("set TIDB_ETCD_PROBE_PD to a PD client address");
         let client = Arc::new(
-            EtcdClient::connect([endpoint], Duration::from_secs(5))
+            EtcdClient::connect([endpoint], Duration::from_secs(5), test_io())
                 .expect("connect the etcd client"),
         );
         let original = client

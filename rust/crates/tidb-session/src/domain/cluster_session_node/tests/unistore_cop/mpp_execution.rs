@@ -25,7 +25,7 @@ use super::*;
 pub(super) fn mock_tiflash(stack: &UnistoreClusterStack) -> Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash> {
     (stack.set_tiflash_poll)(false);
     let mock = Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
-    tidb_domain_infosync::tiflash_manager::set_mock_tiflash(Arc::clone(&mock));
+    tidb_domain_infosync::info_syncer::set_mock_tiflash(Arc::clone(&mock));
     mock
 }
 

@@ -454,6 +454,7 @@ pub fn serve_mysql_connection_with_tls<F: QuerySessionFactory>(
         cancellation,
         factory,
         users,
+        None,
         tracker,
         MysqlConnectionRuntime {
             max_allowed_packet,
@@ -578,7 +579,7 @@ fn match_identity_with_variants(
     if policy.validate_username(user).is_err() && policy.validate_username_format(user) {
         tidb_logutil::bg_logger().warn(
             "username variants mismatch",
-            &[log("user", user), log("assigned-keyspace", &tidb_keyspace::get_keyspace_name_by_settings())],
+            &[log("user", user), log("assigned-keyspace", match policy { tidb_keyspace::UsernamePolicy::Prefix { user_prefix } => user_prefix, _ => "" })],
         );
         return Err(tidb_terror::MysqlError::from_terror(&tidb_server_err::ERR_USER_PREFIX_MISMATCH));
     }
@@ -696,6 +697,7 @@ fn open_session_with_collation<F: QuerySessionFactory>(
 /// Go `clientConn` (`pkg/server/conn.go`): one client's connection, from the
 /// greeting to its close.
 pub(crate) struct ClientConn<'a, F: QuerySessionFactory> {
+    route: routing::Route<'a, F>,
     factory: &'a F,
     users: &'a ConfiguredUserStore,
     tracker: &'a ConnectionTracker,
@@ -794,6 +796,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let socket = stream.try_clone().map_err(MysqlConnectionError::Io)?;
         let stream = ClientStream::plain(stream);
         Ok(Self {
+            route: routing::Route::default(),
             factory,
             users,
             tracker,
@@ -957,6 +960,9 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             })?;
         }
         let response = parse_response(&data).map_err(handshake_response_error)?;
+        self.user = response.user.to_string_lossy().into_owned();
+        self.capability = response.capability & self.server_capability;
+        self.select_keyspace(&response.auth)?;
         let gateway_tls = gateway_tls_of(response.capability, &response.attrs);
         let transport = if self.peer.is_unix_socket() {
             TransportKind::UnixSocket
@@ -971,7 +977,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         // An insecure transport is refused before an account plugin is asked
         // for. The account verifier consumes this very decision instead of
         // reading the global again after an interactive exchange.
-        let admission = self.users.admit_transport(transport).map_err(|_| {
+        let admission = self.accounts().admit_transport(transport).map_err(|_| {
             let error = secure_transport_required();
             tidb_logutil::terror_log(error.error_string());
             error
@@ -981,11 +987,6 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
                 .with_verified_client_certificate(self.stream.has_verified_client_certificate())
                 .with_tls_peer(self.stream.verified_tls_peer()),
         );
-        self.capability = response.capability & self.server_capability;
-        // Handshake parsing is byte-authoritative, matching Go strings. The
-        // account and session owners are UTF-8-native, so conversion is
-        // explicit at this boundary.
-        self.user = response.user.to_string_lossy().into_owned();
         self.dbname = response.db_name.to_string_lossy().into_owned();
         self.collation = response.collation;
         self.attrs = response
@@ -1023,9 +1024,10 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             .get(crate::standby_node::TIDB_GATEWAY_ATTRS_CONN_KEY)
             .cloned()
             .unwrap_or_default();
+        let keyspace = self.keyspace_name().to_owned();
         self.close = ConnectionClose::with_wake(move |normal_close_msg| {
             let _ = socket.shutdown(std::net::Shutdown::Both);
-            crate::standby_node::record_killed_conn_normal_close(&gateway_conn_id, normal_close_msg);
+            crate::standby_node::record_killed_conn_normal_close(&keyspace, &gateway_conn_id, normal_close_msg);
         });
         Ok(())
     }
@@ -1061,14 +1063,12 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             self.open_session()?;
         }
         let host = self.peer.peer_host();
-        if tidb_config_deploymode::is_starter() && resp.auth_plugin != tidb_mysql::consts::AuthTiDBSessionToken {
-            match_identity_with_variants(self.users, &tidb_keyspace::get_username_policy(), &mut self.user, &host)?;
-        }
+        self.resolve_name(resp)?;
         let decision = auth_plugin_decision(
             &self.auth_plugin,
             &mut resp.auth_plugin,
             resp.plugin_auth,
-            self.users,
+            self.accounts(),
             &self.user,
             &self.peer,
         );
@@ -1167,7 +1167,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         let host = self.peer.peer_host();
         self.tracker
             .user_resource
-            .check_user_connection_count(self.users, &self.user, &host)?;
+            .check_user_connection_count(self.accounts(), &self.user, &host)?;
         if !self.peer.is_unix_socket() && auth_plugin == tidb_mysql::consts::AuthSocket {
             let error = tidb_server_err::ERR_ACCESS_DENIED_NO_PASSWORD
                 .gen_with_stack_by_args(&[self.user.as_str().into(), host.as_str().into()]);
@@ -1176,9 +1176,8 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         // The process-wide transport rule already ran before plugin selection:
         // this applies only the account's own REQUIRE clause.
         let admission = self.transport_admission.clone().expect("the handshake admitted the transport");
-        let identity = self
-            .users
-            .authenticate_with_plugin(
+        let users = self.route.selected.as_ref().map_or(self.users, |r| r.1.as_ref());
+        let identity = users.authenticate_with_plugin(
                 &self.user,
                 &host,
                 &self.salt,
@@ -1219,7 +1218,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             cancellation: self.cancellation.clone(),
             close: self.close.clone(),
         };
-        let mut ctx = open_session_with_collation(self.factory, context, self.collation)?;
+        let mut ctx = self.open_routed_session(context)?;
         ctx.set_connection_attributes(self.attrs.clone());
         self.connect_info();
         ctx.set_extensions(self.events.extensions.clone(), self.events.info.connection_info.clone());
@@ -1292,7 +1291,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     pub(crate) fn increment_warnings(&self) {
         let Some(ctx) = &self.ctx else { return };
         for code in ctx.warning_codes() {
-            tidb_errno::infoschema::increment_warning(code, self.user_for_error_stats(), &self.peer_host);
+            tidb_errno::infoschema::increment_warning_in(self.error_keyspace(), code, self.user_for_error_stats(), &self.peer_host);
         }
     }
 
@@ -1306,7 +1305,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     /// Go `clientConn.writeError`.
     fn write_error(&mut self, error: &MysqlConnectionError) -> Result<(), MysqlConnectionError> {
         let error = error.to_client_error();
-        tidb_errno::infoschema::increment_error(error.code, self.user_for_error_stats(), &self.peer_host);
+        tidb_errno::infoschema::increment_error_in(self.error_keyspace(), error.code, self.user_for_error_stats(), &self.peer_host);
         self.pkt.write_packet(&error_payload(&error, self.capability & ClientProtocol41 != 0))?;
         self.flush()
     }
@@ -1470,7 +1469,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
     fn handle_reset_connection(&mut self) -> Result<(), MysqlConnectionError> {
         let could_not_reset = || MysqlError::unknown("Could not reset connection");
         let current = self.identity.as_ref().ok_or_else(could_not_reset)?;
-        let identity = self.users.verify_reset_connection_account(current).map_err(|failure| {
+        let identity = self.accounts().verify_reset_connection_account(current).map_err(|failure| {
             let error = authentication_error(failure, &self.user, &self.peer_host, b"YES");
             self.logger.warn(
                 "account verification failed during connection reset",
@@ -1526,7 +1525,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         // `max_user_connections` until it ends.
         let identity = self.identity.as_ref().expect("an authenticated connection has an account");
         let tracker = self.tracker;
-        let _user_connection = match tracker.user_resource.enter(self.users, identity.username(), identity.host()) {
+        let _user_connection = match tracker.user_resource.enter(self.accounts(), identity.username(), identity.host()) {
             Ok(user_connection) => user_connection,
             Err(error) => {
                 self.logger.warn(
@@ -1697,7 +1696,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
                     .get(crate::standby_node::TIDB_GATEWAY_ATTRS_CONN_KEY)
                     .map_or("", String::as_str);
                 crate::standby_node::set_normal_closed_conn(
-                    &tidb_keyspace::get_keyspace_name_by_settings(),
+                    self.keyspace_name(),
                     gateway_conn_id,
                     "read packet timeout",
                 );
@@ -2236,6 +2235,7 @@ pub(crate) fn serve_mysql_connection_with_runtime<F: QuerySessionFactory>(
     cancellation: ConnectionCancellation,
     factory: &F,
     users: &ConfiguredUserStore,
+    router: Option<&dyn crate::keyspace_registry::ConnectionRouter<F>>,
     tracker: &Arc<ConnectionTracker>,
     runtime: MysqlConnectionRuntime<'_>,
 ) -> Result<ConnectionReport, MysqlConnectionError> {
@@ -2261,6 +2261,8 @@ pub(crate) fn serve_mysql_connection_with_runtime<F: QuerySessionFactory>(
     let mut cc = ClientConn::new(stream, peer_addr, connection_id, cancellation, factory, users, tracker, runtime)?;
     // Go `server.go:303` + `conn.go:435-439`: the connection gauge enters
     // under the default label and leaves under the session's last group.
+    cc.route.router = router;
+    cc.route.greeting = lease.greeting();
     crate::query_metrics::note_connection_start();
     cc.on_extension_conn_event(tidb_extension::ConnEventTp::Connected, None);
     // Keep worker containment for setup or cleanup panics. `run` owns its own
@@ -3222,3 +3224,5 @@ mod extension_connection_info_tests {
         assert_eq!(info.auth_method, tidb_mysql::AuthNativePassword);
     }
 }
+
+mod routing;

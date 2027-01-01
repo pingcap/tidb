@@ -158,6 +158,9 @@ mod tests {
 
     #[test]
     fn runtime_settings_share_owners_and_preserve_go_field_order() {
+        if tidb_intest::isolate_process_globals() {
+            return;
+        }
         let original = tidb_config::config_tree::config::retain_global_config();
         struct Restore(Arc<tidb_config::config_tree::Config>, String);
         impl Drop for Restore {

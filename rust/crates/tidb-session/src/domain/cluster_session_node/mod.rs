@@ -218,6 +218,7 @@ mod catalog_follower;
 use tidb_ddl::worker as ddl;
 use crate::statement_lifecycle::{ReadStatement, StatementLifecycle};
 use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
+mod node_conn_keyspace;
 mod node_services;
 pub use node_services::{node_services, NodeServices};
 mod non_transactional_dml;
@@ -418,6 +419,12 @@ impl NodeConn {
 pub struct ClusterServerSession<'s> {
     session: &'s mut Session,
     node: NodeLoan<'s>,
+    /// The session's vardef snapshot, entered on this thread while the store
+    /// half is lent; leaving restores the caller's.
+    _vardef: Option<tidb_vardef::snapshot::EnteredVardef>,
+    /// The domain's info syncer, entered beside the vardef snapshot: the
+    /// statement's PD calls go to its keyspace's managers (design §6.2).
+    _info_syncer: Option<tidb_domain_infosync::info_syncer::EnteredInfoSyncer>,
 }
 
 /// The store half a [`ClusterServerSession`] works on: taken from the
@@ -466,9 +473,20 @@ impl Session {
     /// On a session with no store.
     pub fn node_conn(&mut self) -> ClusterServerSession<'_> {
         let node = self.node.take().expect("a session on the store");
+        // The statement runs under the session's own keyspace values (design
+        // §6.3): the DDL it submits reads them on this thread, whichever
+        // caller runs it (a connection, an internal or pooled session).
+        let vardef = tidb_vardef::snapshot::enter(self.vars.vardef());
+        let info_syncer = node
+            .domain
+            .as_ref()
+            .and_then(|domain| domain.info_syncer())
+            .map(|syncer| tidb_domain_infosync::info_syncer::enter(Arc::clone(syncer)));
         ClusterServerSession {
             session: self,
             node: NodeLoan::Taken(Some(node)),
+            _vardef: Some(vardef),
+            _info_syncer: info_syncer,
         }
     }
 
@@ -514,6 +532,8 @@ impl<'s> ClusterServerSession<'s> {
         ClusterServerSession {
             session: &mut *self.session,
             node: NodeLoan::Borrowed(&mut self.node),
+            _vardef: None,
+            _info_syncer: None,
         }
     }
 }
@@ -1003,7 +1023,7 @@ impl<'s> ClusterServerSession<'s> {
             &resource_group,
             is_dml,
             move |session| match match session.take_retry_exec_stmt() {
-                Some(compiled) => session.exec_compiled_dml_retry(*compiled, &owned),
+                Some(kept) => session.exec_compiled_dml_retry(kept, &owned),
                 None => session.exec_statement_parsed(stmt.clone(), &owned, compiled.as_deref_mut()),
             }
             .map_err(MysqlError::from)?
@@ -1420,6 +1440,8 @@ impl<'s> ClusterServerSession<'s> {
     /// the open transaction first, then the session runs the executor over
     /// the domain's privilege tables (`Session::with_account_service`). SET
     /// PASSWORD and SET DEFAULT ROLE leave the transaction open.
+    // Ordinary writes need no space for this executor's temporaries.
+    #[inline(never)]
     fn run_account_executor(
         &mut self,
         sql: &str,
@@ -1455,6 +1477,8 @@ impl<'s> ClusterServerSession<'s> {
     /// answers `None` for an ordinary statement. Both the write door and the
     /// result-set door come through here, so what a routed statement does
     /// cannot depend on which answer shape it would otherwise have taken.
+    // Ordinary writes need no space for this executor's temporaries.
+    #[inline(never)]
     fn run_routed_statement(
         &mut self,
         route: StatementRoute,

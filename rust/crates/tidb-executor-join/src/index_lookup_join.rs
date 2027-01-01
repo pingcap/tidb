@@ -1250,3 +1250,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
 #[cfg(test)]
 #[path = "index_lookup_join_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod worker_progress;

@@ -58,6 +58,11 @@ pub fn ddl_jobs_not_found(job_ids: &[i64]) -> Vec<Option<String>> {
 /// The administrative statements a session runs (ADMIN, KILL, SHUTDOWN and the
 /// other server controls), as Go's `executor` package's executors for them.
 pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
+    /// The keyspace whose slow-query memory `ADMIN SHOW SLOW` reads and for
+    /// which BACKUP and RESTORE run (the session's; design §6.8).
+    fn slow_query_keyspace(&self) -> String {
+        String::new()
+    }
     /// Go `admin.getCount`: `ExecRestrictedSQL(ctx,
     /// []OptionFuncAlias{ExecOptionWithSnapshot(snapshot)}, sql)` under
     /// `kv.InternalTxnAdmin`, run while `CheckIndicesCount` holds the
@@ -265,7 +270,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         show: &tidb_ast::AdminShowSlowStmt,
     ) -> Result<StmtOutput, DriverError> {
         use tidb_datatype::{from_go_time, Time, TimeType};
-        let records = tidb_domain::topn_slow_query::show_slow_query(&show.mode, show.count);
+        let records = tidb_domain::topn_slow_query::show_slow_query(&self.slow_query_keyspace(), &show.mode, show.count);
         let rows = records
             .into_iter()
             .map(|record| {
@@ -957,6 +962,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `executorBuilder.buildBRIE` and the `Next` of what it builds.
     fn brie_stmt(&mut self, stmt: &tidb_ast::BrieStmt) -> Result<Option<StmtOutput>, DriverError> {
         crate::brie::require_brie_privilege(self, stmt.kind)?;
+        let stmt = &crate::brie::keyspace::tenant_statement(stmt, &self.slow_query_keyspace())?;
+        let queue = crate::brie::keyspace::StatementBrie::current()?.queue;
         match stmt.kind {
             tidb_ast::BrieKind::ShowBackupMetadata => {
                 {
@@ -965,11 +972,11 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 }
             }
             tidb_ast::BrieKind::ShowQuery => {
-                let rows = crate::brie::show_query_next(&crate::brie::GLOBAL_BRIE_QUEUE, stmt.job_id as u64);
+                let rows = crate::brie::show_query_next(&queue, stmt.job_id as u64);
                 Ok(Some(self.plan_rows(tidb_planner::show_schema::build_brie_schema(stmt.kind), rows)))
             }
             tidb_ast::BrieKind::CancelJob => Ok(Some(crate::brie::cancel_job_next(
-                &crate::brie::GLOBAL_BRIE_QUEUE, stmt.job_id as u64, self,
+                &queue, stmt.job_id as u64, self,
             ))),
             tidb_ast::BrieKind::Backup | tidb_ast::BrieKind::Restore => {
                 let exec = crate::brie::build_brie(stmt, &self.session_time_zone())?;
@@ -1586,14 +1593,31 @@ impl<E: AdminExec + ?Sized> crate::check_table_index::CheckTableSession for Admi
     }
 }
 
+/// Where ALTER RANGE journals the range bundle it writes: the keyspace's
+/// meta store, and the node that writes it.
+pub struct RangeJournal<'a> {
+    /// The session's keyspace meta store.
+    pub store: &'a dyn tidb_ddl_pdjournal::journal::MetaStore,
+    /// The writing node, for the intent (`session/<server id>`).
+    pub owner: String,
+}
+
 /// Go `SimpleExec.executeAlterRange`: the `global` or `meta` range's rule
-/// bundle rebuilt from the policy (or emptied for `DEFAULT`) and put to PD.
+/// bundle rebuilt from the policy (or emptied for `DEFAULT`, which removes
+/// it) and put to PD through the keyspace's PD journal: the statement
+/// succeeds only once the bundle's record committed over the generation it
+/// prepared against, so of two sessions altering one range the later one
+/// to commit is refused and PD keeps the winner's bundle
+/// ([`tidb_ddl_pdjournal::direct::write_through`]).
 ///
 /// # Errors
-/// An unsupported range or option, an unknown policy, or PD's refusal.
+/// An unsupported range or option, an unknown policy, a range without a
+/// journal baseline (before the keyspace's cutover), PD's refusal, or a
+/// concurrent ALTER RANGE that committed first.
 pub fn execute_alter_range(
     s: &tidb_ast::AlterRangeStmt,
     is: &tidb_infoschema::SessionExtendedInfoSchema,
+    journal: &RangeJournal<'_>,
 ) -> Result<(), DriverError> {
     let unknown = |message: String| DriverError::Mysql(tidb_terror::MysqlError::unknown(message));
     let range_name = s.range_name.to_lowercase();
@@ -1626,7 +1650,18 @@ pub fn execute_alter_range(
             ..tidb_placement::Bundle::default()
         }
     };
-    tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(&[bundle]).map_err(unknown)
+    let syncer = tidb_domain_infosync::info_syncer::get();
+    let (key, value) = tidb_ddl_pdjournal::pd::bundle_entry(&syncer.pd_bundle(&bundle).map_err(unknown)?);
+    let planned = tidb_ddl_pdjournal::Planned::new(key, value);
+    let scope = tidb_ddl_pdjournal::pd::scope(&syncer);
+    tidb_ddl_pdjournal::direct::write_through(
+        journal.store,
+        &tidb_ddl_pdjournal::pd::InfoSyncerPd(syncer),
+        &journal.owner,
+        scope,
+        &[planned],
+    )
+    .map_err(|error| unknown(error.to_string()))
 }
 
 /// Go `killBySQLStmt`: a SQL `KILL` of a connection (not `KILL QUERY`) marks

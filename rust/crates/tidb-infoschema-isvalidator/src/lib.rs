@@ -45,10 +45,8 @@
 //!   `ActionTypes`, `Amendable`). Only the first two are read here; Go's
 //!   `Check` likewise never populates the returned pointer, so the returned
 //!   `Option` is always `None`, exactly as Go always returns `nil`.
-//! - `GetMaxDeltaSchemaCount()` is read from `tidb_vardef` mid-method, as Go
-//!   reads `vardef`. `// boundary:` Go `vardef.IsMDLEnabled()` becomes
-//!   explicit validator state ([`SchemaValidator::set_mdl_enabled`]), which
-//!   the session's lease checker sets from the process switch per check.
+//! - Max delta count comes from the domain's vardef snapshot. MDL follows
+//!   `tidb_vardef::is_mdl_enabled` and is always on in NextGen.
 //! - Ambient time is injected. Go reads `time.Now()` in `IsLeaseExpired`;
 //!   here the caller passes the instant
 //!   ([`SchemaValidator::is_lease_expired`]). Timestamps that Go derives
@@ -268,8 +266,7 @@ impl ValidatorState {
     /// which keeps the queue short without losing coverage. The first entry
     /// is deliberately never merged away, so the queue keeps reaching as far
     /// back as it can.
-    fn enqueue(&mut self, schema_version: i64, change: Option<&RelatedSchemaChange>) {
-        let max_cnt = tidb_vardef::get_max_delta_schema_count();
+    fn enqueue(&mut self, schema_version: i64, change: Option<&RelatedSchemaChange>, max_cnt: i64) {
         if max_cnt <= 0 {
             bg_logger().info("the schema validator enqueue", &[Field::new("delta max count", Value::I64(max_cnt))]);
             return;
@@ -312,6 +309,10 @@ pub struct SchemaValidator {
     /// it. Readers take their thread's shard, not a reader count every
     /// core shares (Go's `RWMutex.RLock` writes one).
     state: tidb_goruntime::sync::ShardedRwLock<ValidatorState>,
+    /// The values of the keyspace whose schema this validator follows
+    /// (`tidb_max_delta_schema_count`, multi-keyspace design §6.3): the
+    /// process's until its domain hands it its own.
+    vardef: tidb_goruntime::sync::RwLock<std::sync::Arc<tidb_vardef::VardefSnapshot>>,
 }
 
 impl SchemaValidator {
@@ -330,7 +331,22 @@ impl SchemaValidator {
                     usize::try_from(DEF_TIDB_MAX_DELTA_SCHEMA_COUNT).unwrap_or_default(),
                 ),
             }),
+            vardef: tidb_goruntime::sync::RwLock::new(tidb_vardef::snapshot::process()),
         }
+    }
+
+    /// Go `vardef.GetMaxDeltaSchemaCount`, for this validator's keyspace.
+    fn max_delta_schema_count(&self) -> i64 {
+        self.vardef
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_delta_schema_count()
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Follows `vardef`'s `tidb_max_delta_schema_count` (its keyspace's).
+    pub fn set_vardef(&self, vardef: std::sync::Arc<tidb_vardef::VardefSnapshot>) {
+        *self.vardef.write().unwrap_or_else(std::sync::PoisonError::into_inner) = vardef;
     }
 
     /// The schema lease this validator was built with: the domain's
@@ -403,6 +419,7 @@ impl Validator for SchemaValidator {
         curr_ver: i64,
         change: Option<&RelatedSchemaChange>,
     ) {
+        let max_cnt = self.max_delta_schema_count();
         let mut state = self.write();
         if !state.is_started {
             bg_logger().info("the schema validator stopped before updating", &[]);
@@ -419,7 +436,7 @@ impl Validator for SchemaValidator {
         LEASE_EXPIRE_TIME.set(state.latest_schema_expire.div_euclid(1000 * NANOS_PER_MILLI) as f64);
 
         if curr_ver != old_ver {
-            state.enqueue(curr_ver, change);
+            state.enqueue(curr_ver, change, max_cnt);
             let (table_ids, action_types) =
                 change.map_or((&[][..], &[][..]), |change| (&change.phy_tbl_ids[..], &change.action_types[..]));
             bg_logger().debug(
@@ -574,7 +591,8 @@ mod tests {
         }
 
         fn enqueue(&self, schema_version: i64, change: Option<&RelatedSchemaChange>) {
-            self.write().enqueue(schema_version, change);
+            let max_cnt = self.max_delta_schema_count();
+            self.write().enqueue(schema_version, change, max_cnt);
         }
     }
 
@@ -832,6 +850,27 @@ mod tests {
         ret.push(delta(16, &[3], &[3]));
         ret.push(delta(17, &[4], &[4]));
         assert_eq!(ret[1..], validator.delta_schema_infos()[..]);
+    }
+
+    /// Multi-keyspace design §6.3: a validator keeps as many deltas as its
+    /// keyspace's `tidb_max_delta_schema_count` says, whatever the process
+    /// value: a keyspace at 0 keeps none, the process (10 here) keeps them.
+    #[test]
+    fn the_delta_count_is_the_keyspace_s() {
+        let _serialised = serialised();
+        tidb_vardef::set_max_delta_schema_count(10);
+        let tenant = std::sync::Arc::new(tidb_vardef::VardefSnapshot::per_keyspace());
+        tenant.max_delta_schema_count().store(0, std::sync::atomic::Ordering::SeqCst);
+        let keyspace = SchemaValidator::new(LEASE);
+        keyspace.set_vardef(tenant);
+        let process = SchemaValidator::new(LEASE);
+        for validator in [&keyspace, &process] {
+            validator.enqueue(1, Some(&change(&[11], &[11])));
+            validator.enqueue(2, Some(&change(&[12], &[12])));
+        }
+        assert!(keyspace.delta_schema_infos().is_empty());
+        assert_eq!(process.delta_schema_infos().len(), 2);
+        tidb_vardef::set_max_delta_schema_count(DEF_TIDB_MAX_DELTA_SCHEMA_COUNT);
     }
 
     // Go `subTestEnqueueActionType`.

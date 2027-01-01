@@ -402,7 +402,8 @@ impl<S: StoreClient> Drop for SessionManager<S> {
     }
 }
 
-/// Go `getOrCreateStore`: SYSTEM is retained outside individual runtimes.
+/// Go `getOrCreateStore`: SYSTEM is retained outside individual runtimes. Every
+/// keyspace of the process shares it, so only the process closes it.
 struct StoreFactory {
     config: tidb_domain_core::node_config::NodeConfig,
     current_keyspace: String,
@@ -493,15 +494,6 @@ impl StoreFactory {
         })
     }
 }
-impl Drop for StoreFactory {
-    /// Go `store.CloseAll` releases the retained SYSTEM store at shutdown.
-    fn drop(&mut self) {
-        if let Some(store) = self.system.get_mut().unwrap().take() {
-            let native = store.store().clone();
-            let _ = store.block_on(native.close());
-        }
-    }
-}
 
 /// Go `Domain.Init` / `getCrossKSSessionFactory` for production TiKV.
 pub fn install_cross_ks_runtime_factory(
@@ -547,7 +539,7 @@ mod live_tests {
             system: Mutex::new(None),
         };
         let observer =
-            tidb_pd_client::EtcdClient::connect([endpoint.as_str()], Duration::from_secs(5))
+            tidb_pd_client::EtcdClient::connect([endpoint.as_str()], Duration::from_secs(5), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .unwrap();
         let registrations = || {
             observer

@@ -824,7 +824,7 @@ pub fn check_affinity_table_group_id_budget(
     group: &tidb_model::AffinityTableGroupInfo,
 ) -> Result<(), JobSubmitError> {
     let reserved = group.partitions * group.member_slots;
-    let limit = tidb_vardef::AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID.load(std::sync::atomic::Ordering::SeqCst);
+    let limit = tidb_vardef::snapshot::current().affinity_table_group_max_global_id().load(std::sync::atomic::Ordering::SeqCst);
     if current_id + id_count + reserved > limit {
         return Err(JobSubmitError::AffinityTableGroupIdBudget { reserved, current: current_id, limit });
     }

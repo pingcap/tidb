@@ -16,8 +16,9 @@
 //! `initDomainSysVars`: variables whose `SetGlobal` needs the domain call
 //! through them, and a slot nobody filled is Go's noop.
 
-use std::sync::Arc;
-use tidb_goruntime::sync::RwLock;
+use std::sync::{Arc, Weak};
+use std::sync::atomic::Ordering::SeqCst;
+use tidb_goruntime::sync::{Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use crate::error::VarError;
@@ -30,27 +31,74 @@ pub type PdClientDynamicOption = Arc<dyn Fn(&str, &str) -> Result<(), VarError> 
 pub type LowResolutionTsoUpdateInterval = Arc<dyn Fn(Duration) -> Result<(), VarError> + Send + Sync>;
 
 static SET_PD_CLIENT_DYNAMIC_OPTION: RwLock<Option<PdClientDynamicOption>> = RwLock::new(None);
-/// Go `variable.SetStatsCacheCapacity`'s function type.
-pub type StatsCacheCapacity = Arc<dyn Fn(i64) + Send + Sync>;
+/// Every open keyspace has a statistics cache of its own, and the quota is
+/// the process's: it holds for each of them.
+static STATS_CACHES: Mutex<StatsCaches> = Mutex::new(StatsCaches(Vec::new()));
 
-static SET_STATS_CACHE_CAPACITY: RwLock<Option<StatsCacheCapacity>> = RwLock::new(None);
+struct StatsCaches(Vec<Box<dyn StatsCacheSlot>>);
 
-/// Go `variable.SetStatsCacheCapacity.Store(&do.setStatsCacheCapacity)`.
-pub fn set_stats_cache_capacity_func(set: StatsCacheCapacity) {
-    *SET_STATS_CACHE_CAPACITY
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(set);
+/// Go `variable.SetStatsCacheCapacity`'s function, for one cache.
+trait StatsCacheSlot: Send + Sync {
+    fn is_open(&self) -> bool;
+    fn set_capacity(&self, capacity: i64);
 }
 
-/// Go `(*SetStatsCacheCapacity.Load())(v)`.
-pub fn stats_cache_capacity(capacity: i64) {
-    let set = SET_STATS_CACHE_CAPACITY
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if let Some(set) = set {
-        set(capacity);
+struct Slot<T> {
+    cache: Weak<T>,
+    set_capacity: fn(&T, i64),
+}
+
+impl<T: Send + Sync> StatsCacheSlot for Slot<T> {
+    fn is_open(&self) -> bool {
+        self.cache.strong_count() > 0
     }
+
+    fn set_capacity(&self, capacity: i64) {
+        if let Some(cache) = self.cache.upgrade() {
+            (self.set_capacity)(&cache, capacity);
+        }
+    }
+}
+
+impl StatsCaches {
+    /// The list grows only when more caches are open than ever before: those
+    /// of closed keyspaces make room first.
+    fn add(&mut self, slot: Box<dyn StatsCacheSlot>) {
+        if self.0.len() == self.0.capacity() {
+            self.forget_closed();
+        }
+        self.0.push(slot);
+    }
+
+    fn forget_closed(&mut self) {
+        self.0.retain(|slot| slot.is_open());
+    }
+
+    fn set_capacity(&mut self, capacity: i64) {
+        self.forget_closed();
+        for slot in &self.0 {
+            slot.set_capacity(capacity);
+        }
+    }
+}
+
+/// Go `variable.SetStatsCacheCapacity.Store(&do.setStatsCacheCapacity)`: one
+/// more cache, which takes the quota of now: it may have changed since the
+/// cache was made.
+pub fn add_stats_cache<T: Send + Sync + 'static>(cache: &Arc<T>, set_capacity: fn(&T, i64)) {
+    let mut caches = lock_stats_caches();
+    set_capacity(cache, tidb_vardef::STATS_CACHE_MEM_QUOTA.load(SeqCst));
+    caches.add(Box::new(Slot { cache: Arc::downgrade(cache), set_capacity }));
+}
+
+/// Go `(*SetStatsCacheCapacity.Load())(v)`: every cache takes the quota of
+/// now.
+pub fn stats_cache_capacity() {
+    lock_stats_caches().set_capacity(tidb_vardef::STATS_CACHE_MEM_QUOTA.load(SeqCst));
+}
+
+fn lock_stats_caches() -> MutexGuard<'static, StatsCaches> {
+    STATS_CACHES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 static SET_LOW_RESOLUTION_TSO_UPDATE_INTERVAL: RwLock<Option<LowResolutionTsoUpdateInterval>> =
@@ -169,4 +217,33 @@ pub fn set_external_timestamp(ts: u64) -> Result<(), VarError> {
 /// The storage could not answer.
 pub fn get_external_timestamp() -> Result<u64, VarError> {
     external_timestamp().map_or(Ok(0), |provider| provider.get().map_err(VarError::unknown))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keyspaces open and close while the quota stays: what they registered
+    /// goes too, and no open one gets its capacity again.
+    #[test]
+    fn closed_keyspaces_leave_no_statistics_cache_behind() {
+        type Cache = std::sync::Mutex<Vec<i64>>;
+        let slot = |cache: &Arc<Cache>| {
+            let set_capacity: fn(&Cache, i64) = |cache, capacity| cache.lock().unwrap().push(capacity);
+            Box::new(Slot { cache: Arc::downgrade(cache), set_capacity })
+        };
+        let mut caches = StatsCaches(Vec::new());
+        let open: Vec<Arc<Cache>> = (0..3).map(|_| Arc::default()).collect();
+        for cache in &open {
+            caches.add(slot(cache));
+        }
+        for _ in 0..1000 {
+            caches.add(slot(&Arc::default()));
+        }
+        assert!(caches.0.capacity() <= 8, "{} slots", caches.0.capacity());
+        assert!(open.iter().all(|cache| cache.lock().unwrap().is_empty()));
+        caches.set_capacity(7);
+        assert_eq!(caches.0.len(), 3);
+        assert!(open.iter().all(|cache| *cache.lock().unwrap() == [7]));
+    }
 }

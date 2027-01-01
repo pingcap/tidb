@@ -150,6 +150,10 @@ pub trait Domain: Send + Sync {
     fn etcd_client(&self) -> Option<Arc<tidb_pd_client::EtcdClient>> {
         None
     }
+    /// A shared node checks only its own changefeeds in the cluster's etcd.
+    fn changefeed_keyspace(&self) -> Option<String> {
+        None
+    }
     /// Go `Store().GetCodec()`, as the region label rules encode ranges.
     fn label_codec(&self) -> Box<dyn tidb_ddl_label::LabelCodec> {
         Box::new(tidb_ddl_label::CodecV1)

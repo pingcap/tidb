@@ -199,15 +199,14 @@
         (catalog, handle, table_id, partition_ids, indexes)
     }
 
-    fn clear_async_statistics_items() {
-        for item in tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.all_items() {
-            tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.delete(item.table_item_id);
-        }
+    /// The domain loaders `handle` uses, which keep its asynchronous demand.
+    fn needed(handle: &StatsHandle) -> Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService> {
+        handle.sync_load_service().expect("the handle has its domain's loaders")
     }
 
-    fn requested_index_ids(table_id: i64) -> std::collections::HashSet<i64> {
-        tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS
-            .all_items()
+    fn requested_index_ids(handle: &StatsHandle, table_id: i64) -> std::collections::HashSet<i64> {
+        needed(handle)
+            .async_load_items()
             .into_iter()
             .filter_map(|item| {
                 (item.table_item_id.table_id == table_id && item.table_item_id.is_index)
@@ -270,6 +269,8 @@
     #[test]
     fn a_singleflight_transport_timeout_activates_statement_failure_before_wait_timer() {
         let handle = Arc::new(StatsHandle::default());
+        // The domain loaders whose demand a failed item is left in.
+        handle.set_item_loader(Arc::new(RecordingLoader::default()), StatisticsLoadWorkers::new());
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         // Go master TestSyncWaitStatsLoadWithFailedResultBeforeTimer: prepare
         // the result before waiting instead of relying on two racing timers.
@@ -318,11 +319,11 @@
             }
             let mut failed = requested.table_item_id;
             failed.is_sync_load_failed = true;
-            assert!(tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS
-                .all_items()
+            assert!(needed(&handle)
+                .async_load_items()
                 .iter()
                 .any(|item| item.table_item_id == failed));
-            tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.delete(failed);
+            needed(&handle).finish_async_load(failed);
             assert!(context.take_pending_statistics_load().is_none());
         }
     }
@@ -330,6 +331,8 @@
     #[test]
     fn delivered_worker_errors_complete_the_wait_and_record_latency() {
         let handle = Arc::new(StatsHandle::default());
+        // The domain loaders whose demand a failed item is left in.
+        handle.set_item_loader(Arc::new(RecordingLoader::default()), StatisticsLoadWorkers::new());
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         use tidb_stats_handle_metrics::{SYNC_LOAD_HISTOGRAM, SYNC_LOAD_TOTAL};
         let requested = tidb_model::StatsLoadItem {
@@ -364,8 +367,8 @@
         assert!(!context.sync_stats_failed());
         let mut failed = requested.table_item_id;
         failed.is_sync_load_failed = true;
-        assert!(!tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS
-            .all_items()
+        assert!(!needed(&handle)
+            .async_load_items()
             .iter()
             .any(|item| item.table_item_id == failed));
         assert!(SYNC_LOAD_TOTAL.get() >= count + 1.0);
@@ -379,6 +382,8 @@
     #[test]
     fn statistics_wait_timeout_and_closed_channel_record_consumption() {
         let handle = Arc::new(StatsHandle::default());
+        // The domain loaders whose demand a failed item is left in.
+        handle.set_item_loader(Arc::new(RecordingLoader::default()), StatisticsLoadWorkers::new());
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
         use tidb_stats_handle_metrics::{SYNC_LOAD_TIMEOUT_TOTAL, SYNC_LOAD_TOTAL};
         for closed in [false, true] {
@@ -420,7 +425,7 @@
             }
             let mut failed = requested.table_item_id;
             failed.is_sync_load_failed = true;
-            tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.delete(failed);
+            needed(&handle).finish_async_load(failed);
             drop(sender);
         }
     }
@@ -626,10 +631,10 @@
     #[test]
     fn pruned_indexes_do_not_enter_async_statistics_demand() {
         let _guard = STATS_LOAD_TEST_LOCK.lock().unwrap();
-        clear_async_statistics_items();
 
         for (partitioned, static_prune) in [(false, false), (true, false), (true, true)] {
             let (catalog, handle, table_id, partition_ids, indexes) = index_pruning_catalog(partitioned);
+            handle.set_item_loader(Arc::new(RecordingLoader::default()), StatisticsLoadWorkers::new());
             let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle))
                 .with_vars(|vars| vars.stats_load_sync_wait_ms = 0)
                 .with_vars(|vars| vars.opt_index_prune_threshold = 1)
@@ -641,20 +646,19 @@
                 assert!(!partition_ids.is_empty());
                 for partition_id in partition_ids {
                     assert_only_indexes_starting_with_a_are_requested(
-                        &requested_index_ids(partition_id),
+                        &requested_index_ids(&handle, partition_id),
                         &indexes,
                         false,
                     );
                 }
             } else {
                 assert_only_indexes_starting_with_a_are_requested(
-                    &requested_index_ids(table_id),
+                    &requested_index_ids(&handle, table_id),
                     &indexes,
                     true,
                 );
             }
-            clear_async_statistics_items();
-        }
+            }
     }
 
     #[test]

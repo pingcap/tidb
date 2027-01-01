@@ -319,6 +319,12 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
 
     fn on_bucket_version_not_match(&self, region: (u64, u64, u64), version: u64, keys: Vec<Vec<u8>>) {
         let pd = self.store().pd_client();
+        // The error's keys are decoded to the keyspace's logical keys; the
+        // region cache keeps physical ones.
+        let keys = match self.store().keyspace().txn_codec() {
+            Some(codec) => codec.physical_bucket_keys(&keys),
+            None => keys,
+        };
         self.block_on_client(async move {
             pd.update_buckets(tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2), version, keys)
                 .await;
@@ -443,6 +449,9 @@ mod location_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bucket_tests;
 
 /// [`NativeCopStore::locate`]'s walk over `bounds` with `lookup` locating
 /// each key the current location does not cover; `None` when `lookup` has

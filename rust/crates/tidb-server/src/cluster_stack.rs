@@ -112,6 +112,7 @@ pub fn cluster_session_stack(
     global_vars: tidb_domain::global_sysvars::GlobalSysvars,
     spill_storage: Arc<tidb_spill_storage::SpillStorage>,
     memory_arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
+    process_id: Option<&crate::keyspace_runtime::ProcessServerId>,
 ) -> Result<(ClusterStack, ProductionReadProcessAuthority), RunConfiguredNodeError> {
     // Go `tikv.NewKVStore` in `driver.TiKVDriver.Open`: the node's one
     // client-rust store, which loads the txn safe point before serving.
@@ -124,27 +125,37 @@ pub fn cluster_session_stack(
     )
     .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     check_kernel_type(tikv_store.pd_http_client())?;
+    // Go `InfoSyncer`: this runtime's PD managers (design §6.2), which its
+    // domains (the bootstrap's and the serving one) and their DDL use. The
+    // configured keyspace's is also the process's, which a thread that
+    // entered none reads.
+    let info_syncer = Arc::new(tidb_domain_infosync::info_syncer::InfoSyncer::new(
+        tidb_keyspace::KeyspaceCodec::keyspace_id(&tikv_store),
+    ));
+    if !global_vars.vardef().is_per_keyspace() {
+        tidb_domain_infosync::info_syncer::set_global_info_syncer(Arc::clone(&info_syncer));
+    }
     // Go `InfoSyncer.initResourceManagerClient(pdCli)`, which
     // `domain.Init` runs before `BootstrapSession` reaches `bootstrap`: the
     // resource-group jobs -- the bootstrap's own `ALTER RESOURCE GROUP
-    // default` among them -- write PD's resource manager through it.
-    tidb_domain_infosync::resource_manager_client::init_resource_manager_client(Some(Arc::new(
-        PdResourceManagerClient {
-            store: tikv_store.clone(),
-        },
-    )
-        as Arc<dyn tidb_domain_infosync::resource_manager_client::ResourceManagerClient>));
+    // default` among them -- write PD's resource manager through it, in the
+    // keyspace of the store's PD client.
+    info_syncer.init_resource_manager_client(Some(Arc::new(PdResourceManagerClient {
+        pd: tikv_store.store().pd_client(),
+        store: tikv_store.clone(),
+    })));
+    let _info_syncer = tidb_domain_infosync::info_syncer::enter(Arc::clone(&info_syncer));
     // Go `initDomainSysVars` and `LoadSysVarCacheLoop`: the domain owns the
     // sysvar cache from here, and the SetGlobal hooks run.
     global_vars.arm_domain_hooks();
     // Go `domain.NewDomain`'s `etcdClient`: the node's etcd client, which
-    // every syncer, notifier, watch and owner below but the DDL owner
-    // manager shares.
+    // every syncer, notifier, watch and owner below shares; the DDL owner
+    // manager's client is a client of its own over its connections.
     let etcd_addrs = tikv_store
         .etcd_addrs()
         .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let unprefixed_etcd =
-        tidb_session::domain::real_tikv_node::connect_etcd_client(config, &etcd_addrs);
+        tidb_session::domain::real_tikv_node::connect_etcd_client(config, &etcd_addrs, tikv_store.io_runtime());
     // Go `Domain.Init`: KV, transactions and watches use the opened store's
     // namespace. Keep an unprefixed handle for cluster-wide metadata.
     let etcd = unprefixed_etcd.as_ref().map(|client| {
@@ -158,7 +169,7 @@ pub fn cluster_session_stack(
     // etcd client; its ID is each domain's DDL and server-info ID.
     let keyspace = tikv_store.get_keyspace().to_owned();
     tidb_ddl::owner_mgr::start_owner_manager(&keyspace, || {
-        tidb_store::new_etcd_cli(&tikv_store, &config.cluster_security)
+        Ok(new_etcd_cli(unprefixed_etcd.as_deref(), &tikv_store))
     })
     .map_err(|error| RunConfiguredNodeError::Engine(MysqlError::unknown(error)))?;
     let ddl_owner = tidb_ddl::owner_mgr::get_owner_manager(&keyspace)
@@ -201,6 +212,8 @@ pub fn cluster_session_stack(
             unprefixed_etcd,
             region_store,
             ddl_owner.id().to_owned(),
+            process_id,
+            Arc::clone(&info_syncer),
             spill_storage,
             memory_arbitrator,
         )?,
@@ -213,6 +226,7 @@ pub fn cluster_session_stack(
     // and `dom.Start(ddl.Normal)` starts it, whatever mode the bootstrap
     // domain ran in.
     let domain = new_cluster_domain(&process, tidb_ddl::StartMode::Normal)?;
+    warn_of_a_legacy_global_bundle(&info_syncer);
     let session_loops = bootstrap_session_impl(&process.options, &domain)?;
     // Go `Domain.Start`: load SYSTEM only after normal user-keyspace startup;
     // the serving domain starts in normal mode.
@@ -257,6 +271,8 @@ fn domain_options<'a>(
     unprefixed_etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
     region_store: Arc<dyn tidb_kv::region_map::RegionStore>,
     ddl_id: String,
+    process_id: Option<&crate::keyspace_runtime::ProcessServerId>,
+    info_syncer: Arc<tidb_domain_infosync::info_syncer::InfoSyncer>,
     spill_storage: Arc<tidb_spill_storage::SpillStorage>,
     memory_arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
 ) -> Result<DomainOptions<'a, tikv_client::PdRpcClient>, RunConfiguredNodeError> {
@@ -265,6 +281,9 @@ fn domain_options<'a>(
         .clone()
         .ok_or_else(|| engine_error("cluster AutoID discovery requires its configured etcd client"))?;
     Ok(DomainOptions {
+        process_identity: process_id.and_then(|id| id.authority.clone()),
+        connection_ids: process_id.map(|id| Arc::clone(&id.connection_ids)),
+        info_syncer,
         config,
         users,
         opener: authority.transaction_opener(),
@@ -330,7 +349,9 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
     let splits = tidb_session::bootstrap_publish::init_system_tables(&opener)
         .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);
-    tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(&opener)
+    tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(
+        &opener, &process.options.users.global_vars().vardef(),
+    )
         .map_err(engine_error)?;
     // Go `getStoreBootstrapVersionWithCache`.
     let ver = tidb_session::upgrade_run::must_get_store_bootstrap_version(&opener)
@@ -672,6 +693,24 @@ impl Drop for OwnerManagerGuard {
     }
 }
 
+/// Go `storepkg.NewEtcdCli(store)`: the DDL owner manager's own etcd client
+/// over the store's etcd addresses, namespaced by the store's keyspace;
+/// `None` without one.
+///
+/// Go opens a second `clientv3.Client` over `store.EtcdAddrs()`, the
+/// addresses the domain's client dials, and `ownerManager.Close` closes it on
+/// its own. Here it is a client of its own over the domain's connections
+/// (`EtcdClient::new_client_sharing_connections`): it closes on its own, but
+/// adds no connection, runtime or thread for the keyspace.
+fn new_etcd_cli(
+    domain_etcd: Option<&tidb_pd_client::EtcdClient>,
+    store: &tidb_kv::driver::tikv_store::TikvStore,
+) -> Option<tidb_pd_client::EtcdClient> {
+    let mut client = domain_etcd?.new_client_sharing_connections();
+    client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(store));
+    Some(client)
+}
+
 /// Renders the boot-time refusals for the node's ready event.
 pub fn render_skipped(skipped: &[SkippedTable]) -> String {
     skipped
@@ -725,6 +764,9 @@ impl tidb_variable::vars::PdRegionPolicy for ProcessPdRegionPolicy {
 /// PD's `ResourceManagerClient` through the store's PD client, for the
 /// keyspace the store serves.
 struct PdResourceManagerClient {
+    /// The store's PD client, whose requests name the store's keyspace.
+    pd: Arc<tikv_client::PdRpcClient>,
+    /// The store whose runtime drives the requests.
     store: tidb_kv::driver::tikv_store::TikvStore,
 }
 
@@ -733,7 +775,7 @@ impl tidb_domain_infosync::resource_manager_client::ResourceManagerClient for Pd
         &self,
         group: tidb_proto::resource_manager::ResourceGroup,
     ) -> Result<String, String> {
-        let pd = self.store.store().pd_client();
+        let pd = Arc::clone(&self.pd);
         self.store
             .block_on(async move { pd.add_resource_group(group).await })
             .map_err(|error| error.to_string())
@@ -743,23 +785,73 @@ impl tidb_domain_infosync::resource_manager_client::ResourceManagerClient for Pd
         &self,
         group: tidb_proto::resource_manager::ResourceGroup,
     ) -> Result<String, String> {
-        let pd = self.store.store().pd_client();
+        let pd = Arc::clone(&self.pd);
         self.store
             .block_on(async move { pd.modify_resource_group(group).await })
             .map_err(|error| error.to_string())
     }
 
     fn delete_resource_group(&self, name: &str) -> Result<String, String> {
-        let pd = self.store.store().pd_client();
+        let pd = Arc::clone(&self.pd);
         let name = name.to_owned();
         self.store
             .block_on(async move { pd.delete_resource_group(&name).await })
             .map_err(|error| error.to_string())
     }
+
+    fn lookup_resource_group(
+        &self,
+        name: &str,
+    ) -> Result<Option<tidb_proto::resource_manager::ResourceGroup>, String> {
+        let pd = Arc::clone(&self.pd);
+        let name = name.to_owned();
+        match self.store.block_on(async move { pd.get_resource_group(&name, false).await }) {
+            Ok(group) => Ok(group),
+            // PD answers a missing group with an error, not an empty answer.
+            Err(error) if is_group_not_exists(&error.to_string()) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
+/// Logs the unqualified `TiDB_GLOBAL` bundle of `info_syncer`'s PD, if any:
+/// its policy places every keyspace's keys, `SHOW PLACEMENT` lists it, and a
+/// policy of its name cannot be dropped until the operator removes it from
+/// PD (`pd-ctl config placement-rules rule-bundle delete TiDB_GLOBAL`).
+fn warn_of_a_legacy_global_bundle(info_syncer: &Arc<tidb_domain_infosync::info_syncer::InfoSyncer>) {
+    let _entered = tidb_domain_infosync::info_syncer::enter(Arc::clone(info_syncer));
+    match tidb_ddl::cluster_ddl::placement_policy::get_legacy_global_placement_policy_name() {
+        Ok(policy) if !policy.is_empty() => tidb_logutil::bg_logger().warn(
+            "an unqualified TiDB_GLOBAL placement bundle places every keyspace; remove it from PD once each keyspace set its own ALTER RANGE global",
+            &[tidb_log::Field::new("policy", tidb_log::Value::Str(policy))],
+        ),
+        Ok(_) => {}
+        Err(error) => tidb_logutil::bg_logger().warn(
+            "cannot check PD for an unqualified TiDB_GLOBAL placement bundle",
+            &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+        ),
+    }
+}
+
+/// Whether PD's resource manager answered that the group does not exist
+/// (`ErrGroupNotExists`).
+fn is_group_not_exists(message: &str) -> bool {
+    message.contains("ErrGroupNotExists") || message.contains("resource group does not exist")
 }
 
 #[cfg(test)]
 mod tests {
+    /// PD's resource manager answers a missing group with
+    /// `ErrGroupNotExists`; the step's lookup reads it as no group, so a
+    /// CREATE RESOURCE GROUP proceeds (it retried forever on the error).
+    #[test]
+    fn a_missing_resource_group_is_none() {
+        assert!(super::is_group_not_exists(
+            "get resource group rg1 failed, rpc error: code = Unknown desc = [PD:resourcemanager:ErrGroupNotExists]the rg1 resource group does not exist"
+        ));
+        assert!(!super::is_group_not_exists("rpc error: code = Unavailable desc = connection refused"));
+    }
+
     /// Go `createStoreDDLOwnerMgrAndDomain`: a PD of the other kernel type
     /// ends the start, and one that names none is Classic.
     #[test]

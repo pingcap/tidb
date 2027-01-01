@@ -425,7 +425,7 @@ pub(super) fn on_exchange_table_partition(
     }
     // The standalone table's label rule moves to the partition and the
     // partition's to the table.
-    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    let mut label_rules = LabelRuleSteps::new();
     let partitioned_schema = job_schema(txn, pt_schema_id)?
         .map(|database| database.read().name.lowercase().to_owned())
         .unwrap_or_default();
@@ -439,7 +439,7 @@ pub(super) fn on_exchange_table_partition(
         standalone_id: original_partition_id,
     };
     let label_write = swap
-        .label_write(&label_rules.codec, label_rules.manager())
+        .label_write(label_rules.manager(), label_rules.codec())
         .map_err(|error| pd_step_error(Some("failed to get PD the label rules"), error))?;
     label_rules.push(label_write, Some(LABEL_RULES_NOTIFY_ERROR))?;
     active.job.schema_state = SchemaState::PUBLIC;

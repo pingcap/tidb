@@ -38,6 +38,8 @@ const TIDB_SM3: &str = "tidb_sm3_password";
 /// client can use, and each session's connection attributes and database.
 #[derive(Default)]
 struct Sessions {
+    refuse_open: Mutex<bool>,
+    closed: Mutex<Vec<usize>>,
     dropped: Mutex<Vec<String>>,
     log: Mutex<Vec<String>>,
 }
@@ -49,6 +51,10 @@ struct Session {
 }
 
 impl QuerySession for Session {
+    fn close_for_reset(&mut self) {
+        self.shared.closed.lock().unwrap().push(self.id);
+    }
+
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
         Ok(crate::support::any_statement(sql))
     }
@@ -103,6 +109,7 @@ impl QuerySession for Session {
 #[derive(Default)]
 struct RecordingFactory {
     contexts: Mutex<Vec<SessionContext>>,
+    keyspace: Option<Arc<tidb_keyspace::KeyspaceContext>>,
     shared: Arc<Sessions>,
 }
 
@@ -110,9 +117,16 @@ impl QuerySessionFactory for RecordingFactory {
     type Session = Session;
 
     fn open_session(&self, context: SessionContext) -> Result<Self::Session, MysqlError> {
+        if *self.shared.refuse_open.lock().unwrap() {
+            return Err(MysqlError::unknown("session refused"));
+        }
         let mut contexts = self.contexts.lock().unwrap();
         contexts.push(context);
         Ok(Session { id: contexts.len(), db: String::new(), shared: Arc::clone(&self.shared) })
+    }
+
+    fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
+        self.keyspace.clone()
     }
 }
 
@@ -155,31 +169,42 @@ impl Wire {
 fn serve_low_priv(
     accounts: Vec<LoadedUser>,
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
-    serve_low_priv_on(registry_from_user_rows(accounts))
+    serve_low_priv_in(None, accounts)
+}
+
+/// [`serve_low_priv`] over a factory of `keyspace`.
+fn serve_low_priv_in(
+    keyspace: Option<tidb_keyspace::KeyspaceContext>,
+    accounts: Vec<LoadedUser>,
+) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+    serve_low_priv_on(keyspace, registry_from_user_rows(accounts))
 }
 
 /// [`serve_low_priv`] over an account table the test goes on changing.
 fn serve_low_priv_on(
+    keyspace: Option<tidb_keyspace::KeyspaceContext>,
     registry: tidb_privilege::PrivilegeRegistry,
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
-    serve_login(registry, ClientPluginAuth, &plugin)
+    serve_login(keyspace, registry, ClientPluginAuth, &plugin)
 }
 
 /// Logs in as `low_priv` with these further capabilities and the fields of
 /// the handshake response that they add.
 fn serve_login(
+    keyspace: Option<tidb_keyspace::KeyspaceContext>,
     registry: tidb_privilege::PrivilegeRegistry,
     capabilities: u32,
     fields: &[u8],
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
-    let (mut wire, factory, worker) = start_login(registry, capabilities, fields);
+    let (mut wire, factory, worker) = start_login(keyspace, registry, capabilities, fields);
     assert_eq!(wire.read(2)[0], 0, "low_priv logs in");
     (wire, factory, worker)
 }
 
 /// [`serve_login`] up to the server's answer.
 fn start_login(
+    keyspace: Option<tidb_keyspace::KeyspaceContext>,
     registry: tidb_privilege::PrivilegeRegistry,
     capabilities: u32,
     fields: &[u8],
@@ -187,7 +212,7 @@ fn start_login(
     let users = ConfiguredUserStore::from_accounts(registry);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let factory = Arc::new(RecordingFactory::default());
+    let factory = Arc::new(RecordingFactory { keyspace: keyspace.map(Arc::new), ..Default::default() });
     let worker_factory = Arc::clone(&factory);
     let worker = std::thread::spawn(move || {
         let (stream, peer_addr) = listener.accept().unwrap();
@@ -245,6 +270,11 @@ fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::Conn
 /// answers its error and keeps the connection's session and user.
 #[test]
 fn test_change_user_auth() {
+    // The failpoint is process-wide and fails every change of user, so the
+    // test runs in its own process.
+    if tidb_intest::isolate_process_globals() {
+        return;
+    }
     let (mut wire, factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "")]);
     {
         let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/ChangeUserAuthSwitch", r#"return("TestChangeUserAuth")"#);
@@ -265,7 +295,7 @@ fn test_change_user_auth() {
 #[test]
 fn errors_count_for_the_user_after_the_login() {
     let count = |user: &str, code: u16| {
-        tidb_errno::infoschema::user_stats()
+        tidb_errno::infoschema::user_stats("")
             .get(user)
             .and_then(|codes| codes.get(&code))
             .map_or(0, |summary| summary.error_count)
@@ -275,7 +305,7 @@ fn errors_count_for_the_user_after_the_login() {
     let before = count("", access_denied);
     let registry = registry_from_user_rows(vec![account("counted_user", NATIVE, "")]);
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
-    let (mut wire, _factory, worker) = start_login(registry, ClientPluginAuth, &plugin);
+    let (mut wire, _factory, worker) = start_login(None, registry, ClientPluginAuth, &plugin);
     assert_eq!(wire.read(2)[0], 0xff, "low_priv does not exist");
     worker.join().unwrap().unwrap();
     assert_eq!((count("", access_denied), count("low_priv", access_denied)), (before + 1, 0));
@@ -319,7 +349,7 @@ fn a_reset_keeps_the_changed_user() {
 #[test]
 fn a_reset_keeps_the_authenticated_account() {
     let registry = registry_from_user_rows(vec![account("low_priv", NATIVE, "")]);
-    let (mut wire, factory, worker) = serve_low_priv_on(registry.clone());
+    let (mut wire, factory, worker) = serve_low_priv_on(None, registry.clone());
     let reset = |wire: &mut Wire| {
         write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
         wire.read(1)
@@ -451,11 +481,11 @@ fn test_change_user_auth_switch() {
 }
 
 /// Go `handleChangeUser` has no "Unknown auth plugin": a client without
-/// CLIENT_PLUGIN_AUTH names none and changes to a native account.
+/// ClientPluginAuth names none and changes to a native account.
 #[test]
 fn a_client_without_plugins_changes_its_user() {
     let accounts = vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "secret")];
-    let (mut wire, factory, worker) = serve_login(registry_from_user_rows(accounts), 0, &[]);
+    let (mut wire, factory, worker) = serve_login(None, registry_from_user_rows(accounts), 0, &[]);
     let auth = scramble(NATIVE, "secret", &wire.salt);
     write_packet(&mut wire.client, 0, &change_user_packet("user1", &auth, None));
     let answer = wire.read(1);
@@ -475,6 +505,7 @@ fn a_reset_restores_the_connection() {
     // The database, the plugin and one attribute.
     let fields = [b"first\0".as_slice(), NATIVE.as_bytes(), b"\0\x09\x04prog\x03abc"].concat();
     let (mut wire, factory, worker) = serve_login(
+        None,
         registry_from_user_rows(vec![account("low_priv", NATIVE, "")]),
         ClientConnectWithDB | ClientPluginAuth | ClientConnectAtts,
         &fields,
@@ -531,7 +562,7 @@ fn a_short_statement_packet_is_malformed() {
 fn the_logins_ok_is_constant() {
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
     let registry = registry_from_user_rows(vec![account("low_priv", NATIVE, "")]);
-    let (mut wire, _factory, worker) = start_login(registry, ClientPluginAuth, &plugin);
+    let (mut wire, _factory, worker) = start_login(None, registry, ClientPluginAuth, &plugin);
     assert_eq!(wire.read(2), [0, 0, 0, 2, 0, 0, 0]);
     quit(wire, worker);
 }
@@ -571,7 +602,7 @@ fn a_broken_change_of_user_keeps_the_connection() {
 fn a_login_cut_short_is_answered() {
     let plugin = [NATIVE.as_bytes(), &[0]].concat();
     let registry = registry_from_user_rows(vec![account("low_priv", "caching_sha2_password", "p")]);
-    let (mut wire, _factory, worker) = start_login(registry, ClientPluginAuth, &plugin);
+    let (mut wire, _factory, worker) = start_login(None, registry, ClientPluginAuth, &plugin);
     assert_eq!(wire.read(2)[0], 0xfe, "the switch to the account's plugin");
     wire.client.shutdown(std::net::Shutdown::Write).unwrap();
     assert_eq!(wire.read(3), b"\xff\x51\x04#HY000EOF");
@@ -620,3 +651,6 @@ fn a_dispatch_failure_logs_the_error_text_go_prints() {
     }
     restore.restore();
 }
+
+#[path = "conn_change_user_source/keyspace_tests.rs"]
+mod keyspace_tests;

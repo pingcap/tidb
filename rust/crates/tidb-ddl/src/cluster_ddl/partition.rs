@@ -644,7 +644,7 @@ pub(super) fn apply_add_partition_placement_and_label_rules(
     let mut ids = get_ids([info]);
     ids.extend(get_partition_ids_from_definitions(&adding));
     let bundles = alter_table_partition_bundles(txn, info, adding)?;
-    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    let mut label_rules = LabelRuleSteps::new();
     label_rules.alter_table_label_rule(&job.schema_name.to_string(), info, &ids)?;
     Ok((bundles, label_rules.steps))
 }
@@ -657,7 +657,7 @@ fn apply_drop_partition_label_and_placement_rules(
     part_names: &[String],
 ) -> Result<PartitionRules, DdlPlanError> {
     let schema = job.schema_name.to_string();
-    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    let mut label_rules = LabelRuleSteps::new();
     label_rules.drop_label_rules(&schema, info, part_names)?;
     label_rules.alter_table_label_rule(&schema, info, &get_ids([info]))?;
     let dropping = info
@@ -769,7 +769,7 @@ pub(super) fn on_add_table_partition(
                 if replica.read().available {
                     for definition in part_info.definitions.snapshot().iter() {
                         // Go: a failed cache update only logs.
-                        tidb_domain_infosync::tiflash_manager::update_tiflash_progress_cache(
+                        tidb_domain_infosync::info_syncer::update_tiflash_progress_cache(
                             definition.id,
                             1.0,
                         );
@@ -885,7 +885,7 @@ pub(super) fn rollback_like_drop_partition(
     partition.write().dropping_definitions = Default::default();
     let (mut physical_table_ids, part_names) = remove_partition_adding_definitions_from_table_info(&partition);
     let schema = active.job.schema_name.to_string();
-    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    let mut label_rules = LabelRuleSteps::new();
     label_rules
         .drop_label_rules(&schema, &info, &part_names)
         .and_then(|()| {
@@ -1224,6 +1224,7 @@ pub(super) fn on_truncate_table_partition(
                 args.write().affinity_groups_prepared = GoField::new(true);
                 active.job.fill_args(Some(args.clone()));
             }
+            let owned_ids = tidb_ddl_build::partition::get_ids([&info]);
             let (old_definitions, new_definitions) = {
                 let partition = partition.read();
                 let mut definitions = partition.definitions.snapshot();
@@ -1234,7 +1235,7 @@ pub(super) fn on_truncate_table_partition(
                 replaced
             };
             let mut bundles = Vec::new();
-            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+            let mut label_rules = LabelRuleSteps::new();
             if !new_definitions.is_empty() {
                 clear_truncate_partition_tiflash_status(
                     &info,
@@ -1248,11 +1249,12 @@ pub(super) fn on_truncate_table_partition(
                 bundles.extend(table_bundle(txn, &info)?);
                 bundles.extend(partition_bundles_for_dropped_definitions(txn, &info, &old_definitions)?);
                 let write = label_rules::update_truncate_partition_label_rules(
-                    &label_rules.codec,
                     label_rules.manager(),
+                    label_rules.codec(),
                     &schema.go_to_lower(),
                     &info,
-                    &new_definitions,
+                    &owned_ids,
+                    &new_definitions.iter().map(|p| (p.name.lowercase().to_owned(), p.id)).collect::<Vec<_>>(),
                 )
                 .map_err(|error| pd_step_error(Some("failed to get label rules from PD"), error))?;
                 label_rules.push(write, Some(LABEL_RULES_NOTIFY_ERROR))?;

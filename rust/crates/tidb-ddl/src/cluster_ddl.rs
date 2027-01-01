@@ -196,6 +196,14 @@ pub struct DdlJobSchemaState {
     /// `prepareTxn` tags with the job's SQL (`kv.ResourceGroupTagger`).
     /// `None` for a run without a transaction of its own.
     pub step_kv_context: Option<tidb_kv::StatementKvContextCell>,
+    /// The keyspace of the store the step runs on, whose name the step's
+    /// resource-group tags carry (design §6.1). `None` for a run without a
+    /// store of its own, which tags the process's configured keyspace.
+    pub keyspace: Option<std::sync::Arc<tidb_keyspace::KeyspaceContext>>,
+    /// The vardef values of the keyspace the DDL serves (design §6.3), which
+    /// the step reads; `None` for a DDL without a domain (the process
+    /// statics).
+    pub vardef: Option<std::sync::Arc<tidb_vardef::VardefSnapshot>>,
     /// Go `jobContext.infoCache`: the schema a step reads beside its job's
     /// own schemas, which it reads from meta (`jobCtx.metaMut`). `None` reads
     /// the whole schema from the snapshot.
@@ -216,6 +224,8 @@ impl DdlJobSchemaState {
             reorg: Vec::new(),
             worker,
             step_kv_context: None,
+            keyspace: None,
+            vardef: None,
             info_cache: None,
             step_panicked: Default::default(),
             step_started: std::time::Instant::now(),
@@ -349,10 +359,55 @@ fn pd_step_error(context: Option<&str>, error: String) -> DdlPlanError {
     ))
 }
 
+/// What a job step on a multi-keyspace node does with a PD write its action
+/// makes directly (TiFlash rules, TiFlash schema sync, affinity groups): set around the
+/// action by [`plan_persisted_ddl_job_step`] (design §10 phase 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepPdWrites {
+    /// A single-keyspace node: the write is made.
+    Allow,
+    /// The step can still be cancelled: the write refuses the step.
+    Refuse,
+    /// The step is past its cancel point: the write is skipped.
+    Skip,
+}
+
+tidb_goruntime::goroutine_local! {
+    static STEP_PD_WRITES: std::cell::Cell<StepPdWrites> = const { std::cell::Cell::new(StepPdWrites::Allow) };
+}
+
+/// The 1235 a multi-keyspace node answers for `feature`.
+fn multi_keyspace_refusal(feature: &str) -> DdlPlanError {
+    DdlPlanError::Source(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[
+        format!("{feature} on a multi-keyspace node").into(),
+    ]))
+}
+
+/// Whether `error` is a step's [`multi_keyspace_refusal`].
+fn is_multi_keyspace_refusal(error: &DdlPlanError) -> bool {
+    error.equal(&tidb_plannererrors::ERR_NOT_SUPPORTED_YET) && error.to_string().ends_with("on a multi-keyspace node'")
+}
+
+/// Gate for a PD write a job step's action makes itself: `Ok(true)` to
+/// make it, `Ok(false)` to skip it, or the step's refusal.
+pub(crate) fn step_pd_write(feature: &str) -> Result<bool, DdlPlanError> {
+    match STEP_PD_WRITES.with(std::cell::Cell::get) {
+        StepPdWrites::Allow => Ok(true),
+        StepPdWrites::Skip => {
+            tidb_ddl_logutil::ddl_logger().warn(
+                "multi-keyspace node skips a DDL step's PD writes",
+                &[tidb_log::Field::new("feature", tidb_log::Value::Str(feature.to_owned()))],
+            );
+            Ok(false)
+        }
+        StepPdWrites::Refuse => Err(multi_keyspace_refusal(feature)),
+    }
+}
+
 /// Go `infosync.ConfigureTiFlashPDForTable` in a job step; a PD refusal is
 /// the step's error.
 pub(crate) fn configure_tiflash_pd_for_table(id: i64, count: u64, labels: &[String]) -> Result<(), DdlPlanError> {
-    tidb_domain_infosync::tiflash_manager::configure_tiflash_pd_for_table(id, count, labels)
+    tidb_domain_infosync::info_syncer::configure_tiflash_pd_for_table(id, count, labels)
         .map_err(|error| pd_step_error(None, error))
 }
 
@@ -365,7 +420,7 @@ pub(crate) fn configure_tiflash_pd_for_partitions(
     table_id: i64,
 ) -> Result<(), DdlPlanError> {
     let ids: Vec<i64> = definitions.iter().map(|definition| definition.id).collect();
-    tidb_domain_infosync::tiflash_manager::configure_tiflash_pd_for_partitions(accel, &ids, count, labels, table_id)
+    tidb_domain_infosync::info_syncer::configure_tiflash_pd_for_partitions(accel, &ids, count, labels, table_id)
         .map_err(|error| pd_step_error(None, error))
 }
 
@@ -482,11 +537,20 @@ pub enum ResourceGroupUpdate {
 }
 
 impl ResourceGroupUpdate {
+    /// The group the write names.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Add(group) | Self::Modify(group) => &group.name,
+            Self::Delete(name) => name,
+        }
+    }
+
     /// Makes the write; the error is the job's.
     pub fn apply(&self) -> Result<(), String> {
         match self {
             Self::Add(group) => {
-                let added = tidb_domain_infosync::resource_manager_client::add_resource_group((**group).clone());
+                let added = tidb_domain_infosync::info_syncer::add_resource_group((**group).clone());
                 if let Err(error) = &added {
                     tidb_ddl_logutil::ddl_logger().warn(
                         "create resource group failed",
@@ -505,12 +569,12 @@ impl ResourceGroupUpdate {
                     added => added,
                 }
             }
-            Self::Modify(group) => tidb_domain_infosync::resource_manager_client::modify_resource_group((**group).clone())
+            Self::Modify(group) => tidb_domain_infosync::info_syncer::modify_resource_group((**group).clone())
                 .inspect_err(|error| {
                     tidb_ddl_logutil::ddl_logger()
                         .warn("update resource group failed", &[tidb_logutil::zap_error(error)]);
                 }),
-            Self::Delete(name) => tidb_domain_infosync::resource_manager_client::delete_resource_group(name),
+            Self::Delete(name) => tidb_domain_infosync::info_syncer::delete_resource_group(name),
         }
     }
 }
@@ -621,23 +685,23 @@ pub struct LabelRuleStep {
     pub error_context: Option<&'static str>,
 }
 
-/// The label-rule writes of one job step, staged over the node's manager so
-/// the step's later reads see its earlier writes, as Go's step, which writes
-/// PD call by call, does.
+/// The label-rule writes of one job step, staged over its keyspace's manager
+/// so the step's later reads see its earlier writes, as Go's step, which
+/// writes PD call by call, does.
 pub(crate) struct LabelRuleSteps {
-    /// Go `jobCtx.store.GetCodec()`.
-    codec: tikv_client::request::Keyspace,
     staged: tidb_domain_infosync::label_manager::StagedLabelRules,
+    /// The job's DDL's info syncer (design §6.2), whose codec is Go's
+    /// `jobCtx.store.GetCodec()`.
+    info_syncer: std::sync::Arc<tidb_domain_infosync::info_syncer::InfoSyncer>,
     steps: Vec<LabelRuleStep>,
 }
 
 impl LabelRuleSteps {
-    fn new(codec: &tikv_client::request::Keyspace) -> Self {
+    fn new() -> Self {
+        let info_syncer = tidb_domain_infosync::info_syncer::get();
         Self {
-            codec: codec.clone(),
-            staged: tidb_domain_infosync::label_manager::StagedLabelRules::new(
-                tidb_domain_infosync::label_manager::label_rule_manager(),
-            ),
+            staged: tidb_domain_infosync::label_manager::StagedLabelRules::new(info_syncer.label_rule_manager()),
+            info_syncer,
             steps: Vec::new(),
         }
     }
@@ -645,6 +709,12 @@ impl LabelRuleSteps {
     /// The rules as the step sees them.
     fn manager(&self) -> &dyn tidb_domain_infosync::label_manager::LabelRuleManager {
         &self.staged
+    }
+
+    /// Go `jobCtx.store.GetCodec()`: the keyspace the rule IDs and ranges
+    /// carry.
+    fn codec(&self) -> &dyn tidb_ddl_label::LabelCodec {
+        self.info_syncer.label_codec()
     }
 
     fn push(
@@ -665,7 +735,7 @@ impl LabelRuleSteps {
     /// Go `dropLabelRules`, with the context both its callers wrap it in.
     fn drop_label_rules(&mut self, schema: &str, table: &TableInfo, part_names: &[String]) -> Result<(), DdlPlanError> {
         let write = label_rules::drop_label_rules(
-            &self.codec,
+            self.codec(),
             &schema.go_to_lower(),
             table.name.lowercase(),
             part_names,
@@ -677,10 +747,10 @@ impl LabelRuleSteps {
     /// `ids`.
     fn alter_table_label_rule(&mut self, schema: &str, table: &TableInfo, ids: &[i64]) -> Result<(), DdlPlanError> {
         let write = label_rules::alter_table_label_rule(
-            &self.codec,
             self.manager(),
+            self.codec(),
             &schema.go_to_lower(),
-            table.name.lowercase(),
+            table,
             ids,
         )
         .map_err(|error| pd_step_error(None, error))?;

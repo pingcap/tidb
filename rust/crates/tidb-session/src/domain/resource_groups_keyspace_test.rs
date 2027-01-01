@@ -108,7 +108,7 @@ fn test_resource_groups_controller_keyspace() {
             .unwrap();
         let store = TikvStore::new(Arc::clone(&runtime), inner);
         let controller =
-            init_resource_groups_controller(&store, 1, Arc::new(PolicyProvider::default()))
+            start_resource_groups_controller_over(&store, 1, Arc::new(PolicyProvider::default()))
                 .unwrap();
         let version = controller.get_ru_version();
         stop_resource_groups_controller(&store, &controller);
@@ -116,6 +116,9 @@ fn test_resource_groups_controller_keyspace() {
         assert_eq!(version, expected_version, "keyspace {name}");
     }
 }
+
+#[path = "resource_groups_keyspace_test_multi_keyspace.rs"]
+mod multi_keyspace;
 
 /// A statement's runaway settings come from the controller's cache when the
 /// group is cached (Go `GetResourceGroup`'s first branch) and are the ones
@@ -158,7 +161,7 @@ fn runaway_settings_read_the_cached_group_in_place() {
             ))
             .unwrap();
     }
-    let controller = init_resource_groups_controller(&store, 1, provider).unwrap();
+    let controller = start_resource_groups_controller_over(&store, 1, provider).unwrap();
     let groups = RunawayResourceGroups { store: store.clone(), controller: Arc::clone(&controller) };
     let through_lookup =
         |name: &str| groups.get_resource_group(name).map(|group| group.map(|group| group.runaway_settings.clone()));

@@ -27,7 +27,7 @@ use tidb_goruntime::sync::Mutex;
 
 use tidb_ddl::ddl_delete_range::{load_delete_ranges, load_done_delete_ranges, DelRangeTask};
 use tidb_ddl::embedded_store::MockOptions;
-use tidb_domain_infosync::{label_manager, placement_manager, tiflash_manager};
+use tidb_domain_infosync::{info_syncer, tiflash_manager};
 use tidb_gocontext::Context;
 use tidb_kv::driver::gc::{AdvanceTxnSafePointResult, GcState};
 use tidb_kv::driver::tikv_store::TikvStore;
@@ -2332,7 +2332,7 @@ fn put_rule_bundles(table_ids: &[i64]) {
             bundle
         })
         .collect();
-    placement_manager::put_rule_bundles(&bundles).unwrap();
+    info_syncer::put_rule_bundles(&bundles).unwrap();
     for &id in table_ids {
         assert!(has_rule_bundle(id));
     }
@@ -2340,7 +2340,7 @@ fn put_rule_bundles(table_ids: &[i64]) {
 
 /// Go `!infosync.GetRuleBundle(ctx, placement.GroupID(id)).IsEmpty()`.
 fn has_rule_bundle(table_id: i64) -> bool {
-    !placement_manager::get_rule_bundle(&tidb_placement::group_id(table_id))
+    !info_syncer::get_rule_bundle(&tidb_placement::group_id(table_id))
         .unwrap()
         .is_empty()
 }
@@ -2379,6 +2379,23 @@ fn test_gc_placement_rules() {
     assert!(has_rule_bundle(10));
 }
 
+/// A dropped table's delete-range task whose label-rule delete fails (a
+/// rule the PD journal cutover held back) stays pending, and completes once
+/// the delete goes through.
+#[test]
+fn a_failed_label_rule_delete_keeps_its_delete_range_task() {
+    let s = create_gc_worker_suite();
+    let _history = mock_delete_range_history_jobs();
+    s.insert_delete_ranges(&[(1, 2, "31", "32", 10)]);
+    let concurrency = GcConcurrency { v: 1, is_auto: false };
+    let hold = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/gcworker/holdLabelDelete", "return(1)");
+    s.job().delete_ranges(&gc_context(), 20, concurrency).unwrap();
+    assert_eq!(s.load_delete_ranges(false, 20).len(), 1, "the task stays pending");
+    drop(hold);
+    s.job().delete_ranges(&gc_context(), 20, concurrency).unwrap();
+    assert!(s.load_delete_ranges(false, 20).is_empty());
+}
+
 #[test]
 fn test_gc_label_rules() {
     let s = create_gc_worker_suite();
@@ -2392,7 +2409,7 @@ fn test_gc_label_rules() {
 fn the_label_rules_of_a_dropped_materialized_view_are_deleted() {
     use tidb_model::ActionType;
     let s = create_gc_worker_suite();
-    let manager = label_manager::label_rule_manager();
+    let manager = info_syncer::label_rule_manager();
     for (job_id, (action, deletes)) in (9001..).zip([
         (ActionType::ACTION_DROP_TABLE, true),
         (ActionType::ACTION_DROP_MATERIALIZED_VIEW, true),
@@ -2549,7 +2566,7 @@ fn test_gc_placement_rules_for_materialized_view_out_of_place_cutover() {
     let s = create_gc_worker_suite();
     for (name, history_job, retired, preserved) in cases {
         let tiflash = Arc::new(tiflash_manager::MockTiFlash::new());
-        tiflash_manager::set_mock_tiflash(Arc::clone(&tiflash));
+        info_syncer::set_mock_tiflash(Arc::clone(&tiflash));
         let _history = tidb_failpoint::enable_for_test(
             "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
             &format!("return({history_job:?})"),

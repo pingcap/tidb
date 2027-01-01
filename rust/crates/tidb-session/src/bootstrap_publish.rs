@@ -78,8 +78,17 @@ pub fn publish_bootstrap<S: StoreClient>(
     opener: &TikvStorage<S>,
     timeout: Duration,
 ) -> Result<BootstrapSplits, String> {
+    publish_bootstrap_for_keyspace(opener, timeout, &tidb_vardef::snapshot::process())
+}
+
+/// Embedded bootstrap with the same setting ownership as the serving domain.
+pub(crate) fn publish_bootstrap_for_keyspace<S: StoreClient>(
+    opener: &TikvStorage<S>,
+    timeout: Duration,
+    vardef: &tidb_vardef::VardefSnapshot,
+) -> Result<BootstrapSplits, String> {
     let mut splits = init_system_tables(opener)?;
-    crate::mysql_bootstrap::init_tidb_schema_cache_size(opener)?;
+    crate::mysql_bootstrap::init_tidb_schema_cache_size(opener, vardef)?;
     crate::upgrade_run::init_mdl_for_bootstrap(opener, tidb_ddl::StartMode::Bootstrap)?;
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout)?;
     let domain = pool.store_domain().ok_or_else(|| "the bootstrap pool has no domain".to_owned())?;
@@ -261,12 +270,12 @@ mod tests {
         };
         let default = tidb_vardef::defaults::DEF_TIDB_SCHEMA_CACHE_SIZE as u64;
         assert_eq!(stored(None), None);
-        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener).unwrap();
+        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, &tidb_vardef::snapshot::process()).unwrap();
         assert_eq!(stored(None), Some(default));
         assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), default);
 
         stored(Some(0));
-        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener).unwrap();
+        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, &tidb_vardef::snapshot::process()).unwrap();
         assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), 0);
         tidb_vardef::SCHEMA_CACHE_SIZE.store(default, Ordering::Release);
     }

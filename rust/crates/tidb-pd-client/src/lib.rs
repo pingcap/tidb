@@ -13,10 +13,9 @@ pub mod rm_client;
 mod security;
 
 pub use etcd::{
-    EtcdClient, EtcdCreateOrGet, EtcdError, EtcdKeyValue, EtcdWatchEvent,
-    WatchChan, WatchOptions, WatchResponse, EtcdWatchStats, EtcdWatcher, ETCD_PUT_PATH,
+    EtcdClient, EtcdCreateOrGet, EtcdError, EtcdKeyValue, EtcdLeaseSession, EtcdWatchEvent,
+    IoRuntime, WatchChan, WatchOptions, WatchResponse, EtcdWatchStats, EtcdWatcher, ETCD_PUT_PATH,
     ETCD_RANGE_PATH, ETCD_WATCH_PATH, KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT,
-    KEY_OP_RETRY_INTERVAL,
-    PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY,
+    KEY_OP_RETRY_INTERVAL, PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY,
 };
 pub use security::{secure_endpoint, ClusterSecurity, TlsConfigError};

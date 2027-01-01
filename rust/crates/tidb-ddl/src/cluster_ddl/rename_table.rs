@@ -284,7 +284,7 @@ pub(super) fn on_rename_table(
 
     let mut info = get_table_info_and_cancel_fault_job(txn, args.old_schema_id, active)?;
     let old_table_name = info.name.clone();
-    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    let mut label_rules = LabelRuleSteps::new();
     check_and_rename_tables(txn, active, &mut info, &args, &mut label_rules)?;
     let table_id = info.id;
     let mut fkh = ForeignKeyHelper::default();
@@ -315,7 +315,7 @@ pub(super) fn on_rename_tables(
         return finish_job_rename_tables(txn, active, &infos);
     }
 
-    let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+    let mut label_rules = LabelRuleSteps::new();
     let mut renamed: Vec<RenamedTable> = Vec::new();
     for rename in infos {
         let args = rename.read();
@@ -408,9 +408,10 @@ fn check_and_rename_tables(
     }
 
     let old_rules = label_rules::get_old_label_rules(
-        &label_rules.codec,
         label_rules.manager(),
+        label_rules.codec(),
         info,
+        &tidb_ddl_build::partition::get_ids([&*info]),
         args.old_schema_name.lowercase(),
         info.name.lowercase(),
     )
@@ -441,11 +442,11 @@ fn check_and_rename_tables(
     label_rules
         .push(
             label_rules::update_label_rules(
-                &label_rules.codec,
+                label_rules.codec(),
                 new_database.name.lowercase(),
                 info,
                 &old_rules,
-                old_rules.old_rule_ids(),
+                &old_rules.old_rule_ids(),
                 info.id,
             ),
             Some("failed to update the label rule to PD"),
@@ -465,7 +466,9 @@ fn adjust_foreign_key_child_table_info_after_rename_table(
     old_table_name: &CiString,
     new_schema_id: i64,
 ) -> Result<(), DdlPlanError> {
-    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
+    // A rename into another database changes the reference too, whatever the
+    // table's name (f9b84cb9289).
+    if !tidb_vardef::snapshot::current().enable_foreign_key().load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
     let new_database = catalog
@@ -492,7 +495,7 @@ fn adjust_foreign_key_child_table_info_after_rename_tables(
     fkh: &mut ForeignKeyHelper,
     renamed: &[RenamedTable],
 ) -> Result<(), DdlPlanError> {
-    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
+    if !tidb_vardef::snapshot::current().enable_foreign_key().load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
     // The infoschema's referred-FK map describes table names before the

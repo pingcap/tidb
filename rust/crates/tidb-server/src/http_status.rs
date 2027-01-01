@@ -255,7 +255,14 @@ pub(crate) fn start_status_server_and_rpc_server(
                     );
                 }
                 // Go `setupAutoIDService`'s `pb.RegisterAutoIDAllocServer`.
-                if let Some(service) = routes.auto_id.clone() {
+                if tidb_keyspace::is_multi_keyspace_mode() {
+                    grpc = grpc.add_service(
+                        tikv_client::proto::autoid::auto_id_alloc_server::AutoIdAllocServer::new(
+                            tidb_autoid_service::keyspaces::KeyspacesGrpcService,
+                        )
+                        .max_encoding_message_size(max_send),
+                    );
+                } else if let Some(service) = routes.auto_id.clone() {
                     grpc = grpc.add_service(
                         tikv_client::proto::autoid::auto_id_alloc_server::AutoIdAllocServer::new(
                             tidb_autoid_service::GrpcService(service),
@@ -1025,7 +1032,7 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
     let address = config.advertise_address.clone();
     let status_port = config.status.status_port;
     let local_addr = tidb_go_net::join_host_port(&address, status_port as u64);
-    let storage = match tidb_planner_extstore::get_global_ext_storage() {
+    let storage = match tidb_planner_extstore::keyspaces::storage_for_download(&file.file_path) {
         Ok(storage) => storage,
         Err(error) => return write_error(error),
     };
@@ -1641,8 +1648,9 @@ mod tests {
         let mut lines = body.lines();
         let first = lines.next().unwrap();
         assert!(first.starts_with(&format!("{pc:#x} ")), "{body}");
-        // Without debug info the name is the symbol table's nearest entry.
-        assert!(first.contains("tidb_server"), "{body}");
+        // The function itself: its debug-info name, or without debug info
+        // the symbol table's path.
+        assert!(first.contains("debug_pprof_symbol_response"), "{body}");
         assert_eq!(lines.next(), Some("num_symbols: 1"));
         let posted = read("POST", "/debug/pprof/symbol", &format!("{pc:#x}"));
         assert!(posted.starts_with(&format!("{pc:#x} ")), "{posted}");
@@ -1782,7 +1790,10 @@ mod tests {
         let mut session = tidb_session::Session::new();
         session.set_server_info_syncer(syncer);
         session.set_cluster_diagnostics_client(Arc::new(
-            tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&Default::default())
+            tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
+                &Default::default(),
+                tidb_kv::driver::tikv_store::process_io_runtime().unwrap(),
+            )
                 .unwrap(),
         ));
         let rows = |session: &mut tidb_session::Session, sql: &str| -> Vec<Vec<String>> {
@@ -2132,6 +2143,8 @@ fn flash_replica_summary_response(query: &str, routes: &StatusRoutes) -> (u16, &
     // Go `FlashReplicaSummary`, in its field order.
     let body = format!(
         "{{\"keyspace\":{},\"keyspace_id\":{},\"tidb_columnar_storage_enabled\":\"{}\",\"columnar_store_type\":{},\"can_disable\":{},\"table_count\":{table_count},\"reloaded\":{do_reload}}}",
+        // Process-level: the status port serves the configured keyspace's
+        // domain only (multi-keyspace design §6.9).
         serde_json::Value::from(tidb_keyspace::get_keyspace_name_by_settings()),
         // The store codec's keyspace: `NulSpaceID` on a classic store.
         tikv_client::request::NULL_KEYSPACE_ID,
@@ -2678,6 +2691,9 @@ mod schema_route_tests {
     /// configured ones into the global config, which the answer shows.
     #[test]
     fn the_labels_route_merges_posted_labels_into_the_config() {
+        if tidb_intest::isolate_process_globals() {
+            return;
+        }
         let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
         config.labels = std::collections::HashMap::from([("host".to_owned(), "h1".to_owned())]);
         tidb_config::config_tree::config::store_global_config(config);
@@ -3243,6 +3259,9 @@ mod schema_route_tests {
     /// Go's `serveError` does.
     #[test]
     fn debug_pprof_profile_serves_a_gzipped_cpu_profile() {
+        if tidb_intest::isolate_process_globals() {
+            return;
+        }
         use prost::Message as _;
         use std::io::Read as _;
         tidb_cpuprofile::start_cpu_profiler().unwrap();
@@ -3309,6 +3328,9 @@ mod schema_route_tests {
     /// timestamped `tidb_debug` name.
     #[test]
     fn debug_zip_serves_the_profile_config_and_version() {
+        if tidb_intest::isolate_process_globals() {
+            return;
+        }
         use std::io::Read as _;
         tidb_cpuprofile::start_cpu_profiler().unwrap();
         let (code, header, body) = routed("/debug/zip?seconds=1", &StatusRoutes::default());

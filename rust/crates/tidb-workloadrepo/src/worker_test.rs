@@ -93,7 +93,7 @@ impl Suite {
             Arc::new(OwnerManager::new(Context::background(), Arc::clone(&store), prompt, id, key)) as Arc<dyn Manager>
         };
         let dom = self.dom.factory();
-        let worker = Worker::new(Some(client), Box::new(new_owner), dom.advanced_sys_session_pool(), workload_tables());
+        let worker = Worker::new(Some(client), Box::new(new_owner), dom, workload_tables());
         if !test_worker {
             init(dom, &worker);
         }

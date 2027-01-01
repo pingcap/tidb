@@ -488,7 +488,7 @@ pub fn pending_tiflash_table_count(catalog: &SessionExtendedInfoSchema) -> u32 {
 /// Go `checkSchemaReadOnlyCompatibility` (bf712cf67f6): every TiDB in the
 /// cluster advertises `SchemaReadOnly`, so none of them drops the flag.
 pub(crate) fn check_schema_read_only_compatibility() -> Result<(), DdlPlanError> {
-    let servers = tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()
+    let servers = tidb_domain_infosync::info_syncer::get_all_server_info()
         .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))?;
     if servers.is_empty() {
         return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
@@ -867,8 +867,8 @@ pub(super) fn on_drop_schema(
         SchemaState::PUBLIC => {
             // public -> write only
             let tables = job_schema_tables(txn, active.job.schema_id)?;
-            let rule_ids = label_rules::label_rule_ids_of_tables(txn.keyspace(), &active.job.schema_name.to_string(), &tables);
-            let mut label_rules = LabelRuleSteps::new(txn.keyspace());
+            let rule_ids = label_rules::drop_schema_label_rule_ids(txn.keyspace(), &active.job.schema_name.to_string(), &tables);
+            let mut label_rules = LabelRuleSteps::new();
             let mut rule_ids = existing_label_rule_ids(label_rules.manager(), &rule_ids)
                 .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
             db_info.state = SchemaState::WRITE_ONLY;
@@ -1071,4 +1071,57 @@ pub(super) fn check_schema_exist_and_cancel_not_exist_job(
             tidb_infoschema::infoschema_errors::ERR_DATABASE_DROP_EXISTS.gen_with_stack_by_args(&["".into()]),
         )
     })
+}
+
+#[cfg(test)]
+mod keyspace_member_tests {
+    use std::sync::Arc;
+
+    use tidb_domain_infosync::info_syncer::{enter, InfoSyncer};
+    use tidb_domain_serverinfo::serverinfo::ServerInfo;
+    use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, Syncer};
+
+    use super::check_schema_read_only_compatibility;
+
+    fn member(id: &str, schema_read_only: bool) -> ServerInfo {
+        let mut info = ServerInfo::default();
+        id.clone_into(&mut info.static_info.id);
+        info.static_info.schema_read_only = schema_read_only;
+        info
+    }
+
+    /// One keyspace's info syncer, over a server-info syncer whose members
+    /// are `members` (this node first).
+    fn keyspace(members: Vec<ServerInfo>) -> Arc<InfoSyncer> {
+        let syncer = Syncer::with_static_members(members[0].clone(), members);
+        let info_syncer = Arc::new(InfoSyncer::default());
+        info_syncer.init_server_info_syncer(Some(Arc::new(syncer)));
+        info_syncer
+    }
+
+    /// A mixed fleet: this node serves keyspaces A (the process's) and B,
+    /// and an older TiDB without read-only support serves only B. B's
+    /// ALTER DATABASE READ ONLY (its submission and its job step both enter
+    /// B's info syncer) must see that member; A's must not.
+    #[test]
+    fn schema_read_only_checks_the_statement_keyspaces_members() {
+        let a = keyspace(vec![member("node", true)]);
+        let b = keyspace(vec![member("node", true), member("b-only-old", false)]);
+        set_global_syncer(a.server_info_syncer());
+        let in_a = {
+            let _entered = enter(Arc::clone(&a));
+            check_schema_read_only_compatibility()
+        };
+        let in_b = {
+            let _entered = enter(Arc::clone(&b));
+            check_schema_read_only_compatibility()
+        };
+        set_global_syncer(None);
+        in_a.expect("every member of A supports read-only mode");
+        let error = in_b.expect_err("B's older member does not support read-only mode");
+        assert!(
+            format!("{error:?}").contains("do not support database read-only"),
+            "{error:?}"
+        );
+    }
 }

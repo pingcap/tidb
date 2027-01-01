@@ -101,7 +101,9 @@ pub mod shutdown_signal;
 pub mod signal_exit;
 pub(crate) use tidb_session::domain::session_api;
 mod cluster_boot;
-pub use cluster_boot::{realtikv_test_stack};
+mod keyspace_registry;
+mod keyspace_runtime;
+pub use cluster_boot::realtikv_test_stack;
 pub use cluster_stack::ClusterStack;
 mod session_node;
 mod unistore_run;
@@ -113,6 +115,7 @@ mod domain_test_support;
 mod production_replay;
 mod set_global_vars;
 mod sql_node;
+mod tenant_metrics;
 mod stat;
 mod status_transport;
 mod user_connections;
@@ -167,6 +170,9 @@ pub use sql_node::{
 pub fn run_configured_node(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     tidb_traceevent::register_with_client_go();
     crate::install_process_globals(&config);
+    // Before the logger is built: a multi-keyspace node labels log records by
+    // tenant instead of with the configured keyspace (design §6.1).
+    tidb_keyspace::set_multi_keyspace_mode(crate::keyspace_registry::MultiKeyspaceDev::for_node(&config).is_some());
     setup_log()?;
     setup_extensions()?;
     // Go `main`: the RU formulas compile once, after standby activation and
@@ -216,7 +222,7 @@ fn setup_extensions() -> Result<(), RunConfiguredNodeError> {
 /// `--log-file` and `--log-slow-query` overrides (`overrideConfig`).
 fn setup_log() -> Result<(), RunConfiguredNodeError> {
     let log = tidb_config::config_tree::config::get_global_config().log.to_log_config();
-    let core_fields = Vec::from_iter(tidb_keyspace::keyspace_name_log_field());
+    let core_fields = if tidb_keyspace::is_multi_keyspace_mode() { Vec::new() } else { Vec::from_iter(tidb_keyspace::keyspace_name_log_field()) };
     tidb_logutil::init_logger_with_core_fields(&log, &core_fields).map_err(RunConfiguredNodeError::Log)
 }
 
@@ -427,6 +433,8 @@ fn start_system_time_monitor() {
 /// start timestamp under the running version/hash (`conn.go`'s
 /// `addConnMetrics` counterpart in `server.go:507`).
 fn install_server_boot_gauges() {
+    // The scheduler's CPU by tenant (not in Go).
+    tenant_metrics::register();
     let parallelism = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
@@ -552,6 +560,9 @@ mod setup_log_tests {
     /// over `log.file.filename`, `log.level` and `log.slow-query-file`.
     #[test]
     fn log_flags_override_the_config_file() {
+        if tidb_intest::isolate_process_globals() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch("flags");
         let from_config = dir.join("from-config.log");
@@ -597,6 +608,9 @@ mod setup_log_tests {
     /// Without the flags, the config file names the log file and level.
     #[test]
     fn config_file_names_the_log_file_and_level() {
+        if tidb_intest::isolate_process_globals() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch("config");
         let from_config = dir.join("from-config.log");

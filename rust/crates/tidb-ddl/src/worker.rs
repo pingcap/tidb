@@ -1469,6 +1469,17 @@ where
             .owner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&owner));
+        // The PD journal cutover checks a label rule's ranges against the
+        // catalog's tables, read from a fresh snapshot.
+        let journal_catalog: tidb_ddl_pdjournal::owner::CatalogTables = {
+            let opener = Arc::clone(&opener);
+            Arc::new(move |db: &str| {
+                let txn = opener.begin().map_err(|error| error.to_string())?;
+                let mut snapshot = tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot::new(txn.snapshot());
+                crate::real_tikv_ddl::pd_baseline::catalog_tables(&mut snapshot, db)
+            })
+        };
+        owner.set_listener(tidb_ddl_pdjournal::owner::with_scheduler(opener.clone(), { let pool = Arc::clone(&scheduler.session_pool); Arc::new(move || pool.info_syncer()) }, journal_catalog, &owner, scheduler.clone()));
         crate::real_tikv_ddl::add_index_reorg::dist::register_backfill_task(Arc::new(
             crate::real_tikv_ddl::add_index_reorg::dist::BackfillDdl {
                 opener:opener.clone(),timeout,etcd:notifier.clone(),
@@ -1481,7 +1492,9 @@ where
                 }}),
             }
         ));
-        tidb_variable::domain_slots::set_ddl_switch(ddl_switch(&owner, Arc::clone(&server_info)));
+        if !tidb_keyspace::is_multi_keyspace_mode() {
+            tidb_variable::domain_slots::set_ddl_switch(ddl_switch(&owner, Arc::clone(&server_info)));
+        }
         Self {
             auto_ids: None,
             opener,
@@ -1567,7 +1580,6 @@ where
             tidb_ddl_logutil::ddl_logger().warn("start DDL init state syncer failed", &[zap_error(&error)]);
             error
         })?;
-        self.owner.set_listener(Arc::clone(&self.scheduler) as Arc<dyn tidb_owner::Listener>);
         if let Some(etcd) = self.notifier.as_ref().filter(|_| tidb_config::config_tree::config::table_lock_enabled()) {
             let cleaner =
                 dead_table_lock_cleaner(&self.scheduler, self.submitter.clone(), Arc::clone(&self.schema_sync.catalog));
@@ -1967,6 +1979,8 @@ mod worker_pool_tests {
 
 #[cfg(test)]
 mod schema_sync_tests {
+    mod pd_journal_owner;
+
     use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
 
@@ -2149,6 +2163,10 @@ mod schema_sync_tests {
         #[derive(Debug, Default)]
         struct Asked(AtomicBool);
         impl tidb_ddl_build::session_pool::DdlSessionPool for Asked {
+            fn keyspace_id(&self) -> u32 {
+                u32::MAX
+            }
+
             fn sess_pool(&self) -> Option<Arc<tidb_ddl_session::DynPool>> {
                 self.0.store(true, Ordering::SeqCst);
                 None

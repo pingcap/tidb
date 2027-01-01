@@ -16,18 +16,87 @@
 //!
 //! This owner keeps the synchronized process-global set, minimum selection,
 //! timestamp conversion, and long-running diagnostic side effect together.
+//!
+//! Go keeps one process-wide set: a node serves one keyspace. Here each set
+//! is one keyspace's ([`PerKeyspace`]), keyed by the keyspace ID of the store
+//! the transaction reads, so a node serving several keyspaces reports each
+//! keyspace's min-start-ts from that keyspace's transactions only
+//! (`rust/docs/design/2026-11-24-multi-keyspace-server.md`, §6.5).
 
-use std::collections::BTreeSet;
-use std::sync::LazyLock;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock};
+use arc_swap::ArcSwap;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// Duration after which an internal transaction is considered long-running.
 pub const TIME_TO_PRINT_LONG_INTERNAL_TXN: Duration = Duration::from_secs(5 * 60);
 
-/// Process-global inner-transaction timestamp registry.
-pub static GLOBAL_INNER_TXN_START_TS: LazyLock<InnerTxnStartTsBox> =
-    LazyLock::new(InnerTxnStartTsBox::new);
+/// Process-global inner-transaction timestamp registry, one set per
+/// keyspace ID.
+pub static GLOBAL_INNER_TXN_START_TS: LazyLock<PerKeyspace<InnerTxnStartTsBox>> =
+    LazyLock::new(PerKeyspace::default);
+
+/// One `T` per keyspace ID (the store's codec keyspace ID, `u32::MAX` for an
+/// API-V1 store), and one [`Self::shared`] by every keyspace. An entry lives
+/// as long as the process: a keyspace's is tiny and may be opened again. Every
+/// transaction reads one, so that takes no lock; a new entry copies the map.
+#[derive(Debug)]
+pub struct PerKeyspace<T> {
+    entries: ArcSwap<HashMap<u32, Arc<T>>>,
+    shared: Arc<T>,
+}
+
+impl<T: Default> Default for PerKeyspace<T> {
+    fn default() -> Self {
+        Self {
+            entries: ArcSwap::default(),
+            shared: Arc::default(),
+        }
+    }
+}
+
+impl<T: Default> PerKeyspace<T> {
+    /// The entry every keyspace reads beside its own, for a holder that
+    /// cannot name its store's keyspace: it holds back every keyspace, as a
+    /// node serving one keyspace does.
+    #[must_use]
+    pub fn shared(&self) -> Arc<T> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Keyspace `keyspace_id`'s entry, created on first use.
+    #[must_use]
+    pub fn of(&self, keyspace_id: u32) -> Arc<T> {
+        if let Some(entry) = self.entries.load().get(&keyspace_id) {
+            return Arc::clone(entry);
+        }
+        let new = Arc::default();
+        self.entries.rcu(|entries| {
+            let mut next = HashMap::clone(entries);
+            next.entry(keyspace_id).or_insert_with(|| Arc::clone(&new));
+            next
+        });
+        // Another caller's, if it came first.
+        Arc::clone(&self.entries.load()[&keyspace_id])
+    }
+
+    /// Keyspace `keyspace_id`'s entry, or the shared one for a holder that
+    /// names no keyspace.
+    #[must_use]
+    pub fn of_or_shared(&self, keyspace_id: Option<u32>) -> Arc<T> {
+        keyspace_id.map_or_else(|| self.shared(), |keyspace_id| self.of(keyspace_id))
+    }
+
+    /// Every keyspace's entry and the shared one, for a check across
+    /// keyspaces.
+    #[must_use]
+    pub fn all(&self) -> Vec<Arc<T>> {
+        let mut all: Vec<_> = self.entries.load().values().cloned().collect();
+        all.push(self.shared());
+        all
+    }
+}
 
 /// Synchronized set of inner-transaction start timestamps.
 ///
@@ -113,13 +182,14 @@ struct StartTsShard(Mutex<Vec<(u64, usize)>>);
 /// the report merges the shards (Go reads each session's start time).
 #[derive(Debug, Default)]
 pub struct ActiveStartTs {
-    shards: [StartTsShard; START_TS_SHARDS],
+    // Each guard keeps only its own keyspace's shard alive, even after a thread switch.
+    shards: [Arc<StartTsShard>; START_TS_SHARDS],
 }
 
 /// Removes a timestamp only when its last actual owner retires.
 #[derive(Debug)]
 pub struct StartTsGuard {
-    shard: &'static StartTsShard,
+    shard: Arc<StartTsShard>,
     start_ts: u64,
 }
 
@@ -134,7 +204,7 @@ fn start_ts_shard_index() -> usize {
 impl ActiveStartTs {
     /// Pins an actual transaction or cursor snapshot until the returned guard drops.
     #[must_use]
-    pub fn hold(&'static self, start_ts: u64) -> StartTsGuard {
+    pub fn hold(&self, start_ts: u64) -> StartTsGuard {
         let shard = &self.shards[start_ts_shard_index()];
         if start_ts != 0 && start_ts != u64::MAX {
             let mut held = shard.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,7 +213,7 @@ impl ActiveStartTs {
                 None => held.push((start_ts, 1)),
             }
         }
-        StartTsGuard { shard, start_ts }
+        StartTsGuard { shard: Arc::clone(shard), start_ts }
     }
 
     /// Snapshot before requesting the current PD version, as in ReportMinStartTS.
@@ -177,8 +247,27 @@ impl Drop for StartTsGuard {
     }
 }
 
-/// Shared by real storage transactions and cursors that outlive their transaction.
-pub static ACTIVE_START_TS: LazyLock<ActiveStartTs> = LazyLock::new(ActiveStartTs::default);
+/// Shared by real storage transactions and cursors that outlive their
+/// transaction, one set per keyspace ID of the store they read.
+pub static ACTIVE_START_TS: LazyLock<PerKeyspace<ActiveStartTs>> = LazyLock::new(PerKeyspace::default);
+
+impl PerKeyspace<ActiveStartTs> {
+    /// The timestamps keyspace `keyspace_id`'s min-start-ts report holds GC
+    /// back for: its own and the shared ones.
+    #[must_use]
+    pub fn snapshot_for(&self, keyspace_id: u32) -> Vec<u64> {
+        let mut timestamps = self.of(keyspace_id).snapshot();
+        timestamps.extend(self.shared.snapshot());
+        timestamps
+    }
+
+    /// [`ActiveStartTs::snapshot`] of every keyspace, for a check across
+    /// keyspaces.
+    #[must_use]
+    pub fn snapshot_all(&self) -> Vec<u64> {
+        self.all().iter().flat_map(|active| active.snapshot()).collect()
+    }
+}
 
 /// Go ReportMinStartTS range selection. CurrentVersion's logical bits are
 /// discarded; timestamps at either boundary cannot lower the report.
@@ -322,7 +411,7 @@ mod tests {
 
     #[test]
     fn cluster_lifecycle_batch_snapshot_guards_share_tso_and_retire_independently() {
-        let active: &'static ActiveStartTs = Box::leak(Box::default());
+        let active = ActiveStartTs::default();
         let first = active.hold(7);
         let second = active.hold(7);
         let _zero = active.hold(0);
@@ -407,5 +496,58 @@ mod tests {
         assert!(!box_.contains(ts1));
         assert!(!box_.contains(ts2));
         assert!(!box_.contains(ts3));
+    }
+
+    /// Threads that ask for a new keyspace's entry at once get the same one,
+    /// also while other keyspaces' are added: a transaction that another
+    /// entry held would not hold back the keyspace's GC.
+    #[test]
+    fn a_keyspace_has_one_entry() {
+        let active = PerKeyspace::<ActiveStartTs>::default();
+        for round in 0..200 {
+            let barrier = std::sync::Barrier::new(4);
+            let same: Vec<_> = std::thread::scope(|scope| {
+                let ask = |thread| {
+                    let (active, barrier) = (&active, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let _ = active.of(1_000 + round * 4 + thread);
+                        active.of(round)
+                    })
+                };
+                let threads: Vec<_> = (0..4).map(ask).collect();
+                threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+            });
+            assert!(same.iter().all(|entry| Arc::ptr_eq(entry, &active.of(round))));
+        }
+        assert_eq!(active.all().len(), 200 * 5 + 1);
+    }
+
+    /// Design §6.5: one keyspace's min-start-ts report reads its own
+    /// transactions and the shared holders, never another keyspace's, so a
+    /// long transaction in one keyspace does not hold back another's GC.
+    #[test]
+    fn a_keyspace_reports_only_its_own_start_ts() {
+        let active = PerKeyspace::<ActiveStartTs>::default();
+        let inner = PerKeyspace::<InnerTxnStartTsBox>::default();
+        let now_ms: u64 = 1_700_000_000_000;
+        let now = now_ms << 18;
+        let (a_old, b_older, shared) = ((now_ms - 60_000) << 18, (now_ms - 120_000) << 18, (now_ms - 90_000) << 18);
+        let _a = active.of(1).hold(a_old);
+        let b = active.of(2).hold(b_older);
+        inner.of(2).store_inner_txn_ts(b_older - 1);
+        assert_eq!(active.snapshot_for(1), [a_old]);
+        assert_eq!(report_min_start_ts(now, 86_400, active.snapshot_for(1), &inner.of(1)), a_old);
+        assert_eq!(report_min_start_ts(now, 86_400, active.snapshot_for(2), &inner.of(2)), b_older - 1);
+        drop(b);
+        inner.of(2).delete_inner_txn_ts(b_older - 1);
+        assert_eq!(report_min_start_ts(now, 86_400, active.snapshot_for(2), &inner.of(2)), now);
+        // A holder that cannot name its keyspace holds every keyspace back.
+        let _shared = active.shared().hold(shared);
+        assert_eq!(report_min_start_ts(now, 86_400, active.snapshot_for(1), &inner.of(1)), shared);
+        assert_eq!(report_min_start_ts(now, 86_400, active.snapshot_for(2), &inner.of(2)), shared);
+        let mut all = active.snapshot_all();
+        all.sort_unstable();
+        assert_eq!(all, [shared, a_old]);
     }
 }

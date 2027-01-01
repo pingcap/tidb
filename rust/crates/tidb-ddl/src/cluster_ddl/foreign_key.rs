@@ -122,7 +122,7 @@ fn check_add_foreign_key_valid_in_owner(
             ),
         ));
     }
-    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
+    if !tidb_vardef::snapshot::current().enable_foreign_key().load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
     crate::foreign_key_build::check_table_foreign_key_valid(catalog, schema, info, fk, fk_check, true)
@@ -413,7 +413,7 @@ pub(super) fn check_database_has_foreign_key_referred_in_owner(
     catalog: &SessionExtendedInfoSchema,
     active: &mut ActiveDdlJob,
 ) -> Result<(), DdlPlanError> {
-    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(Ordering::SeqCst) {
+    if !tidb_vardef::snapshot::current().enable_foreign_key().load(Ordering::SeqCst) {
         return Ok(());
     }
     let args = job_args(active, tidb_model::get_drop_schema_args)?;
@@ -428,7 +428,7 @@ pub(super) fn check_drop_table_has_foreign_key_referred_in_owner(
     active: &mut ActiveDdlJob,
     args: &tidb_model::DropTableArgs,
 ) -> Result<(), DdlPlanError> {
-    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(Ordering::SeqCst) {
+    if !tidb_vardef::snapshot::current().enable_foreign_key().load(Ordering::SeqCst) {
         return Ok(());
     }
     // DROP TABLE jobs commit independently. Only a self-reference is safe to

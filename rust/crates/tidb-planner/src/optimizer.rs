@@ -856,7 +856,13 @@ impl StatementUsedStats<'_> {
     /// finds an item not (fully) loaded asks the background loader for it, so
     /// that a later statement finds it. A pseudo table never does
     /// (`HistColl.CanNotTriggerLoad`).
-    fn queue_unloaded_item(&self, statistics: Option<&tidb_stats::Table>, item_id: i64, is_index: bool) {
+    fn queue_unloaded_item(
+        &self,
+        statistics: Option<&tidb_stats::Table>,
+        item_id: i64,
+        is_index: bool,
+        enqueue: impl FnOnce(tidb_model::TableItemID, bool),
+    ) {
         let Some(statistics) = statistics else {
             return;
         };
@@ -871,7 +877,7 @@ impl StatementUsedStats<'_> {
                 })
         };
         if load_needed && !hist_coll.cannot_trigger_load && !tidb_exprctx::Columns::in_restricted_sql(self.context) {
-            tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(
+            enqueue(
                 tidb_model::TableItemID {
                     table_id: hist_coll.physical_id,
                     id: item_id,
@@ -900,7 +906,12 @@ impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder
         item_id: i64,
         is_index: bool,
     ) {
-        self.queue_unloaded_item(statistics, item_id, is_index);
+        self.queue_unloaded_item(statistics, item_id, is_index, |item, full| {
+            use tidb_stats_handle::stmt_ctx::StatsStmtCtx as _;
+            if let Some(loads) = self.context.stats_handle().sync_load_service() {
+                loads.queue_async_load(item, full);
+            }
+        });
         record_used_item_stats_status(
             self.context,
             table_name,
@@ -1403,12 +1414,12 @@ mod predicate_column_tests {
         let catalog = tidb_infoschema_perfschema::mock_catalog();
         let context = tidb_sessionctx::StmtContext::default();
         let recorder = StatementUsedStats { catalog: &catalog, context: &context };
-        let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
+        let needed = tidb_stats_asyncload::NeededStatsMap::new();
         for (table_id, cannot_trigger_load) in [(9_110_701, false), (9_110_702, true)] {
             let mut statistics = tidb_stats::Table::from_analyzed_items(table_id, 10, 0, [], []);
             statistics.hist_coll.cannot_trigger_load = cannot_trigger_load;
             for is_index in [false, true] {
-                recorder.queue_unloaded_item(Some(&statistics), 1, is_index);
+                recorder.queue_unloaded_item(Some(&statistics), 1, is_index, |item, full| needed.insert(item, full));
                 let queued: Vec<_> = needed
                     .all_items()
                     .into_iter()

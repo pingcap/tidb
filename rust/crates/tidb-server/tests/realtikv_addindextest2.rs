@@ -85,7 +85,7 @@ fn test_alter_job_on_dxf() {
                 tk1.must_exec(&format!("admin alter ddl jobs {} thread = 8, batch_size = 256, max_write_speed=1024", rows[0][0]));
                 tidb_goruntime::testify::eventuallyf(|| modified.load(Ordering::SeqCst), std::time::Duration::from_secs(20), std::time::Duration::from_millis(100), "the task executor saw the modification");
                 *batch_size_after_alter.lock().unwrap() =
-                    Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults()));
+                    Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults(&tidb_vardef::snapshot::process())));
             });
         })
     };
@@ -719,7 +719,7 @@ fn test_alter_job_on_dxf_with_global_sort() {
                 tk1.must_exec(&format!("admin alter ddl jobs {} thread = 8, batch_size = 256", rows[0][0]));
                 tidb_goruntime::testify::eventuallyf(|| modified_read_index.load(Ordering::SeqCst), std::time::Duration::from_secs(30), std::time::Duration::from_millis(100), "the task executor saw the modification");
                 *batch_size_after_alter.lock().unwrap() =
-                    Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults()));
+                    Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults(&tidb_vardef::snapshot::process())));
             });
         })
     };

@@ -1,0 +1,124 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tidb_expr::column::Column;
+use tidb_expr::schema::Schema;
+use tidb_exprctx::NoColumns;
+use tidb_goruntime::{chan, proc};
+
+const STACK: usize = 2 * 1024 * 1024;
+
+enum Input {
+    Probe(chan::Receiver<()>),
+    Build(chan::Sender<()>, chan::Receiver<()>, Arc<AtomicBool>),
+}
+
+struct Child {
+    meta: BaseExecutorV2,
+    input: Input,
+}
+
+impl Executor for Child {
+    fn open(&mut self) -> Result<(), ExecError> {
+        Ok(())
+    }
+
+    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        req.reset();
+        match &self.input {
+            Input::Probe(started) => {
+                // Both children run on the scheduler. Park this goroutine
+                // until the build is ready, leaving its worker free.
+                started.recv_timeout(Duration::from_secs(3)).expect("the build started");
+                Err(ExecError::internal("probe failed"))
+            }
+            Input::Build(started, rx, released) => {
+                started.send(()).expect("the probe is waiting");
+                // The timeout breaks the deadlock on the blocking implementation.
+                let ok = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+                released.store(ok, Ordering::Release);
+                Err(ExecError::internal("build failed"))
+            }
+        }
+    }
+
+    fn close(&mut self) -> Result<(), ExecError> {
+        Ok(())
+    }
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
+    }
+}
+
+#[test]
+fn build_progress_on_probe_error() {
+    proc::spawn(STACK, || {
+        let key = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
+        let meta =
+            |id| BaseExecutorV2::new(Schema::new(vec![Column::new(id, key.clone())]), id, 32, 32);
+        let (started, ready) = chan::bounded(1);
+        let (tx, rx) = chan::bounded(1);
+        let released = Arc::new(AtomicBool::new(false));
+        let plan = HashJoinV2Plan {
+            concurrency: 2,
+            join_type: JoinType::Inner,
+            right_as_build_side: true,
+            build_key_indices: vec![0],
+            probe_key_indices: vec![0],
+            build_key_types: vec![key.clone()],
+            probe_key_types: vec![key.clone()],
+            l_used: vec![0],
+            r_used: vec![],
+            l_used_in_other_condition: vec![],
+            r_used_in_other_condition: vec![],
+            build_filter: vec![],
+            probe_filter: vec![],
+            other_condition: vec![],
+            vectorized: true,
+        };
+        let mut join = HashJoinV2Exec::new(
+            meta(3),
+            plan,
+            Box::new(Child {
+                meta: meta(1),
+                input: Input::Probe(ready),
+            }),
+            Box::new(Child {
+                meta: meta(2),
+                input: Input::Build(started, rx, Arc::clone(&released)),
+            }),
+            NoColumns,
+            StatementMemory::default(),
+        );
+        join.open().unwrap();
+        let mut output = join.new_chunk();
+        let error = join.next(&mut output).unwrap_err();
+        // Close must let a commit on the same worker run while waiting
+        // for the build, even when its children share that worker.
+        let commit = proc::spawn_local(STACK, move || tx.send(()).is_ok()).unwrap();
+        join.close().unwrap();
+        assert!(commit.join().unwrap());
+        assert!(matches!(error, ExecError::Internal(s) if s == "probe failed"));
+        assert!(
+            released.load(Ordering::Acquire),
+            "the build wait blocked the commit"
+        );
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+}

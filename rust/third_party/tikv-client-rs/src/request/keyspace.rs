@@ -958,22 +958,47 @@ impl ApiV2Codec {
     }
 
     /// Decodes the API-v2 key fields carried by a region error in place. The
-    /// regions and bucket keys it brings go into the region cache, so they are
-    /// decoded to the keys that one holds.
+    /// caller sees logical, keyspace-scoped bounds. The request plan adds
+    /// the prefix exactly once when installing them in the region cache.
     pub fn decode_region_error(
         &self,
         error: &mut crate::proto::errorpb::Error,
     ) -> crate::Result<()> {
         if let Some(key_not_in_region) = &mut error.key_not_in_region {
             key_not_in_region.key = self.decode_key(&key_not_in_region.key)?;
-            (key_not_in_region.start_key, key_not_in_region.end_key) =
-                self.decode_region_range(&key_not_in_region.start_key, &key_not_in_region.end_key)?;
+            // The bounds only describe the region the request missed, which
+            // the caller invalidates before it retries. Bounds that do not
+            // decode into this keyspace (the cloud engine's read path answers
+            // them raw; a region boundary can be a neighbouring tenant's key)
+            // are cleared rather than failing the request with "invalid
+            // marker byte" or passing another tenant's key bytes on.
+            match self.decode_region_range(&key_not_in_region.start_key, &key_not_in_region.end_key) {
+                Ok((start_key, end_key)) => {
+                    (key_not_in_region.start_key, key_not_in_region.end_key) = (start_key, end_key);
+                }
+                Err(_) => {
+                    key_not_in_region.start_key.clear();
+                    key_not_in_region.end_key.clear();
+                }
+            }
+            // A store's message for it carries the key and both bounds.
+            error.message = format!("key not in region {}", key_not_in_region.region_id);
         }
 
+        // Replacement regions and bucket keys stay client-go's logical keys,
+        // scoped to this keyspace, as a caller of the error sees them; the
+        // region cache, which keeps physical keys, gets them through
+        // `physical_region_range` and `physical_bucket_keys`.
+        if error.epoch_not_match.is_some() {
+            error.message = "epoch not match".to_owned();
+        }
+        if error.bucket_version_not_match.is_some() {
+            error.message = "bucket version not match".to_owned();
+        }
         if let Some(epoch_not_match) = &mut error.epoch_not_match {
             let mut decoded_regions = Vec::with_capacity(epoch_not_match.current_regions.len());
             for mut region in std::mem::take(&mut epoch_not_match.current_regions) {
-                match self.decode_cached_region_range(&region.start_key, &region.end_key) {
+                match self.decode_region_range(&region.start_key, &region.end_key) {
                     Ok((start_key, end_key)) => {
                         region.start_key = start_key;
                         region.end_key = end_key;
@@ -982,18 +1007,59 @@ impl ApiV2Codec {
                     Err(error) if is_keyspace_out_of_bound(&error) => {
                         // client-go omits sibling regions entirely outside this keyspace.
                     }
-                    Err(error) => return Err(error),
+                    Err(_) => return Err(malformed_region_metadata(&format!("region {}", region.id))),
                 }
             }
             epoch_not_match.current_regions = decoded_regions;
         }
 
         if let Some(bucket_version_not_match) = &mut error.bucket_version_not_match {
-            bucket_version_not_match.keys =
-                ApiV1Codec::new(KeyMode::Txn).decode_bucket_keys(&bucket_version_not_match.keys)?;
+            bucket_version_not_match.keys = self
+                .decode_bucket_keys(&bucket_version_not_match.keys)
+                .map_err(|_| malformed_region_metadata("buckets"))?;
         }
 
         Ok(())
+    }
+
+    /// The physical bounds, as the native region cache keeps them (see
+    /// `pd/codec.rs`), of a region this codec decoded to logical bounds
+    /// scoped to the keyspace: the keyspace prefix restored, and an empty
+    /// bound being the keyspace's own. Installing the logical bounds put
+    /// prefix-less keys into that cache: the keyspace's last region came
+    /// back as [logical start, "") and covered every physical key above it,
+    /// so a lookup of the keyspace's meta range hit a table region whose
+    /// read answered nothing and whose write was lost.
+    pub fn physical_region_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let mut physical_start = self.prefix.to_vec();
+        physical_start.extend_from_slice(start);
+        let physical_end = if end.is_empty() {
+            self.end_key.to_vec()
+        } else {
+            let mut physical_end = self.prefix.to_vec();
+            physical_end.extend_from_slice(end);
+            physical_end
+        };
+        (physical_start, physical_end)
+    }
+
+    /// The physical form of bucket keys this codec decoded
+    /// ([`Self::decode_bucket_keys`]): an empty first or last key is the
+    /// keyspace's own bound.
+    pub fn physical_bucket_keys(&self, keys: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let last = keys.len().saturating_sub(1);
+        keys.iter()
+            .enumerate()
+            .map(|(index, key)| {
+                if key.is_empty() && index == last && index != 0 {
+                    self.end_key.to_vec()
+                } else {
+                    let mut physical = self.prefix.to_vec();
+                    physical.extend_from_slice(key);
+                    physical
+                }
+            })
+            .collect()
     }
 
     /// Decodes API V2 bucket boundary keys with client-go's edge suppression.
@@ -1151,6 +1217,18 @@ impl ApiV2Codec {
         }
         Ok(())
     }
+}
+
+/// The error for a region error's region or bucket bounds that do not
+/// decode. The codec's own error quotes the offending bytes, which may be a
+/// neighbouring tenant's keys, and this one is returned before the client
+/// knows whose they are: it keeps the `ApiCodecDecode` classification with a
+/// cause that names no byte in its Display, Debug or `source()` chain. The
+/// response is dropped, so the region cache is left as it was.
+fn malformed_region_metadata(what: &str) -> crate::Error {
+    crate::Error::ApiCodecDecode(Box::new(crate::Error::StringError(format!(
+        "malformed region metadata in {what}"
+    ))))
 }
 
 fn is_keyspace_out_of_bound(error: &crate::Error) -> bool {
@@ -1835,9 +1913,8 @@ mod tests {
             [Vec::new(), b"middle".to_vec(), Vec::new()]
         );
 
-        // Bucket mismatch keys are consumed by RegionCache as region keys, so
-        // the API-v2 response codec decodes them to the keys it holds: physical
-        // ones, with the keyspace prefix.
+        // The response exposes logical keys. Only the cache receives the
+        // physical keys, with the outer bounds cut at the keyspace edges.
         let mut region_error = crate::proto::errorpb::Error {
             bucket_version_not_match: Some(crate::proto::errorpb::BucketVersionNotMatch {
                 keys: physical_bucket_keys.clone(),
@@ -1846,9 +1923,11 @@ mod tests {
             ..Default::default()
         };
         v2.decode_region_error(&mut region_error).unwrap();
+        let keys = region_error.bucket_version_not_match.unwrap().keys;
+        assert_eq!(keys, [Vec::new(), b"middle".to_vec(), Vec::new()]);
         assert_eq!(
-            region_error.bucket_version_not_match.unwrap().keys,
-            ApiV1Codec::new(KeyMode::Txn).decode_bucket_keys(&physical_bucket_keys).unwrap()
+            v2.physical_bucket_keys(&keys),
+            [v2.encode_key(b""), v2.encode_key(b"middle"), v2.end_key().to_vec()]
         );
 
         let mut malformed = crate::proto::errorpb::Error {
@@ -1907,8 +1986,12 @@ mod tests {
         codec.decode_region_error(&mut epoch_not_match).unwrap();
         let regions = epoch_not_match.epoch_not_match.unwrap().current_regions;
         assert_eq!(regions.len(), 1);
-        assert_eq!(regions[0].start_key, codec.encode_key(b"a"));
-        assert_eq!(regions[0].end_key, codec.encode_key(b"z"));
+        assert_eq!(regions[0].start_key, b"a");
+        assert_eq!(regions[0].end_key, b"z");
+        assert_eq!(
+            codec.physical_region_range(&regions[0].start_key, &regions[0].end_key),
+            (codec.encode_key(b"a"), codec.encode_key(b"z"))
+        );
     }
 
     #[test]
@@ -2651,23 +2734,20 @@ mod tests {
             regions.iter().map(|region| region.id).collect::<Vec<_>>(),
             [1, 2, 3, 4]
         );
-        // The bounds of the Go test are those of client-go's cache, without the
-        // prefix and cut at the keyspace's ends; this cache holds physical keys.
-        let bounds = |start: &[u8], end: &[u8]| {
-            let mut encoded = (Vec::new(), Vec::new());
-            crate::kv::codec::encode_bytes(&mut encoded.0, start);
-            crate::kv::codec::encode_bytes(&mut encoded.1, end);
-            codec.decode_region_range(&encoded.0, &encoded.1).unwrap()
-        };
+        // Clip an overlapping region before adding the keyspace prefix back
+        // for the cache. Neither neighbour's bounds may escape via the error.
         let expected: [(&[u8], &[u8], &[u8], &[u8]); 4] = [
             (&prefix, &end, b"", b""),
-            (&before, &after, b"", b""),
-            (&before, &inside_left, b"", b"left"),
+            (&prefix, &end, b"", b""),
+            (&prefix, &inside_left, b"", b"left"),
             (&inside_left, &inside_right, b"left", b"right"),
         ];
         for (region, (start, end, logical_start, logical_end)) in regions.iter().zip(expected) {
-            assert_eq!((region.start_key.as_slice(), region.end_key.as_slice()), (start, end));
-            assert_eq!(bounds(start, end), (logical_start.to_vec(), logical_end.to_vec()));
+            assert_eq!((region.start_key.as_slice(), region.end_key.as_slice()), (logical_start, logical_end));
+            assert_eq!(
+                codec.physical_region_range(&region.start_key, &region.end_key),
+                (start.to_vec(), end.to_vec())
+            );
         }
     }
 

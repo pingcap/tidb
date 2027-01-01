@@ -219,7 +219,7 @@ impl<'a, E: ExecutorStore> StatementRun<'a, E> {
             }
             let planner = if alter.actions.len() > 1 {
                 let mut planner = MultiSchemaPlanner::new(table.clone());
-                planner.prepare(&alter.actions)?;
+                planner.prepare(&alter.actions, self.context.enable_check_constraint())?;
                 Some(planner)
             } else {
                 None
@@ -642,7 +642,7 @@ impl<'a, E: ExecutorStore> StatementRun<'a, E> {
                 .collect();
             let (_, table) = self.get_schema_and_table_by_ident(mlog)?;
             let mut planner = MultiSchemaPlanner::new(table);
-            planner.prepare(&specs)?;
+            planner.prepare(&specs, self.context.enable_check_constraint())?;
             self.bctx = Some(MultiSchemaBuildCtx::new(planner));
         }
         for (column, built_type) in &columns {

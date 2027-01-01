@@ -26,6 +26,7 @@ use tidb_log::{Field, Logger, Value};
 use tidb_kv::region_map::RegionStore;
 use tikv_client::pd_http;
 
+use crate::region_keyspace::SchedulerScope;
 use crate::DriverError;
 
 /// Go `schedulerName`.
@@ -41,6 +42,7 @@ pub struct DistributeTableExec {
     /// Go `e.Ctx().GetStore()`.
     store: std::sync::Arc<dyn RegionStore>,
     logger: Logger,
+    scope: SchedulerScope,
     key_ranges: Vec<pd_http::KeyRange>,
 }
 
@@ -55,9 +57,10 @@ impl DistributeTableExec {
         store: std::sync::Arc<dyn RegionStore>,
         logger: Logger,
     ) -> Result<Self, DriverError> {
-        let key_ranges = get_key_ranges(&p, &*store)?;
+        let scope = SchedulerScope::current()?;
+        let key_ranges = get_key_ranges(&p, &*store, &scope)?;
         p.partition_names.sort_by(|i, j| i.lowercase().cmp(j.lowercase()));
-        Ok(Self { p, store, logger, key_ranges })
+        Ok(Self { p, store, logger, key_ranges, scope })
     }
 
     /// Go `DistributeTableExec.Next`: creates the scheduler job, then reads
@@ -158,6 +161,9 @@ impl DistributeTableExec {
             format!("partition({})", names.join(","))
         };
         let alias = [self.p.db_name.as_str(), self.p.table_info.read().name.original(), partition_str.as_str()].join(".");
+        if tidb_keyspace::is_multi_keyspace_mode() {
+            return self.scope.alias(alias);
+        }
         match distribution_keyspace_id(&*self.store) {
             Some(keyspace_id) => format!("{keyspace_id}:{alias}"),
             None => alias,
@@ -184,7 +190,7 @@ fn trim_distribution_alias_keyspace(alias: &str, keyspace_id: u32) -> Option<&st
 }
 
 /// Go `getKeyRanges`: one range per run of consecutive physical IDs.
-fn get_key_ranges(p: &DistributeTable, store: &dyn RegionStore) -> Result<Vec<pd_http::KeyRange>, DriverError> {
+fn get_key_ranges(p: &DistributeTable, store: &dyn RegionStore, scope: &SchedulerScope) -> Result<Vec<pd_http::KeyRange>, DriverError> {
     let info = p.table_info.read();
     let mut physical_ids = Vec::new();
     match info.get_partition_info() {
@@ -203,10 +209,13 @@ fn get_key_ranges(p: &DistributeTable, store: &dyn RegionStore) -> Result<Vec<pd
     let keyspace = store.keyspace();
     let mut ranges: Vec<pd_http::KeyRange> = Vec::with_capacity(physical_ids.len());
     for (i, pid) in physical_ids.iter().enumerate() {
-        let (start_key, end_key) = keyspace.encode_region_range(
-            &tidb_tablecodec::table_key::gen_table_prefix(*pid),
-            &tidb_tablecodec::table_key::gen_table_prefix(pid + 1),
-        );
+        let start = &tidb_tablecodec::table_key::gen_table_prefix(*pid);
+        let end = &tidb_tablecodec::table_key::gen_table_prefix(pid + 1);
+        let (start_key, end_key) = if tidb_keyspace::is_multi_keyspace_mode() {
+            scope.region_range(start, end)
+        } else {
+            keyspace.encode_region_range(start, end)
+        };
         if i == 0 || *pid != physical_ids[i - 1] + 1 {
             ranges.push(pd_http::KeyRange::new(start_key, end_key));
         } else if let Some(last) = ranges.last_mut() {
@@ -221,6 +230,15 @@ fn get_key_ranges(p: &DistributeTable, store: &dyn RegionStore) -> Result<Vec<pd
 /// # Errors
 /// PD's.
 pub fn cancel_distribution_job(job_id: u64) -> Result<(), DriverError> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        let scope = SchedulerScope::current()?;
+        let mut config = tidb_domain_infosync::region::get_scheduler_config(SCHEDULER_NAME).map_err(unknown)?;
+        let jobs = config.as_array_mut().ok_or_else(|| unknown("job not found".to_owned()))?;
+        scope.keep_jobs(jobs);
+        if !jobs.iter().any(|job| job.get("job-id").and_then(serde_json::Value::as_u64) == Some(job_id)) {
+            return Err(unknown("job not found".to_owned()));
+        }
+    }
     tidb_domain_infosync::region::cancel_scheduler_job(SCHEDULER_NAME, job_id).map_err(unknown)
 }
 
@@ -239,6 +257,7 @@ pub fn fetch_show_distribution_jobs(
         // it means that no any jobs
         return Ok(Vec::new());
     };
+
     let mut jobs = Vec::with_capacity(configs.len());
     for cfg in configs {
         let Some(job) = cfg.as_object() else {
@@ -252,12 +271,14 @@ pub fn fetch_show_distribution_jobs(
         let id = |job: &serde_json::Map<_, _>| job.get("job-id").and_then(serde_json::Value::as_f64);
         jobs = jobs.into_iter().find(|job| id(job).is_some_and(|id| wanted == id as i64)).into_iter().collect();
     }
+    let scope = SchedulerScope::current()?;
     let keyspace_id = distribution_keyspace_id(store);
     let mut rows = Vec::new();
     for job in jobs {
         let alias = job.get("alias").and_then(serde_json::Value::as_str).unwrap_or_default();
         // only show the jobs of the current keyspace.
         let visible = match keyspace_id {
+            _ if tidb_keyspace::is_multi_keyspace_mode() => scope.own_alias(alias),
             Some(keyspace_id) => trim_distribution_alias_keyspace(alias, keyspace_id),
             None => Some(alias),
         };

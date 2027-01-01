@@ -512,7 +512,7 @@ impl RetryClientTrait for PdClient {
         _keyspace_id: u32,
         _with_ru_stats: bool,
     ) -> Result<Vec<rmpb::ResourceGroup>> {
-        tidb_domain_infosync::resource_manager_client::list_resource_groups().map_err(Error::StringError)
+        tidb_domain_infosync::info_syncer::list_resource_groups().map_err(Error::StringError)
     }
 
     async fn load_keyspace(&self, keyspace: &str) -> Result<keyspacepb::KeyspaceMeta> {

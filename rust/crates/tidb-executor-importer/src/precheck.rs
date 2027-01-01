@@ -20,6 +20,8 @@ pub struct PrecheckSession<'a> {
     pub conn: &'a dyn SqlExecutor,
     /// Go `GetEtcdClient(se.GetStore())`; `None` when the store has no etcd.
     pub etcd: Option<&'a EtcdClient>,
+    /// Optional cross-namespace TiCDC view, separate from the PiTR client.
+    pub changefeed_scope: Option<&'a (std::sync::Arc<EtcdClient>, String)>,
 }
 
 /// Go `streamhelper.PrefixOfTask`.
@@ -145,7 +147,12 @@ impl LoadDataController {
 
 /// Go `checkCDCPiTRTasks`: no PiTR log task and no running changefeed.
 fn check_cdc_pitr_tasks(se: &PrecheckSession<'_>) -> Result<(), DriverError> {
-    let Some(etcd) = se.etcd else { return Ok(()) };
+    let Some(etcd) = se.etcd else {
+        if se.changefeed_scope.is_some() {
+            return Err(super::import::plain("keyspace etcd unavailable".to_owned()));
+        }
+        return Ok(());
+    };
     let tasks = etcd.get_prefix(PITR_TASK_PREFIX.as_bytes()).map_err(|e| super::import::plain(e.to_string()))?;
     if !tasks.is_empty() {
         let mut names = Vec::with_capacity(tasks.len());
@@ -156,7 +163,10 @@ fn check_cdc_pitr_tasks(se: &PrecheckSession<'_>) -> Result<(), DriverError> {
         }
         return Err(pre_check_failed(&format!("found PiTR log streaming task(s): [{}],", names.join(" "))));
     }
-    let name_set = tidb_cdcutil::get_running_changefeeds(etcd).map_err(super::import::plain)?;
+    let name_set = match se.changefeed_scope {
+        Some((cluster, name)) => tidb_cdcutil::running_in_keyspace(cluster, name),
+        None => tidb_cdcutil::get_running_changefeeds(etcd),
+    }.map_err(super::import::plain)?;
     if !name_set.is_empty() {
         return Err(pre_check_failed(&name_set.message_to_user()));
     }

@@ -951,7 +951,7 @@ mod tests {
         use crate::scripted_store::{write_conflict, ScriptedStore};
         let store = ScriptedStore::new([write_conflict(), Ok(())]);
         let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec());
-        let registered = || [1, 2].map(|start_ts| tidb_kv::GLOBAL_INNER_TXN_START_TS.contains(start_ts));
+        let registered = || [1, 2].map(|start_ts| tidb_kv::GLOBAL_INNER_TXN_START_TS.of(u32::MAX).contains(start_ts));
         counter
             .run_counter_txn(|stored| {
                 assert_eq!(registered(), [true, false]);

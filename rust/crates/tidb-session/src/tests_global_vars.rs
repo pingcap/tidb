@@ -3547,7 +3547,7 @@ fn announcements_are_retried_as_go_does() {
     }
     // A port without a listener.
     let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let etcd = tidb_pd_client::EtcdClient::connect([&endpoint], std::time::Duration::from_millis(200)).unwrap();
+    let etcd = tidb_pd_client::EtcdClient::connect([&endpoint], std::time::Duration::from_millis(200), tidb_kv::driver::tikv_store::process_io_runtime().unwrap()).unwrap();
     let session = Session::new();
     let node = crate::domain::mock_store::domain_of(&session).expect("a session on a store");
     node.factory().install_etcd_client(std::sync::Arc::new(etcd));

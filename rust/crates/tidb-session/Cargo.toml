@@ -229,6 +229,7 @@ tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-session = { path = ".", features = ["failpoints", "testkit"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
+tidb-ddl-pdjournal = { path = "../tidb-ddl-pdjournal" }
 tidb-go-rand = { path = "../tidb-go-rand" }
 tidb-ingestor-globalsort = { path = "../tidb-ingestor-globalsort" }
 tidb-placement = { path = "../tidb-placement" }
@@ -316,6 +317,10 @@ tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "serial"
+path = "tests/serial.rs"
 
 [[test]]
 name = "all"

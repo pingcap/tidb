@@ -42,6 +42,9 @@ use tidb_model::{DBInfo, GoShared, IndexInfo, PartitionDefinition};
 use tikv_client::pd_http;
 use tikv_client::request::Keyspace;
 
+mod region_codec;
+pub use region_codec::RegionCodec;
+
 pub use tidb_kv::region_map::{try_get_pdhttp_client, PD_HTTP_CLIENT_UNAVAILABLE};
 
 /// Go `kv.Key.PrefixNext`.

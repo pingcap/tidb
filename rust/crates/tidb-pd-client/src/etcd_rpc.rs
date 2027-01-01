@@ -78,6 +78,13 @@ impl Connection {
         Ok(Self { channel, timeout })
     }
 
+    /// Set the deadline on a call's clone only. The cached channel also
+    /// carries watches and lease sessions that must outlive this call.
+    pub(crate) fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     /// A request carrying this connection's call deadline.
     pub(crate) fn request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);

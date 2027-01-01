@@ -260,7 +260,8 @@ impl<S: StoreClient> SubmitLoop<S> {
             return;
         }
         let start_time = std::time::Instant::now();
-        let fast_create = tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(std::sync::atomic::Ordering::SeqCst);
+        let vardef = self.sess_pool.vardef().unwrap_or_else(tidb_vardef::snapshot::process);
+        let fast_create = vardef.enable_fast_create_table().load(std::sync::atomic::Ordering::SeqCst);
         if fast_create {
             match merge_create_table_jobs(job_ws) {
                 Ok(merged) => job_ws = merged,

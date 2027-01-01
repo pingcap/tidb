@@ -537,6 +537,12 @@ pub trait QuerySessionFactory: Send + Sync + 'static {
         None
     }
 
+    /// The keyspace the factory's sessions serve (design §6.1), whose
+    /// username policy the login applies; `None` is the process's
+    /// configured keyspace.
+    fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
+        None
+    }
     /// Go `Domain.StopAutoAnalyze`; nothing without a domain.
     fn stop_auto_analyze(&self) {}
 

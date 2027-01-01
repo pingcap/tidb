@@ -64,6 +64,10 @@ impl QuerySessionFactory for Domain {
         Some(Domain::expensive_query_handle(self))
     }
 
+    fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
+        Domain::keyspace_context(self).cloned()
+    }
+
     fn stop_auto_analyze(&self) {
         Domain::stop_auto_analyze(self);
     }

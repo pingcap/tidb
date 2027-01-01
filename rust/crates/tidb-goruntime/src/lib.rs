@@ -45,6 +45,8 @@ pub mod huge_text;
 #[allow(unsafe_code)]
 pub mod proc;
 pub mod sync;
+pub mod tenant;
+
 #[cfg(any(test, feature = "testify"))]
 pub mod testify;
 pub mod deferred_drop;

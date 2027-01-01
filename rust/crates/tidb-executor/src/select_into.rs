@@ -63,6 +63,8 @@ impl SelectIntoExec {
     /// Go `SelectIntoExec.Open`: the file must not exist; MySQL-compatible
     /// behavior lets it be group-readable.
     pub fn open(&mut self) -> Result<(), DriverError> {
+        // The file would be the server's, whose disk every tenant shares.
+        crate::multi_keyspace::refuse_on_multi_keyspace_node("SELECT INTO OUTFILE")?;
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;

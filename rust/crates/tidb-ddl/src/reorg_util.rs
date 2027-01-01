@@ -155,8 +155,8 @@ pub(crate) fn init_job_reorg_meta_from_variables(
         Field::string("targetScope", meta.target_scope.to_utf8_lossy_go()),
         int("maxNodeCount", meta.max_node_count),
         Field::string("tableSizeInBytes", tidb_config_configtypes::bytes_size(table_size_in_bytes as f64)),
-        int("concurrency", meta.get_concurrency(crate::index::reorg_defaults())),
-        int("batchSize", meta.get_batch_size(crate::index::reorg_defaults())),
+        int("concurrency", meta.get_concurrency(crate::index::reorg_defaults(&tidb_vardef::snapshot::current()))),
+        int("batchSize", meta.get_batch_size(crate::index::reorg_defaults(&tidb_vardef::snapshot::current()))),
     ];
     fields.extend(factor_field);
     tidb_ddl_logutil::ddl_logger().info("initialize reorg meta", &fields);

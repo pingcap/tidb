@@ -276,7 +276,7 @@ pub fn dump_plan_replayer_info(
             record.failed_reason.clone_from(&err_msg);
         }
     }
-    insert_plan_replayer_status(sctx.restricted_sql, &records);
+    insert_plan_replayer_status(dom, sctx.restricted_sql, &records);
     result
 }
 
@@ -378,6 +378,10 @@ fn dump_sql_meta(zw: &mut Archive, task: &PlanReplayerDumpTask) -> Result<(), My
 }
 
 pub(super) fn dump_config(zw: &mut Archive) -> Result<(), MysqlError> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return write_file(zw, dump_file::PLAN_REPLAYER_CONFIG_FILE,
+            b"# Withheld: this server serves other keyspaces too, and its configuration is its operator's.\n");
+    }
     let mut cfg = (*tidb_config::config_tree::config::get_global_config()).clone();
     // Exclude configured RU formulas from the exported plan replayer archive.
     cfg.ru_v2.ru_formula = tidb_config::config_tree::sections::RuFormula::default();
@@ -489,7 +493,7 @@ pub(super) fn dump_variables(
     session_vars: &PlanReplayerSessionVars,
     zw: &mut Archive,
 ) -> Result<(), MysqlError> {
-    let noop = tidb_vardef::ENABLE_NOOP_VARIABLES.load(std::sync::atomic::Ordering::Relaxed);
+    let noop = tidb_vardef::snapshot::current().enable_noop_variables().load(std::sync::atomic::Ordering::Relaxed);
     let mut var_map = BTreeMap::new();
     for v in tidb_variable::sysvar::sys_vars() {
         if (v.is_noop() && !noop) || (sctx.sys_var_hidden_for_sem)(v.name) {

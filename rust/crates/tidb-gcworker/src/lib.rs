@@ -26,6 +26,7 @@
 use tidb_jemalloc as _;
 
 mod gc_worker;
+mod keyspace_rules;
 
 #[cfg(test)]
 tidb_planner_init::link!();

@@ -67,6 +67,7 @@ pub mod ddl_job_scheduler;
 pub mod ddl_reorg_table;
 pub mod foreign_key_build;
 pub mod real_tikv_ddl;
+pub mod placement_delivery;
 pub mod tiflash_replica_manager;
 pub mod embedded_store;
 pub mod owner_mgr;

@@ -45,6 +45,8 @@ pub(crate) fn extract_task_serve_response(r: &crate::http_status::Request<'_>) -
     let Some(handler) = &r.server.extract_handle else {
         return write_error("the extract handle is not set up".to_owned());
     };
+    // The handle is the configured keyspace's, whose scope is the process's.
+    let _keyspace = tidb_vardef::snapshot::enter(tidb_vardef::snapshot::process());
     let name = match handler.extract_task(&task) {
         Ok(name) => name,
         Err(error) => {

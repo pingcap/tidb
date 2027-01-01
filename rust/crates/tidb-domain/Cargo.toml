@@ -29,6 +29,7 @@ tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-infoschema-isvalidator = { path = "../tidb-infoschema-isvalidator" }
 tidb-replayer = { path = "../tidb-replayer" }
 tidb-globalconn = { path = "../tidb-globalconn" }
+tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-metrics = { path = "../tidb-metrics" }
 tidb-memory = { path = "../tidb-memory" }

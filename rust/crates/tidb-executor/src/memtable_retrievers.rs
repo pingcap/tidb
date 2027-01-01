@@ -322,10 +322,13 @@ pub fn tikv_region_peers_rows(
         return Ok(Vec::new());
     }
     let client = store_helper::try_get_pdhttp_client(store.pd_http_client()).map_err(|error| plain_error(&error))?;
+    let codec = store_helper::RegionCodec::of(store).map_err(|error| plain_error(&error))?;
+    let own = crate::region_keyspace::KeyspaceRegions::of(&codec)?;
     let mut store_map = HashSet::new();
     if extractor.store_ids.is_empty() && extractor.region_ids.is_empty() {
-        let regions_info =
+        let mut regions_info =
             store_helper::get_regions(&client, store.keyspace()).map_err(|error| plain_error(&error))?;
+        own.keep(&mut regions_info.regions);
         return Ok(pack_tikv_region_peers_rows(
             &regions_info.regions,
             extractor,
@@ -349,6 +352,7 @@ pub fn tikv_region_peers_rows(
             }
         }
     }
+    own.keep(&mut regions_info_by_store_id);
     if extractor.region_ids.is_empty() {
         return Ok(pack_tikv_region_peers_rows(
             &regions_info_by_store_id,
@@ -369,6 +373,7 @@ pub fn tikv_region_peers_rows(
             None => {}
         }
     }
+    own.keep(&mut regions_info);
     Ok(pack_tikv_region_peers_rows(
         &regions_info,
         extractor,
@@ -454,6 +459,7 @@ pub fn set_data_for_tikv_region_status(
     store: &dyn RegionStore,
     visibility: &SchemaVisibility,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
+    let codec = store_helper::RegionCodec::of(store).map_err(|error| plain_error(&error))?;
     let extractor_table_ids = extractor.map_or(&[][..], |extractor| extractor.tables_id.as_slice());
     let all_regions_info = if extractor_table_ids.is_empty() {
         let client = store_helper::try_get_pdhttp_client(store.pd_http_client()).map_err(|error| plain_error(&error))?;
@@ -475,9 +481,10 @@ pub fn set_data_for_tikv_region_status(
         }
         all_regions_info
     };
-    let Some(all_regions_info) = all_regions_info else {
+    let Some(mut all_regions_info) = all_regions_info else {
         return Ok(Vec::new());
     };
+    crate::region_keyspace::KeyspaceRegions::of(&codec)?.keep(&mut all_regions_info.regions);
     let table_infos = store_helper::get_regions_table_info(store.keyspace(), &all_regions_info, catalog, None);
     let mut rows = Vec::new();
     for region in &all_regions_info.regions {
@@ -551,6 +558,10 @@ pub fn set_data_for_tidb_hot_regions(
     catalog: &SessionExtendedInfoSchema,
     store: &dyn RegionStore,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
+    // PD's hot regions are every keyspace's. Locating one of another keyspace
+    // fails on this store's codec, and the region is skipped.
+    let codec = store_helper::RegionCodec::of(store).map_err(|error| plain_error(&error))?;
+    crate::region_keyspace::KeyspaceRegions::of(&codec)?;
     let mut rows = Vec::new();
     for (hot_type, tp) in [
         (store_helper::HotType::Read, "read"),
@@ -1281,14 +1292,21 @@ pub struct CatalogTablesRetriever {
     /// Whether SEM hides the cluster metadata from the viewer
     /// (`sem_hides_cluster_metadata`).
     hides_cluster_metadata: bool,
+    /// The session's domain's PD managers (design §6.2), which `ATTRIBUTES`
+    /// reads on whichever thread pulls it.
+    info_syncer: std::sync::Arc<tidb_domain_infosync::info_syncer::InfoSyncer>,
 }
 
 impl CatalogTablesRetriever {
-    /// A retriever over the schemas `visibility` allows.
-    pub fn new(visibility: SchemaVisibility, hides_cluster_metadata: bool) -> Self {
+    pub fn new(
+        visibility: SchemaVisibility,
+        hides_cluster_metadata: bool,
+        info_syncer: std::sync::Arc<tidb_domain_infosync::info_syncer::InfoSyncer>,
+    ) -> Self {
         Self {
             visibility,
             hides_cluster_metadata,
+            info_syncer,
         }
     }
 }
@@ -1326,7 +1344,7 @@ impl crate::mem_table_retrieval::MemTableRetriever for CatalogTablesRetriever {
             return data_for_tikv_store_status(store.as_ref(), self.hides_cluster_metadata);
         }
         if table.go_lower_eq("ATTRIBUTES") {
-            return crate::infoschema_reader::set_data_for_attributes(catalog, &self.visibility, &store.keyspace());
+            return crate::infoschema_reader::set_data_for_attributes(catalog, &self.visibility, &self.info_syncer);
         }
         if table.go_lower_eq("PLACEMENT_POLICIES") {
             return Ok(set_data_from_placement_policies(catalog));

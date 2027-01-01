@@ -412,7 +412,11 @@ impl Session {
         // For Go `CheckPrivilege` and `checkSubQueryPrivilege`, in a SET and in
         // its PREPARE.
         let ctx = &self.with_sub_query_privilege_check(ctx.clone());
-        self.with_catalog_retrieving(ctx, |catalog| tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx))
+        let plan = self.with_catalog_retrieving(ctx, |catalog| {
+            tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx)
+        })?;
+        refuse_process_variables_to_tenants(&set)?;
+        Ok(plan)
     }
 
     /// Go `Compile` and `runStmt` for one `SET` statement: [`Self::plan_set`],
@@ -1134,6 +1138,30 @@ pub(crate) fn parse_hints_without_catalog(hints: &tidb_ast::HintList, current_da
         REPLICA_READ_FOLLOWER,
     )
     .0
+}
+
+/// On a node serving several keyspaces a tenant sets its keyspace's GLOBAL
+/// variables only: a variable whose value belongs to the process (design
+/// §6.3) is set by the process configuration or the operator, so its `SET
+/// GLOBAL` / `SET INSTANCE` is refused before any assignment applies.
+fn refuse_process_variables_to_tenants(set: &tidb_ast::SetStmt) -> Result<(), DriverError> {
+    if !tidb_keyspace::is_multi_keyspace_mode() {
+        return Ok(());
+    }
+    for variable in &set.variables {
+        if !variable.is_system || !tidb_variable::process_scope::is_process_variable(&variable.name) {
+            continue;
+        }
+        let session_scoped = tidb_variable::sysvar::get_sys_var(&variable.name)
+            .is_some_and(|def| def.scope & tidb_variable::sysvar::SCOPE_SESSION != 0);
+        if variable.is_global || variable.is_instance || !session_scoped {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                    .gen_with_stack_by_args(&["RESTRICTED_VARIABLES_ADMIN".into()]),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The rows the assignment of `name` writes: the variables its hooks moved

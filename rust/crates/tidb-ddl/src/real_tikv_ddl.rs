@@ -39,7 +39,7 @@ use tidb_store_driver_txn::transaction::TikvStorage;
 
 use tidb_kv::kv_storage::Storage;
 use tidb_meta::transaction::{KvTransaction, Mutator};
-use crate::cluster_ddl::{transit_one_job_step, DdlWrite, PersistedDdlJobPlan};
+use crate::cluster_ddl::{transit_one_job_step, PersistedDdlJobPlan};
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_store_driver_txn::cluster_table_storage::{bind_mutation_buffer, commit_mem_buffer, lock_error};
@@ -53,128 +53,18 @@ pub use add_index_reorg::ingest::PipelineError;
 pub use add_index_reorg::operators as backfilling_operators;
 mod backfilling;
 pub mod delete_range;
+pub(crate) mod external_delivery;
+pub(crate) mod pd_baseline;
+pub use pd_baseline::bootstrap_journal;
+#[cfg(test)]
+mod pd_journal_tests;
 
-/// What undoes a delivered label step: the rules its IDs held before it.
-struct LabelDeliveryReceipt {
-    manager: std::sync::Arc<dyn tidb_domain_infosync::label_manager::LabelRuleManager>,
-    original: Vec<tidb_ddl_label::Rule>,
-    rule_ids: Vec<String>,
-}
-
-/// Go's job steps call `infosync.PutRuleBundlesWithDefaultRetry` and fail the
-/// job with this context when it fails. The bundles go to the node's placement
-/// manager here, before the catalog transaction commits; the answer is the
-/// empty bundles that withdraw them if that transaction loses its race.
-fn deliver_placement_bundles(
-    bundles: &[tidb_placement::Bundle],
-) -> Result<Vec<tidb_placement::Bundle>, ClusterDdlError> {
-    if bundles.is_empty() {
-        return Ok(Vec::new());
-    }
-    tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(bundles).map_err(
-        |error| {
-            ClusterDdlError::NotCommitted(format!(
-                "failed to notify PD the placement rules: {error}"
-            ))
-        },
-    )?;
-    Ok(bundles
-        .iter()
-        .map(|bundle| tidb_placement::Bundle {
-            id: bundle.id.clone(),
-            ..tidb_placement::Bundle::default()
-        })
-        .collect())
-}
-
-/// Go `w.sessPool`, which a step's statements run on.
 fn sess_pool_of_worker(
     backfiller: &dyn IndexBackfiller,
 ) -> Result<Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>, ClusterDdlError> {
     backfiller
         .session_pool()
         .ok_or_else(|| ClusterDdlError::NotCommitted("the DDL worker has no session pool".to_owned()))
-}
-
-/// Go's job step makes its label-rule calls before the version is
-/// published and fails the job when one fails. The step's calls go to the
-/// node's label manager here, before the catalog transaction commits; the
-/// rules they touch are read first, so a transaction that loses its commit
-/// race (or a later call that fails) puts them back.
-fn deliver_label_rules(write: &DdlWrite) -> Result<Option<LabelDeliveryReceipt>, ClusterDdlError> {
-    if write.label_rules.is_empty() {
-        return Ok(None);
-    }
-    let manager = tidb_domain_infosync::label_manager::label_rule_manager();
-    let mut rule_ids = write
-        .label_rules
-        .iter()
-        .flat_map(|step| step.write.rule_ids())
-        .collect::<Vec<_>>();
-    rule_ids.sort();
-    rule_ids.dedup();
-    let original = manager
-        .get_label_rules(&rule_ids)
-        .map_err(|error| {
-            ClusterDdlError::NotCommitted(format!("failed to get PD the label rules: {error}"))
-        })?
-        .into_values()
-        .collect();
-    let receipt = LabelDeliveryReceipt {
-        manager,
-        original,
-        rule_ids,
-    };
-    for step in &write.label_rules {
-        if let Err(error) = step.write.apply(receipt.manager.as_ref()) {
-            let cause = ClusterDdlError::NotCommitted(match step.error_context {
-                Some(context) => format!("{context}: {error}"),
-                None => error,
-            });
-            return Err(compensate_external_delivery(cause, &[], Some(&receipt)));
-        }
-    }
-    Ok(Some(receipt))
-}
-
-fn restore_label_rules(receipt: &LabelDeliveryReceipt) -> Result<(), String> {
-    let present = receipt
-        .original
-        .iter()
-        .map(|rule| rule.id.as_str())
-        .collect::<std::collections::HashSet<_>>();
-    let delete_rules = receipt
-        .rule_ids
-        .iter()
-        .filter(|id| !present.contains(id.as_str()))
-        .cloned()
-        .collect();
-    let patch = tidb_ddl_label::new_rule_patch(receipt.original.clone(), delete_rules);
-    receipt.manager.update_label_rules(&patch)
-}
-
-fn compensate_external_delivery(
-    mut cause: ClusterDdlError,
-    placement_rollback: &[tidb_placement::Bundle],
-    label_receipt: Option<&LabelDeliveryReceipt>,
-) -> ClusterDdlError {
-    if let Some(receipt) = label_receipt {
-        if let Err(error) = restore_label_rules(receipt) {
-            cause = ClusterDdlError::NotCommitted(format!(
-                "{cause}; and restoring the attempt's label rules failed: {error}"
-            ));
-        }
-    }
-    if !placement_rollback.is_empty() {
-        if let Err(error) =
-            tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(placement_rollback)
-        {
-            cause = ClusterDdlError::NotCommitted(format!(
-                "{cause}; and restoring the attempt's placement bundles failed: {error}"
-            ));
-        }
-    }
-    cause
 }
 
 /// Why a catalog change did not happen.
@@ -903,6 +793,15 @@ fn run_delivered_job<S: StoreClient>(
         });
     }
     let sess_pool = sess_pool_of_worker(backfiller)?;
+    let vardef = sess_pool.vardef();
+    // The whole job -- its schema steps and the reorganization they hand
+    // back (`run_add_index_reorg`, which also spawns threads that inherit
+    // it) -- reads its keyspace's vardef values (multi-keyspace design
+    // §6.3).
+    let _vardef = tidb_vardef::snapshot::enter(vardef.clone().unwrap_or_else(tidb_vardef::snapshot::process));
+    // Its PD calls -- label rules, placement, resource groups -- go to its
+    // keyspace's managers (design §6.2).
+    let _info_syncer = sess_pool.info_syncer().map(tidb_domain_infosync::info_syncer::enter);
     let worker = crate::cluster_ddl::DdlStepWorker {
         keyspace: opener.store().store().keyspace(),
         sess_pool,
@@ -927,6 +826,7 @@ fn run_delivered_job<S: StoreClient>(
         tidb_vardef::is_mdl_enabled(), job_w.clone(), worker,
     );
     schema_state.info_cache = schema_sync.info_cache();
+    schema_state.vardef = vardef;
     let reorg_slot = add_index_reorg::ReorgSlot::default();
     let involved_schema_infos = job_w
         .job
@@ -1326,7 +1226,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
                 *job.write() = (*committed.job).clone();
                 if committed.terminal {
                     // Go `finishDDLJob`: the job context goes with the job.
-                    crate::job_ctx::remove_job_ctx(committed.job.id);
+                    crate::job_ctx::remove_job_ctx(schema_state.worker.job_key(committed.job.id));
                 }
                 if done {
                     handle_job_done(schema_state, &committed.job, job_done, schema_state.step_started);
@@ -1482,6 +1382,7 @@ where
     F: FnMut(&[tidb_ddl_jobsubmit::JobSpec]) -> Option<Cleanup>,
     Cleanup: FnOnce(),
 {
+    let _vardef = tidb_vardef::snapshot::enter(sess_pool.vardef().unwrap_or_else(tidb_vardef::snapshot::process));
     let max_retry_cnt = tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed);
     let mut res = Ok(());
     for i in 0..max_retry_cnt {
@@ -1659,34 +1560,6 @@ pub fn get_history_job_by_id(store: &dyn Storage, id: i64) -> Result<Option<Job>
     job.map_err(|error| ClusterDdlError::Transaction(Arc::new(error)))
 }
 
-/// What a step delivered outside its transaction (Go's placement manager and
-/// label manager calls), to be taken back when the transaction fails.
-#[derive(Default)]
-struct ExternalDelivery {
-    placement_rollback: Vec<tidb_placement::Bundle>,
-    label_receipt: Option<LabelDeliveryReceipt>,
-}
-
-impl ExternalDelivery {
-    fn compensate(&self, error: ClusterDdlError) -> ClusterDdlError {
-        compensate_external_delivery(error, &self.placement_rollback, self.label_receipt.as_ref())
-    }
-}
-
-/// Delivers what `write` changes outside the store; a failure takes back what
-/// was delivered before it.
-fn deliver_external(write: &DdlWrite) -> Result<ExternalDelivery, ClusterDdlError> {
-    let mut delivered = ExternalDelivery {
-        placement_rollback: deliver_placement_bundles(&write.placement_bundles)?,
-        label_receipt: None,
-    };
-    delivered.label_receipt = deliver_label_rules(write).map_err(|error| delivered.compensate(error))?;
-    if let Some(update) = &write.resource_group_update {
-        update.apply().map_err(|error| delivered.compensate(ClusterDdlError::NotCommitted(error)))?;
-    }
-    Ok(delivered)
-}
-
 /// The transaction of Go `worker.transitOneJobStep`: `prepareTxn`, the step,
 /// and its commit.
 fn run_step_transaction<S: StoreClient>(
@@ -1697,6 +1570,7 @@ fn run_step_transaction<S: StoreClient>(
     owner_id: &str,
 ) -> Result<DdlStepResult, ClusterDdlError> {
     check_owner().map_err(ClusterDdlError::SchemaSync)?;
+    let _vardef = tidb_vardef::snapshot::enter(schema_state.vardef.clone().unwrap_or_else(tidb_vardef::snapshot::process));
     let mut schema_state = schema_state.clone();
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", &mut schema_state.delivered_job);
     let ddl_job_id = schema_state.delivered_job.job.as_ref().expect("a delivered job").read().id;
@@ -1720,6 +1594,10 @@ fn run_step_transaction<S: StoreClient>(
     bind_mutation_buffer(&mut *transaction, &buffer);
     let step_start = buffer.checkpoint();
     schema_state.step_kv_context = Some(step_kv_context);
+    schema_state.keyspace = Some(std::sync::Arc::new(tidb_keyspace::KeyspaceContext::new(
+        opener.store().get_keyspace(),
+        None,
+    )));
     // Go `w.sess` for this step, kept until the step commits: the MDL row
     // below runs on it too.
     let step_sql: crate::job_txn::StepSqlSlot = Default::default();
@@ -1732,61 +1610,145 @@ fn run_step_transaction<S: StoreClient>(
     // until the step commits, and every exit unlocks it.
     let _unlock_schema_version = UnlockSchemaVersion(Arc::clone(&schema_state.worker.schema_ver), ddl_job_id);
 
-    let planned = plan_step(&transaction, &schema_state, ddl_job_id).and_then(|plan| {
-        let PersistedDdlJobPlan::Step(step) = plan else {
-            return Ok((plan, ExternalDelivery::default()));
-        };
-        let delivered = deliver_external(&step.write)?;
-        if let Some(mdl_info) = &step.write.mdl_info_update {
-            let session = crate::job_txn::StepSession {
-                keyspace: opener.store().store().keyspace(),
-                pool: Arc::clone(&schema_state.worker.sess_pool),
-                buffer: buffer.clone(),
-                sql: Arc::clone(&step_sql),
-                start_mode: backfiller.start_mode(),
-                step_ctx: Default::default(),
-                schema_ver: Arc::clone(&schema_state.worker.schema_ver),
-                seq_allocator: Arc::clone(&schema_state.worker.seq_allocator),
-                check_owner: Arc::new(|| Ok(())),
+    let step = match plan_step(&transaction, &schema_state, ddl_job_id) {
+        Ok(PersistedDdlJobPlan::Step(step)) => step,
+        other => {
+            end_step_session(&step_sql);
+            let rollback = transaction.rollback().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()));
+            let plan = other?;
+            rollback?;
+            return match plan {
+                PersistedDdlJobPlan::Paused => Ok(DdlStepResult::Paused),
+                PersistedDdlJobPlan::Reorg(reorg) => Ok(DdlStepResult::Reorg(Box::new(reorg))),
+                PersistedDdlJobPlan::Step(_) => unreachable!(),
             };
-            mdl_info
-                .register(&session, start_ts, step.write.ddl_job_id, step.write.schema_version, owner_id)
-                .map_err(|error| delivered.compensate(error.into()))?;
-        }
-        check_owner().map_err(|error| delivered.compensate(ClusterDdlError::SchemaSync(error)))?;
-        Ok((PersistedDdlJobPlan::Step(step), delivered))
-    });
-    // The step's session ends; its writes stay in the step's buffer.
-    end_step_session(&step_sql);
-    let (step, delivered) = match planned {
-        Ok((PersistedDdlJobPlan::Step(step), delivered)) => (step, delivered),
-        Ok((PersistedDdlJobPlan::Paused, _)) => {
-            transaction.rollback().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?;
-            return Ok(DdlStepResult::Paused);
-        }
-        Ok((PersistedDdlJobPlan::Reorg(reorg), _)) => {
-            transaction.rollback().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?;
-            return Ok(DdlStepResult::Reorg(Box::new(reorg)));
-        }
-        Err(error) => {
-            let _ = transaction.rollback();
-            return Err(error);
         }
     };
-    let schema_ver = step.write.schema_version;
-    buffer.release(step_start);
-    commit_mem_buffer(transaction, &buffer, step.write.mutations).map_err(|error| {
-        match classify_session_ddl_commit_error(schema_ver, error) {
-            undetermined @ ClusterDdlError::Undetermined(_) => undetermined,
-            error => delivered.compensate(error),
+    let sess_pool = Arc::clone(&schema_state.worker.sess_pool);
+    let schema_ver = Arc::clone(&schema_state.worker.schema_ver);
+    let seq_allocator = Arc::clone(&schema_state.worker.seq_allocator);
+    let persisted_job_terminal = step.terminal;
+    let run_error = step.run_error.map(|error| (error, step.error_count));
+    let job = step.job;
+    let write = step.write;
+    let codec = tidb_domain_infosync::info_syncer::store_codec(sess_pool.keyspace_id());
+    // The step's PD writes, journaled before they are made, whose records
+    // commit with the catalog change; every definite abort from here undoes
+    // them ([`ExternalDelivery::compensate`]).
+    let mut delivery = external_delivery::ExternalDelivery::default();
+    let journal_pd = tidb_ddl_pdjournal::pd::InfoSyncerPd(tidb_domain_infosync::info_syncer::get());
+    let abort = |delivery: &external_delivery::ExternalDelivery, cause: ClusterDdlError| {
+        match delivery.compensate(check_owner, &journal_pd) {
+            Ok(()) => cause,
+            Err(note) => ClusterDdlError::NotCommitted(format!("{cause}; and {note}")),
         }
-    })?;
-    Ok(DdlStepResult::Committed(CommittedDdlStep {
-        schema_ver,
-        terminal: step.terminal,
-        run_error: step.run_error.map(|error| (error, step.error_count)),
-        job: step.job,
-    }))
+    };
+    let label_steps = write.label_rules.iter().map(|step| (&step.write, step.error_context)).collect::<Vec<_>>();
+    let timeout = opener.rpc_timeout();
+    let journal = external_delivery::StepJournal {
+        store: opener.clone(),
+        attempt: tidb_ddl_pdjournal::journal::Attempt { op_id: format!("{owner_id}/{}/{start_ts}", ddl_job_id),
+            owner: owner_id.to_owned(), job_id: ddl_job_id, scope: tidb_ddl_pdjournal::pd::scope(&journal_pd.0) },
+    };
+    let step_objects = external_delivery::StepObjects {
+        codec: codec.as_ref(),
+        bundles: &write.placement_bundles,
+        labels: &label_steps,
+        resource_group: write.resource_group_update.as_ref().map(|update| (update.name(), update.desired())),
+    };
+    let journal_records = {
+        let snapshot = transaction.snapshot();
+        let catalog = transaction.snapshot();
+        // The catalog baselines read the owner's image of the snapshot's
+        // version when it has one, else load it.
+        let catalog = match &schema_state.info_cache {
+            Some(cache) => SnapshotMetaSnapshot::new(catalog).with_latest_info_schema(cache.get_latest()),
+            None => SnapshotMetaSnapshot::new(catalog),
+        };
+        let snapshots = (SnapshotMetaSnapshot::new(snapshot), catalog);
+        delivery.prepare_step(journal, snapshots, &step_objects, start_ts)
+    };
+    let journal_records = match journal_records {
+        Ok(records) => records,
+        Err(error) => {
+            end_step_session(&step_sql);
+            let _ = transaction.rollback();
+            return Err(abort(&delivery, ClusterDdlError::NotCommitted(error)));
+        }
+    };
+    let placement_target = match opener.store().pd_http_client() {
+        Some(pd_http_client) => external_delivery::PlacementTarget::Pd {
+            pd_http_client,
+            codec,
+        },
+        // Go `infosync.PutRuleBundlesWithDefaultRetry` on a node without
+        // PD: the info syncer's `mockPlacementManager`.
+        None => external_delivery::PlacementTarget::InfoSyncer,
+    };
+    if let Err(error) = delivery.deliver_placement(placement_target, &write.placement_bundles, timeout) {
+        end_step_session(&step_sql);
+        let _ = transaction.rollback();
+        return Err(abort(&delivery, ClusterDdlError::NotCommitted(error)));
+    }
+    if let Err(error) = delivery.deliver_label_rules(&label_steps) {
+        end_step_session(&step_sql);
+        let _ = transaction.rollback();
+        return Err(abort(&delivery, ClusterDdlError::NotCommitted(error)));
+    }
+    if let Some(update) = &write.resource_group_update {
+        if let Err(error) = update.apply() {
+            end_step_session(&step_sql);
+            let _ = transaction.rollback();
+            return Err(abort(&delivery, ClusterDdlError::NotCommitted(error)));
+        }
+    }
+    if let Some(mdl_info) = &write.mdl_info_update {
+        let registered = mdl_info.register(
+            &crate::job_txn::StepSession {
+                keyspace: opener.store().store().keyspace(),
+                pool: Arc::clone(&sess_pool), buffer: buffer.clone(),
+                sql: Arc::clone(&step_sql), start_mode: backfiller.start_mode(),
+                step_ctx: Default::default(), schema_ver: Arc::clone(&schema_ver), seq_allocator: Arc::clone(&seq_allocator),
+                check_owner: Arc::new(|| Ok(())),
+            }, start_ts, write.ddl_job_id, write.schema_version, owner_id,
+        );
+        if let Err(error) = registered {
+            end_step_session(&step_sql);
+            let _ = transaction.rollback();
+            return Err(abort(&delivery, error.into()));
+        }
+    }
+    // The step's session ends; its writes stay in the step's buffer.
+    end_step_session(&step_sql);
+    if let Err(error) = (check_owner)() {
+        let _ = transaction.rollback();
+        return Err(abort(&delivery, ClusterDdlError::SchemaSync(error)));
+    }
+    let planned_version = write.schema_version;
+    let mut mutations = write.mutations;
+    mutations.extend(journal_records);
+    buffer.release(step_start);
+    match commit_mem_buffer(transaction, &buffer, mutations) {
+        Ok(_) => {
+            delivery.committed();
+            Ok(DdlStepResult::Committed(CommittedDdlStep {
+                schema_ver: planned_version,
+                terminal: persisted_job_terminal,
+                run_error,
+                job,
+            }))
+        }
+        Err(error) => {
+            let cause = classify_session_ddl_commit_error(planned_version, error);
+            // An undetermined commit may have published the change, whose
+            // PD writes must then stay.
+            if matches!(cause, ClusterDdlError::Undetermined(_)) {
+                Err(cause)
+            } else {
+                Err(abort(&delivery, cause))
+            }
+        }
+    }
 }
 
 /// Runs the step over the transaction's snapshot; its writes are not in the

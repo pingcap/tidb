@@ -68,6 +68,10 @@ impl MockStoreDomain {
     }
 }
 
+#[path = "mock_store_keyspace.rs"]
+mod multi_keyspace;
+pub use multi_keyspace::MockTenant;
+
 impl MockStoreDomain {
     /// Go `h.LoadNeededHistograms()`: one pass of the domain's asynchronous
     /// statistics load.
@@ -82,6 +86,7 @@ impl MockStoreDomain {
             &tidb_domain_core::sys_session::StatsPool { session_pool: Some(&pool) },
             &crate::domain::real_tikv_node::schema_following::current_stats_targets(&factory.catalog)?,
             &factory.stats,
+            &factory.load_workers(),
         )
         .map_err(|error| error.to_string())
     }
@@ -95,18 +100,25 @@ impl MockStoreDomain {
 
     /// Go `testkit.CreateMockStoreAndDomainForKS` and its keyspace ID allocator.
     pub fn create_for_keyspace(keyspace:&str)->Result<Arc<Self>,String> {
+        let users=ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n").map_err(|error|format!("configured user store: {error:?}"))?;
+        Self::create_for_keyspace_with(keyspace,users,0)
+    }
+
+    /// [`Self::create_for_keyspace`] whose node has the accounts and global variables of `users`,
+    /// over a store with `mock_tiflash` TiFlash stores.
+    pub(crate) fn create_for_keyspace_with(keyspace:&str,users:ConfiguredUserStore,mock_tiflash:usize)->Result<Arc<Self>,String> {
         assert!(tidb_config_kerneltype::is_next_gen());
         static KEYSPACE_IDS:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
         let id=if keyspace=="SYSTEM" {0x00ff_fffe} else {KEYSPACE_IDS.fetch_add(1,Ordering::SeqCst)+1};
         let mut config=testkit_config()?;
         config.global_config.keyspace_name=keyspace.to_owned();
-        let users=Arc::new(ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n").map_err(|error|format!("configured user store: {error:?}"))?);
+        let users=Arc::new(users);
         let meta = KeyspaceMeta {
             keyspace: Some(keyspace_meta::Keyspace::Id(id)),
             name: keyspace.into(),
             ..Default::default()
         };
-        let options = MockOptions::default().with_current_keyspace_meta(Some(meta));
+        let options = MockOptions::default().with_mock_tiflash(mock_tiflash).with_current_keyspace_meta(Some(meta));
         let mut stack = unistore_cluster_session_stack_from(&config, &users, None, None, None, &options)
             .map_err(|error| format!("unistore stack: {error:?}"))?;
         // Go's bootstrap runs `InitDistTaskLoop`. In a user keyspace that

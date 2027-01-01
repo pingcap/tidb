@@ -41,6 +41,12 @@ pub fn engine_error(error: impl std::fmt::Display) -> RunConfiguredNodeError {
 /// What a domain is built over: the opened store, its clients, and the
 /// process's share of the node.
 pub struct DomainOptions<'a, S: StoreClient> {
+    /// SYSTEM's server ID reservation and allocator on a multi-keyspace node.
+    pub process_identity: Option<Arc<tidb_domain::server_id::ServerIdAuthority>>,
+    /// Allocator shared by all keyspaces, including when global kill is off.
+    pub connection_ids: Option<Arc<dyn tidb_globalconn::Allocator + Send + Sync>>,
+    /// The store's managers and codec, shared by bootstrap and serving domains.
+    pub info_syncer: Arc<tidb_domain_infosync::info_syncer::InfoSyncer>,
     /// The node's configuration.
     pub config: &'a NodeConfig,
     /// The node's accounts and global variables.
@@ -188,23 +194,24 @@ fn global_info_syncer_init<S: StoreClient>(
     server_id: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 ) -> Arc<Syncer> {
     use tidb_domain_infosync::{
-        label_delivery, label_manager, placement_manager, prometheus_addr, region, schedule_manager, tiflash_manager,
+        label_delivery, placement_manager, prometheus_addr, schedule_manager, tiflash_manager,
     };
     let config = options.config;
     let store = options.opener.store();
     let pd_http_client = store.pd_http_client();
     let pd = pd_http_client.as_ref();
+    let syncer = &options.info_syncer;
     // The DDL job workers create and delete PD affinity groups through it.
-    tidb_domain_affinity::init_manager(pd.map(|client| {
+    syncer.init_affinity_manager(pd.map(|client| {
         Arc::new(tidb_domain_infosync::pd_affinity_client::PdHttpAffinityClient::new(client)) as _
     }));
     // PD's region-label rules, which the DDL job workers write and
     // `information_schema.attributes` reads.
-    label_manager::init_label_rule_manager(
+    syncer.init_label_rule_manager(
         pd.map(|client| Arc::new(label_delivery::PdLabelManager::new(client)) as _),
     );
-    region::init_pd_http_cli(pd);
-    placement_manager::init_placement_manager(
+    syncer.init_pd_http_cli(tidb_domain_infosync::pd_http::pd_http_cli_of(pd));
+    syncer.init_placement_manager(
         pd.map(|client| Arc::new(placement_manager::PdPlacementManager::new(client)) as _),
     );
     // `GetPrometheusAddr` finds the `metrics_schema` tables' Prometheus
@@ -215,14 +222,14 @@ fn global_info_syncer_init<S: StoreClient>(
     );
     // PD's schedule configuration, which FLASHBACK CLUSTER closes and
     // restores.
-    schedule_manager::init_schedule_manager(
+    syncer.init_schedule_manager(
         pd.map(|client| Arc::new(schedule_manager::PdScheduleManager::new(client)) as _),
     );
     // The TiFlash placement rules DDL jobs set and the GC worker deletes.
-    tiflash_manager::init_tiflash_replica_manager(pd.map(|client| {
+    syncer.init_tiflash_replica_manager(pd.map(|client| {
         Arc::new(
             tiflash_manager::TiFlashReplicaManagerCtx::new(client, &config.cluster_security)
-                .with_codec(store.store().keyspace()),
+                .with_codec(syncer.codec().cloned()),
         ) as _
     }));
 
@@ -242,7 +249,10 @@ fn global_info_syncer_init<S: StoreClient>(
         Syncer::new_with_status_endpoint_claim(info, options.etcd.clone(), config.report_status)
             .get_etcd_client_for_min_start_ts(min_start_ts_etcd.cloned()),
     );
-    set_global_syncer(Some(Arc::clone(&server_info)));
+    if !options.users.global_vars().vardef().is_per_keyspace() {
+        set_global_syncer(Some(Arc::clone(&server_info)));
+    }
+    syncer.init_server_info_syncer(Some(Arc::clone(&server_info)));
     server_info
 }
 
@@ -266,7 +276,8 @@ fn report_min_start_ts<S: StoreClient + 'static>(
     let opener = options.opener.clone();
     let info_cache = InfoCacheMinTs(Arc::clone(&factory.catalog));
     move || {
-        let active = tidb_kv::ACTIVE_START_TS.snapshot();
+        let keyspace_id = opener.keyspace_id();
+        let active = tidb_kv::ACTIVE_START_TS.snapshot_for(keyspace_id);
         let pl = tidb_sessmgr::processinfo::Manager::show_process_list(&processes);
         let internal = processes
             .internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
@@ -284,7 +295,7 @@ fn report_min_start_ts<S: StoreClient + 'static>(
             version,
             max_wait,
             &info_cache,
-            &tidb_kv::GLOBAL_INNER_TXN_START_TS,
+            &tidb_kv::GLOBAL_INNER_TXN_START_TS.of(keyspace_id),
         ))
     }
 }
@@ -302,6 +313,7 @@ struct InitializedDomain<S: StoreClient> {
     server_id: Arc<dyn Fn() -> u64 + Send + Sync>,
     server_info: Arc<Syncer>,
     server_info_runner: SyncerRunner,
+    reserved_keeper: Option<tidb_domain::server_id::ServerIdKeeper>,
     cluster_topology: Arc<tidb_domain::cluster_topology::ClusterTopology>,
     global_config_keeper: crate::domain::global_config_sync::GlobalConfigKeeper,
     resource_groups: ResourceGroups<S>,
@@ -351,10 +363,14 @@ where
         Arc::clone(&node_auto_ids),
     )
     .map_err(engine_error)?;
+    schema_validator.set_vardef(users.global_vars().vardef());
     let stats = crate::domain::real_tikv_node::new_node_stats().map_err(engine_error)?;
     // Go acquires a server ID only with an etcd client; a standalone node's
     // is `serverIDForStandalone`.
     let server_identity = (config.global_config.enable_global_kill && etcd.is_some()).then(|| {
+        if let (Some(process), Some(client)) = (&options.process_identity, etcd) {
+            return tidb_domain::server_id::ServerIdAuthority::new_tenant_reservation(Arc::clone(client), Arc::clone(process));
+        }
         tidb_domain::server_id::ServerIdAuthority::new(
             etcd.clone(),
             config.global_config.enable_32bits_connection_id,
@@ -372,10 +388,18 @@ where
     let id = server_info.get_local_server_info().static_info.id.clone();
     // Serving without the first publication would hide the node, and its GC
     // protection, from the cluster.
+    let reserved_keeper = match (&options.process_identity, &server_identity) {
+        (Some(_), Some(identity)) => Some(
+            tidb_domain::server_id::ServerIdKeeper::start_reserved(
+                Arc::clone(identity), Arc::clone(&server_info), Default::default(),
+            ).map_err(engine_error)?,
+        ),
+        _ => None,
+    };
     let server_info_runner = SyncerRunner::start(Arc::clone(&server_info)).map_err(engine_error)?;
     // After fetching the server ID.
     let resource_groups = ResourceGroups {
-        controller: crate::domain::resource_groups_controller::init_resource_groups_controller(
+        controller: crate::domain::resource_groups_controller::start_resource_groups_controller_over(
             store,
             server_id(),
             Arc::clone(&options.resource_group_provider),
@@ -442,10 +466,9 @@ where
     .with_kv_client(options.opener.copr_store().get_client())
     .with_region_store(Arc::clone(&options.region_store))
     .with_server_info(Arc::clone(&server_info))
-    .with_connection_ids(tidb_domain_core::connection_ids::new_connection_id_allocator(
-        &config.global_config,
-        server_identity.clone(),
-    ))
+    .with_connection_ids(options.connection_ids.clone().unwrap_or_else(|| {
+        tidb_domain_core::connection_ids::new_connection_id_allocator(&config.global_config, server_identity.clone())
+    }))
     .with_server_identity(server_identity.clone())
     .with_cluster_topology(Arc::clone(&cluster_topology))
     .with_stats_owner(new_owner_manager(
@@ -463,6 +486,12 @@ where
         factory = factory.with_mem_arbitrator(Arc::clone(arbitrator));
     }
     factory.install_store_keyspace(store.get_keyspace().to_owned());
+    factory.install_info_syncer(Arc::clone(&options.info_syncer));
+    crate::domain::resource_groups_controller::bind_resource_groups_controller(&factory, &resource_groups.controller);
+    if options.cross_keyspaces {
+        let id = store.store().keyspace().context_keyspace_id();
+        factory.install_keyspace_context(tidb_keyspace::KeyspaceContext::new(config.global_config.keyspace_name.clone(), id));
+    }
     if let Some(client) = &options.unprefixed_etcd {
         factory.install_unprefixed_etcd_client(Arc::clone(client));
     }
@@ -490,7 +519,7 @@ where
         tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security).map_err(engine_error)?,
     ))
     .with_cluster_diagnostics_client(Arc::new(
-        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security)
+        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security, store.io_runtime().clone())
             .map_err(engine_error)?,
     ))
     .bind(&factory);
@@ -507,6 +536,7 @@ where
         server_id,
         server_info,
         server_info_runner,
+        reserved_keeper,
         cluster_topology,
         global_config_keeper,
         resource_groups,
@@ -534,14 +564,18 @@ where
         server_id,
         server_info,
         mut server_info_runner,
+        reserved_keeper,
         cluster_topology,
         global_config_keeper,
         resource_groups,
     } = domain;
-    let server_id_keeper = server_identity
+    let server_id_keeper = match reserved_keeper {
+        Some(keeper) => Some(keeper),
+        None => server_identity
         .map(|identity| tidb_domain::server_id::ServerIdKeeper::start(identity, server_info, Default::default()))
-        .transpose()
-        .map_err(engine_error)?;
+            .transpose()
+            .map_err(engine_error)?,
+    };
     // The pool's sessions are the node's: the DDL that uses them starts once
     // the pool is bound.
     ddl_session_pool.bind(&factory);
@@ -553,6 +587,10 @@ where
         Arc::clone(&factory.catalog),
         Arc::clone(&ddl) as _,
     )
+    .in_keyspace(tidb_ddl::tiflash_replica_manager::KeyspaceScope {
+        info_syncer: Arc::clone(&options.info_syncer),
+        vardef: options.users.global_vars().vardef(),
+    })
     .spawn();
     let schema_sync_ack = schema_sync_ack
         .start(
@@ -683,6 +721,7 @@ where
         Arc::clone(&factory.catalog),
         config.stats_lease,
         factory.advanced_sys_session_pool(),
+        factory.load_workers(),
     )
     .map_err(engine_error)?;
     // Go `UpdateTableStatsLoop`: the statistics owner, whose listener is the
@@ -754,6 +793,9 @@ pub fn start_server_loops(
         _mv_service: factory.start_mv_service().map_err(engine_error)?,
     })
 }
+
+#[path = "unistore_node_keyspace.rs"]
+mod multi_keyspace;
 
 /// Go `newDDL`'s `variable.SwitchMDL = d.SwitchMDL`: the `SetGlobal` of
 /// `tidb_enable_metadata_lock` in this domain's cache.

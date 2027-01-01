@@ -44,11 +44,7 @@ struct MockState {
     distributions: HashMap<(Vec<u8>, Vec<u8>), pd_http::RegionDistributions>,
 }
 
-impl tidb_domain_infosync::region::PdHttpClient for MockDistributePdCli {
-    fn get_regions_replicated_state_by_key_range(&self, _key_range: &pd_http::KeyRange) -> Result<String, String> {
-        unimplemented!("DISTRIBUTE TABLE does not ask for it")
-    }
-
+impl tidb_domain_infosync::pd_http::PdHttpClient for MockDistributePdCli {
     fn get_region_distribution_by_key_range(
         &self,
         key_range: &pd_http::KeyRange,
@@ -98,7 +94,7 @@ impl tidb_domain_infosync::region::PdHttpClient for MockDistributePdCli {
 }
 
 fn install(cli: &Arc<MockDistributePdCli>) -> impl FnOnce() {
-    tidb_domain_infosync::region::set_pd_http_cli_for_test(Arc::clone(cli) as Arc<dyn tidb_domain_infosync::region::PdHttpClient>)
+    tidb_domain_infosync::region::set_pd_http_cli_for_test(Arc::clone(cli) as Arc<dyn tidb_domain_infosync::pd_http::PdHttpClient>)
 }
 
 /// The ID of the keyspace the mock store is in, if any.
@@ -412,7 +408,7 @@ fn test_cancel_distribution_job() {
 /// A PD answering `GetRegionsReplicatedStateByKeyRange` per key range.
 struct MockReplicatedPdCli(HashMap<Vec<u8>, &'static str>);
 
-impl tidb_domain_infosync::region::PdHttpClient for MockReplicatedPdCli {
+impl tidb_domain_infosync::pd_http::PdHttpClient for MockReplicatedPdCli {
     fn get_regions_replicated_state_by_key_range(&self, key_range: &pd_http::KeyRange) -> Result<String, String> {
         Ok(self.0.get(&key_range.start_key).copied().unwrap_or("REPLICATED").to_owned())
     }

@@ -212,7 +212,7 @@ pub fn create_local_backend<S: tikv_client::PdClient>(
         "create local backend for adding index",
         &[
             Field::string("sortDir", cfg.local_store_dir.display().to_string()),
-            keyspace_name_field(),
+            keyspace_name_field(&store),
             Field::new("job ID", Value::I64(job.id)),
             Field::new("current memory usage", Value::I64(resources.mem_root.current_usage())),
             Field::new("max memory quota", Value::I64(resources.mem_root.max_memory_quota())),
@@ -249,7 +249,7 @@ pub fn create_ingestor<S: tikv_client::PdClient>(
     let cfg = config_of(&meta, std::path::PathBuf::new(), false, concurrency, true, adjusted_worker_concurrency)?;
     tidb_ddl_logutil::ddl_ingest_logger().info(
         "create ingestor for globally sorted index data",
-        &[keyspace_name_field(), Field::new("job ID", Value::I64(job.id))],
+        &[keyspace_name_field(&store), Field::new("job ID", Value::I64(job.id))],
     );
     let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
     let ingestor = Ingestor::new(ctx, cfg, Arc::new(RemoteImportClient::new(store, security)))?;
@@ -257,9 +257,10 @@ pub fn create_ingestor<S: tikv_client::PdClient>(
     Ok(ingestor)
 }
 
-/// Go `zap.String("keyspaceName", cfg.KeyspaceName)`.
-fn keyspace_name_field() -> Field {
-    Field::string("keyspaceName", tidb_config::config_tree::config::get_global_config().keyspace_name.as_str())
+/// Go `zap.String("keyspaceName", cfg.KeyspaceName)`, of the keyspace whose
+/// job it is.
+fn keyspace_name_field<S: tikv_client::PdClient>(store: &tidb_kv::driver::tikv_store::TikvStore<S>) -> Field {
+    Field::string("keyspaceName", store.get_keyspace())
 }
 
 /// Go `mockNewBackendContext` InjectCall arguments.

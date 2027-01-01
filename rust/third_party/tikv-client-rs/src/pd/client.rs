@@ -805,6 +805,22 @@ pub trait PdClient: Send + Sync + 'static {
     /// than `version`. This prevents an old in-flight request from evicting a
     /// reconnect that has already replaced its pool.
     async fn close_kv_client_addr_ver(&self, _address: &str, _version: u64) {}
+
+    /// The store's own resource-control interceptor slot (client-go
+    /// `interceptedClient` with a per-store `ResourceControlInterceptor`),
+    /// `None` for a client without one, whose requests fall back to the
+    /// process-wide slot.
+    fn resource_control_slot(&self) -> Option<&crate::resource_control::StoreResourceControl> {
+        None
+    }
+
+    /// The controller every request sent through this client is charged to,
+    /// while resource control is enabled; `None` falls back to the
+    /// process-wide slot.
+    fn resource_control(&self) -> Option<crate::resource_control::ResourceGroupControllerHandle> {
+        self.resource_control_slot()
+            .and_then(crate::resource_control::StoreResourceControl::controller)
+    }
 }
 
 /// Asks the store at `address` for its health feedback, which the
@@ -1301,6 +1317,9 @@ pub struct PdRpcClient<
     zone_label: String,
     security_mgr: Arc<SecurityManager>,
     region_cache: Arc<RegionCache<CodecPdClient<P>>>,
+    /// The store's resource-control interceptor, which every plan built over
+    /// this client carries ([`PdClient::resource_control`]).
+    resource_control: crate::resource_control::StoreResourceControl,
 }
 
 const HEALTH_SERVING: i32 = 1;
@@ -1813,8 +1832,13 @@ where
 {
     type KvClient = KvC::KvClient;
 
+    fn resource_control_slot(&self) -> Option<&crate::resource_control::StoreResourceControl> {
+        Some(&self.resource_control)
+    }
+
     fn separate_handle(self: &Arc<Self>) -> Arc<Self> {
         Arc::new(PdRpcClient {
+            resource_control: self.resource_control.clone(),
             pd: Arc::clone(&self.pd),
             rpc_client: Arc::clone(&self.rpc_client),
             close_complete: Arc::clone(&self.close_complete),
@@ -2916,6 +2940,7 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
             zone_label: config.zone_label,
             security_mgr,
             region_cache,
+            resource_control: Default::default(),
         };
         Ok(client)
     }

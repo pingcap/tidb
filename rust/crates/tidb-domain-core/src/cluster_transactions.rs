@@ -150,6 +150,12 @@ pub trait ClusterTransactions: Send + Sync {
         None
     }
 
+    /// The ID of this session's store for per-keyspace GC and diagnostics.
+    fn keyspace_id(&self) -> u32 { self.store().keyspace_id() }
+
+    /// The keyspace named by this session's store.
+    fn store_keyspace(&self) -> String { self.store().get_keyspace().to_owned() }
+
     /// Go `session.store`: the same transaction authority used by this owner.
     fn store(&self) -> &dyn tidb_kv::kv_storage::Storage;
     /// [`Self::store`] for a holder of its own.

@@ -581,3 +581,61 @@ fn test_clean_up_files_errors() {
     assert!(err.to_string().contains("context canceled"), "{err}");
     assert_eq!(*calls.lock().unwrap(), 1);
 }
+
+/// One of the readers of a range cannot open its file while another waits
+/// for the data of its own: both end, and the range fails with the first
+/// one's error.
+#[test]
+fn a_failed_reader_ends_the_others() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (reading_tx, reading_rx) = std::sync::mpsc::channel();
+        let reading_rx = Arc::new(std::sync::Mutex::new(reading_rx));
+        for stream in listener.incoming() {
+            let (mut stream, reading_tx, reading_rx) = (stream.unwrap(), reading_tx.clone(), Arc::clone(&reading_rx));
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let Some(Ok(request)) = lines.next() else { return };
+                while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                let status = if request.starts_with("GET /b/p/good") {
+                    // Its data never comes.
+                    reading_tx.send(()).unwrap();
+                    let _ = lines.next();
+                    return;
+                } else if request.starts_with("HEAD /b/p/good") {
+                    "200 OK"
+                } else {
+                    assert!(request.starts_with("HEAD /b/p/bad"), "{request}");
+                    reading_rx.lock().unwrap().recv().unwrap();
+                    "403 Forbidden"
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n").unwrap();
+            });
+        }
+    });
+    let url = format!(
+        "s3://b/p?endpoint=http://{addr}&provider=minio&region=us-east-1&access-key=ak&secret-access-key=sk&force-path-style=true"
+    );
+    let store = tidb_objstore::new_from_url(&Context::background(), &url).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let files = ["good".to_owned(), "bad".to_owned()];
+        let result = reader::read_all_data(
+            &Context::background(),
+            &store,
+            &files,
+            &files,
+            b"a",
+            b"z",
+            &[0, 0],
+            &[0, 0],
+            &Arc::new(tidb_lightning_membuf::Limiter::new(1 << 30)),
+            &mut engine::MemKVsAndBuffers::default(),
+        );
+        done_tx.send(result.map_err(|e| e.to_string())).unwrap();
+    });
+    let error = done_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the other reader never ends").unwrap_err();
+    assert!(error.contains("failed to read file bad") && error.contains("failed to open file"), "{error}");
+}

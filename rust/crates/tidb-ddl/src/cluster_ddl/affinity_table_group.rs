@@ -70,7 +70,7 @@ impl<E: ExecutorStore> StatementRun<'_, E> {
         stmt: &tidb_ast::CreateAffinityTableGroupStmt,
     ) -> ExecutorResult {
         let group = build_affinity_table_group_info(stmt)?;
-        if !tidb_vardef::ENABLE_AFFINITY_TABLE_GROUP.load(std::sync::atomic::Ordering::SeqCst) {
+        if !tidb_vardef::snapshot::current().enable_affinity_table_group().load(std::sync::atomic::Ordering::SeqCst) {
             return Err(unavailable(format!(
                 "{} is OFF",
                 tidb_vardef::tidb_vars::TIDB_ENABLE_AFFINITY_TABLE_GROUP

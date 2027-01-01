@@ -341,7 +341,7 @@ pub(super) fn on_drop_index(
 /// Go `onDropIndex`, a columnar index's: TiFlash is told of the new schema,
 /// and a failure to is only logged.
 pub(super) fn sync_dropped_columnar_index(table_id: i64) {
-    if let Err(error) = tidb_domain_infosync::tiflash_manager::sync_tiflash_table_schema(table_id) {
+    if let Err(error) = tidb_domain_infosync::info_syncer::sync_tiflash_table_schema(table_id) {
         tidb_ddl_logutil::ddl_logger().warn(
             "run drop column index but syncing TiFlash schema failed",
             &[tidb_logutil::zap_error(error)],

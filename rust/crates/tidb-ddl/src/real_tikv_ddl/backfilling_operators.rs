@@ -50,6 +50,10 @@ pub struct ScanContext {
     pub reorg: Arc<AddIndexReorg>,
     /// Go `tbl.GetPhysicalID()`.
     pub physical_id: i64,
+    /// The vardef values of the keyspace whose DDL runs the scan (design
+    /// §6.3): an unset reorg batch size falls back to them on the scan's
+    /// worker threads, which entered no snapshot.
+    pub vardef: Arc<tidb_vardef::VardefSnapshot>,
     /// Go `copCtx`.
     pub cop_ctx: Arc<CopContext>,
     /// Go `srcChkPool`: chunks the ingest workers are done with.
@@ -74,7 +78,7 @@ impl ScanContext {
             ele_ids: Some(index_ids),
             ..Default::default()
         };
-        Self::of_reorg(backfiller, Arc::new(super::dist::reorg_for_task(&meta, table)), physical_id)
+        Self::of_reorg(backfiller, Arc::new(super::dist::reorg_for_task(&meta, table)), physical_id, super::dist::executor_vardef())
     }
 
     /// Go `NewReorgCopContext(reorgMeta, tblInfo, idxInfos,
@@ -86,6 +90,7 @@ impl ScanContext {
         backfiller: Arc<dyn IndexBackfiller + Send>,
         reorg: Arc<AddIndexReorg>,
         physical_id: i64,
+        vardef: Arc<tidb_vardef::VardefSnapshot>,
     ) -> Result<Arc<Self>, PipelineError> {
         let sql_error = |error| PipelineError::Sql(error);
         let table = reorg.table.clone_like_go();
@@ -111,6 +116,7 @@ impl ScanContext {
             backfiller,
             reorg,
             physical_id,
+            vardef,
             cop_ctx: Arc::new(cop_ctx),
             src_chk_pool: Mutex::default(),
         }))
@@ -497,10 +503,12 @@ impl Worker<TableScanTask, IndexRecordChunk, OperatorError> for TableScanWorker 
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/injectPanicForTableScan", |_| {
             panic!("mock panic");
         });
-        crate::job_ctx::attach_top_profiling_info(
-            self.scan.reorg.job_id,
-            &self.scan.reorg.query.to_utf8_lossy_go(),
-        );
+        if let Some(pool) = self.scan.backfiller.session_pool() {
+            crate::job_ctx::attach_top_profiling_info(
+                crate::job_ctx::JobKey::new(pool.keyspace_id(), self.scan.reorg.job_id),
+                &self.scan.reorg.query.to_utf8_lossy_go(),
+            );
+        }
         if self.se.is_none() {
             // Go `sessPool.Get()`: each worker scans on a pooled internal
             // session, so the session manager lists its snapshot among the
@@ -530,7 +538,7 @@ impl TableScanWorker {
     /// size, which `TaskMetaModified` updates in place.
     fn get_chunk(&self) -> Chunk {
         let hint = self.reorg_meta.as_ref().map_or(self.hint_batch_size, |meta| {
-            meta.read().get_batch_size(crate::index::reorg_defaults()).max(0) as usize
+            meta.read().get_batch_size(crate::index::reorg_defaults(&self.scan.vardef)).max(0) as usize
         });
         let target_cap = tidb_ddl_ingest::config::cop_read_batch_size(hint);
         let field_types = &self.scan.cop_ctx.base().field_types;
@@ -820,10 +828,12 @@ impl Worker<IndexRecordChunk, IndexWriteResult, OperatorError> for IndexIngestWo
         send: &mut dyn FnMut(IndexWriteResult),
     ) -> Result<(), OperatorError> {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockIndexIngestWorkerFault", &mut ());
-        crate::job_ctx::attach_top_profiling_info(
-            self.scan.reorg.job_id,
-            &self.scan.reorg.query.to_utf8_lossy_go(),
-        );
+        if let Some(pool) = self.scan.backfiller.session_pool() {
+            crate::job_ctx::attach_top_profiling_info(
+                crate::job_ctx::JobKey::new(pool.keyspace_id(), self.scan.reorg.job_id),
+                &self.scan.reorg.query.to_utf8_lossy_go(),
+            );
+        }
         let written = self.write_chunk(&chunk);
         if let Some(src_chk) = chunk.chunk.take() {
             self.scan.recycle_chunk(src_chk);
@@ -1477,6 +1487,7 @@ impl<S: StoreClient + 'static> MergeTempIndexWorker<S> {
             &merge.opener,
             merge.backfiller.as_ref(),
             &merge.reorg,
+            &super::dist::executor_vardef(),
             merge.physical_id,
             merge.index_id,
             start,

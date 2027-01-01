@@ -56,12 +56,15 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
     /// whose cache state no longer requires a load and return the number that
     /// remain genuinely needed.
     fn clean_needed_statistics_items(&self, handle: &StatsHandle) -> i64 {
-        let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
+        // The domain's demand, through the handle's loaders.
+        let Some(needed) = handle.sync_load_service() else {
+            return 0;
+        };
         let mut really_needed = 0_i64;
-        for requested in needed.all_items() {
+        for requested in needed.async_load_items() {
             let item = requested.table_item_id;
             let Some(statistics) = handle.table_statistics(item.table_id, || self.statistics_schema(item.table_id)) else {
-                needed.delete(item);
+                needed.finish_async_load(item);
                 continue;
             };
             let load_needed = if item.is_index {
@@ -74,7 +77,7 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             if load_needed {
                 really_needed = really_needed.saturating_add(1);
             } else {
-                needed.delete(item);
+                needed.finish_async_load(item);
             }
         }
         really_needed

@@ -68,97 +68,6 @@ pub(crate) fn do_projection_query(exprs: &[tidb_ast::Expr]) -> Result<Stmt, Driv
     ))))
 }
 
-fn sem_table_option(option: &tidb_ast::TableOption) -> tidb_sem_v2::TableOptionType {
-    match option {
-        tidb_ast::TableOption::Ttl { .. } => tidb_sem_v2::TableOptionType::Ttl,
-        tidb_ast::TableOption::TtlEnable(_) => tidb_sem_v2::TableOptionType::TtlEnable,
-        tidb_ast::TableOption::TtlJobInterval(_) => {
-            tidb_sem_v2::TableOptionType::TtlJobInterval
-        }
-        _ => tidb_sem_v2::TableOptionType::Other,
-    }
-}
-
-fn sem_stmt_kind(stmt: &Stmt) -> tidb_sem_v2::StmtKind {
-    use tidb_sem_v2::{AlterTableSpec, AlterTableType, StmtKind};
-
-    match stmt {
-        Stmt::Query(query) => match query.as_ref() {
-            tidb_ast::QueryStmt::Select(select) => StmtKind::Select {
-                select_into: select.into_outfile.is_some(),
-            },
-            tidb_ast::QueryStmt::SetOpr(_) => StmtKind::Other,
-        },
-        Stmt::Dml(dml) => match dml.as_ref() {
-            tidb_ast::DmlStmt::ImportInto(import) => match &import.source {
-                tidb_ast::ImportSource::File { path, .. } => StmtKind::ImportInto {
-                    from_select: false,
-                    path: path.clone(),
-                },
-                tidb_ast::ImportSource::Select(_) => StmtKind::ImportInto {
-                    from_select: true,
-                    path: String::new(),
-                },
-            },
-            tidb_ast::DmlStmt::LoadData(load) => StmtKind::LoadData {
-                file_loc_client: load.local,
-                path: load.path.clone(),
-            },
-            _ => StmtKind::Other,
-        },
-        Stmt::Admin(admin) => match admin.as_ref() {
-            tidb_ast::AdminStmt::Explain(explain) => StmtKind::Explain {
-                replayer_file: matches!(explain.target, tidb_ast::ExplainTarget::ExploreReplayer(_)),
-            },
-            _ => StmtKind::Other,
-        },
-        Stmt::Ddl(ddl) => match ddl.as_ref() {
-            tidb_ast::DdlStmt::CreateTable(create) => StmtKind::CreateTable {
-                options: create.table_options.iter().map(sem_table_option).collect(),
-            },
-            tidb_ast::DdlStmt::AlterTable(alter) => StmtKind::AlterTable {
-                specs: alter
-                    .actions
-                    .iter()
-                    .map(|action| match action {
-                        tidb_ast::AlterTableAction::RemoveTtl(_) => AlterTableSpec {
-                            tp: AlterTableType::RemoveTtl,
-                            options: Vec::new(),
-                        },
-                        tidb_ast::AlterTableAction::SetTableOptions { options } => AlterTableSpec {
-                            tp: AlterTableType::Option,
-                            options: options.iter().map(sem_table_option).collect(),
-                        },
-                        tidb_ast::AlterTableAction::SetAttributes(_) => AlterTableSpec {
-                            tp: AlterTableType::Attributes,
-                            options: Vec::new(),
-                        },
-                        tidb_ast::AlterTableAction::Partition(
-                            tidb_ast::AlterPartitionAction::SetAttributes { .. },
-                        ) => AlterTableSpec {
-                            tp: AlterTableType::PartitionAttributes,
-                            options: Vec::new(),
-                        },
-                        _ => AlterTableSpec {
-                            tp: AlterTableType::Other,
-                            options: Vec::new(),
-                        },
-                    })
-                    .collect(),
-            },
-            _ => StmtKind::Other,
-        },
-        Stmt::Session(_) => StmtKind::Other,
-    }
-}
-
-fn sem_stmt_view(stmt: &Stmt) -> tidb_sem_v2::StmtView {
-    tidb_sem_v2::StmtView {
-        sem_command: stmt.sem_command().to_owned(),
-        kind: sem_stmt_kind(stmt),
-    }
-}
-
 /// Whether a query contains a locking clause. Go's `StmtCtx.IsReadOnly` is
 /// false for every locking read, including a lock attached to a nested query
 /// or set-operation wrapper, so those statements must populate the MDL map
@@ -240,12 +149,12 @@ fn settle_binding(binding: Option<&tidb_planner::optimize::SqlBinding>) {
 // The statement compiles this thread is inside, innermost last: whether each
 // compiles an EXECUTE, and whether it is the prepared statement an EXECUTE
 // runs (which Go plans inside the EXECUTE's compile).
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static COMPILES: std::cell::RefCell<Vec<(bool, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// One statement compile on this thread; see [`COMPILES`].
+/// One statement compile on this goroutine; see [`COMPILES`].
 struct CompileDepth {
     nested: bool,
 }
@@ -265,7 +174,7 @@ impl CompileDepth {
         Self { nested }
     }
 
-    /// How many statement compiles this thread is inside.
+    /// How many statement compiles this goroutine is inside.
     fn depth() -> usize {
         COMPILES.with(|compiles| compiles.borrow().len())
     }
@@ -736,11 +645,6 @@ fn has_new_column_id(old: &tidb_model::TableInfo, new: &tidb_model::TableInfo) -
     })
 }
 
-/// Go `validateStatementReadOnlyInStaleness`'s `errMsg`.
-fn only_read_only_in_staleness() -> DriverError {
-    DriverError::unsupported("only support read-only statement during read-only staleness transactions")
-}
-
 /// Go `plannererrors.ErrAsOf.FastGenWithCause`.
 pub(crate) fn as_of_error(cause: &str) -> DriverError {
     DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
@@ -952,6 +856,9 @@ impl Session {
         let retriever = tidb_executor::memtable_retrievers::CatalogTablesRetriever::new(
             self.schema_visibility(),
             self.sem_hides_cluster_metadata(),
+            // The statement's thread entered its domain's; the reader may
+            // run on another.
+            tidb_domain_infosync::info_syncer::get(),
         );
         if tidb_executor::mem_table_retrieval::MemTableRetriever::serves(&retriever, read) {
             return Some(std::sync::Arc::new(retriever));
@@ -1813,27 +1720,6 @@ impl Session {
         self.check_sem_stmt(sql, stmt)
     }
 
-    /// Go `PlanBuilder.checkSEMStmt`, the first step of `Build` for every
-    /// statement: SQL the SEM v2 policy restricts needs
-    /// `RESTRICTED_SQL_ADMIN`, ahead of any privilege check.
-    fn check_sem_stmt(&self, sql: &str, stmt: &Stmt) -> Result<(), DriverError> {
-        if tidb_sem_v2::is_enabled()
-            && tidb_sem_v2::is_restricted_sql(&sem_stmt_view(stmt))
-            && !self.has_dynamic_privilege("RESTRICTED_SQL_ADMIN", false)
-        {
-            let statement = if stmt.text().is_empty() {
-                sql.to_owned()
-            } else {
-                String::from_utf8_lossy(stmt.text()).into_owned()
-            };
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
-                    .gen_with_stack_by_args(&[statement.into()]),
-            ));
-        }
-        Ok(())
-    }
-
     fn prepare_parsed_statement_compile_phase(
         &mut self,
         sql: &str,
@@ -2297,11 +2183,14 @@ impl Session {
     /// INSERT / UPDATE / DELETE: `StmtCtx.ResetForRetry` (the statement's
     /// warnings go, the parser's stay), then the executor over the same plan,
     /// with no compile.
+    // Unpack the saved plan here so the first attempt carries only its pointer.
+    #[inline(never)]
     pub(crate) fn exec_compiled_dml_retry(
         &mut self,
-        compiled: ExecStmt,
+        kept: Box<ExecStmt>,
         sql: &str,
     ) -> Result<StmtOutput, DriverError> {
+        let compiled = *kept;
         self.begin_statement_execution(sql);
         self.reset_exec_stmt_for_retry(&compiled);
         let result = self.exec_compiled_dml(compiled, None).inspect(|_| {
@@ -2946,68 +2835,6 @@ impl Session {
 }
 
 impl Session {
-    /// Go `validateStatementInTxn`, which `ExecuteStmt` runs before
-    /// `validateStatementReadOnlyInStaleness`: IMPORT INTO, PURGE
-    /// MATERIALIZED VIEW LOG and REFRESH MATERIALIZED VIEW (also as the
-    /// statement an EXECUTE names) cannot run in an explicit transaction.
-    pub fn validate_statement_in_txn(&self, stmt: &Stmt, in_txn: bool) -> Result<(), DriverError> {
-        if !in_txn {
-            return Ok(());
-        }
-        let refused = |stmt: &Stmt| match stmt {
-            Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::ImportInto(_)) => Some("IMPORT INTO"),
-            Stmt::Admin(admin) => match admin.as_ref() {
-                tidb_ast::AdminStmt::PurgeMaterializedViewLog(_) => Some("PURGE MATERIALIZED VIEW LOG"),
-                tidb_ast::AdminStmt::RefreshMaterializedView(_) => Some("REFRESH MATERIALIZED VIEW"),
-                _ => None,
-            },
-            _ => None,
-        };
-        let refused = match stmt {
-            Stmt::Session(session) => match session.as_ref() {
-                tidb_ast::SessionStmt::Execute { name, .. } => self
-                    .prepared_statement_sql(name)
-                    .and_then(|sql| self.parse(sql).ok())
-                    .and_then(|inner| refused(&inner)),
-                _ => None,
-            },
-            stmt => refused(stmt),
-        };
-        if let Some(statement) = refused {
-            return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
-                "cannot run {statement} in explicit transaction"
-            ))));
-        }
-        Ok(())
-    }
-
-    /// The condition under which Go `validateStatementReadOnlyInStaleness`
-    /// checks a statement at all: a stale transaction, a pinned read ts or
-    /// external-ts reads, outside restricted SQL.
-    pub(crate) fn staleness_requires_read_only(&self) -> bool {
-        !self.vars.restricted_sql
-            && (self.is_staleness_txn()
-                || self.vars.txn_read_ts() != 0
-                || self.external_timestamp_read_enabled())
-    }
-
-    /// Go `validateStatementReadOnlyInStaleness`'s `ExecuteStmt` arm, for the
-    /// text `EXECUTE` and COM_STMT_EXECUTE alike: it asks only
-    /// `IsReadOnlyInternal`, which answers by the prepared statement (not
-    /// read-only when there is none), so a prepared locking SELECT is refused
-    /// as not read-only rather than for its lock.
-    pub(crate) fn validate_execute_read_only_in_staleness(
-        &self,
-        prepared: Option<&Stmt>,
-    ) -> Result<(), DriverError> {
-        if self.staleness_requires_read_only()
-            && !prepared.is_some_and(|stmt| stmt.is_read_only(true))
-        {
-            return Err(only_read_only_in_staleness());
-        }
-        Ok(())
-    }
-
     /// Whether cluster read-only mode (`tidb_restricted_read_only` or
     /// `tidb_super_read_only`) restricts writes on this session
     /// (Go `planner.Optimize` / `session.CommitTxn`).
@@ -3058,58 +2885,6 @@ impl Session {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE.gen_with_stack_by_args(&[]),
             ));
-        }
-        Ok(())
-    }
-
-    /// Go `validateStatementReadOnlyInStaleness` (`session.go:2822`), which
-    /// `ExecuteStmt` runs before `Compile`. It switches on the statement node
-    /// itself: a top-level SELECT's lock, the read-only question for the
-    /// statements it lists, and any DML; a lock inside a derived table or a
-    /// view body, and every DDL, pass it.
-    pub fn validate_statement_read_only_in_staleness(&self, stmt: &Stmt) -> Result<(), DriverError> {
-        // Go's server driver hands a `NonTransactionalDMLStmt` to
-        // `HandleNonTransactionalDML` instead of `ExecuteStmt`, so this check
-        // never sees it: `checkConstraint` refuses a pending snapshot or
-        // `tx_read_ts` read first, and each split statement it runs is checked
-        // here on its own.
-        if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::Batch(_))) {
-            return Ok(());
-        }
-        if self.staleness_requires_read_only() {
-            // Go master: COMPARE reads its snapshots on its own; only its
-            // OUTPUT table is a write.
-            if let Stmt::Admin(admin) = stmt {
-                if let tidb_ast::AdminStmt::CompareMaterializedView(compare) = admin.as_ref() {
-                    if compare.output_table.is_some() {
-                        return Err(only_read_only_in_staleness());
-                    }
-                    return Ok(());
-                }
-            }
-            if let Stmt::Session(session) = stmt {
-                if let tidb_ast::SessionStmt::Execute { name, .. } = session.as_ref() {
-                    return self.validate_execute_read_only_in_staleness(
-                        self.prepared_statements.get(name).map(|prepared| prepared.ast.statement()),
-                    );
-                }
-            }
-            let locked = matches!(stmt, Stmt::Query(query) if matches!(
-                query.as_ref(),
-                tidb_ast::QueryStmt::Select(select) if select.lock.is_some()
-            ));
-            if locked {
-                return Err(DriverError::unsupported(
-                    "select lock hasn't been supported in stale read yet",
-                ));
-            }
-            let read_only_checked = matches!(&stmt, Stmt::Dml(_) | Stmt::Query(_))
-                || matches!(&stmt, Stmt::Admin(admin) if matches!(admin.as_ref(), tidb_ast::AdminStmt::Explain(
-                    _,
-                ) | tidb_ast::AdminStmt::Trace(_)));
-            if read_only_checked && !stmt.is_read_only(true) {
-                return Err(only_read_only_in_staleness());
-            }
         }
         Ok(())
     }
@@ -3459,25 +3234,6 @@ impl Session {
             self.validate_snapshot_read_ts(read_ts, true)?;
         }
         Ok(read_ts)
-    }
-
-    fn refuse_pinned_historical_read(&mut self, stmt: &Stmt) -> Result<(), DriverError> {
-        if self.historical_read_provider.is_some() {
-            return tidb_executor::adapter::check_no_delay_snapshot_writes(self, stmt);
-        }
-
-        if self.vars.snapshot_ts() != 0 {
-            return Err(DriverError::unsupported(
-                "reading at @@tidb_snapshot is not supported yet",
-            ));
-        }
-        // `@@tidb_read_staleness` needs no history here. Go applies it to a
-        // SELECT only (preprocess `p.stmtTp == TypeSelect`), reading at
-        // `CalAppropriateTime(now + staleness, now, minSafeTS)`. This store
-        // reports no safe ts, as unistore's `GetStoreSafeTS` does, which
-        // client-go's `getMinSafeTSByStores` reads as MaxUint64: the read is
-        // clamped to now, the current read. Any other statement ignores it.
-        Ok(())
     }
 }
 

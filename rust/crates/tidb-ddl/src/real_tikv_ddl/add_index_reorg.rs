@@ -258,9 +258,10 @@ pub(super) fn run_in_new_txn<T>(
 }
 
 /// Go `updateTxnEntrySizeLimitIfNeeded`: the GLOBAL limit, not the session's,
-/// bounds a backfill transaction's entries.
-fn update_txn_entry_size_limit_if_needed(txn: &mut dyn Transaction) {
-    let entry_size_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(Ordering::SeqCst);
+/// bounds a backfill transaction's entries. `vardef` holds the values of the
+/// job's keyspace: a batch runs on a worker thread, which has not entered them.
+fn update_txn_entry_size_limit_if_needed(txn: &mut dyn Transaction, vardef: &tidb_vardef::VardefSnapshot) {
+    let entry_size_limit = vardef.txn_entry_size_limit().load(Ordering::SeqCst);
     if entry_size_limit > 0 {
         txn.set_entry_size_limit(entry_size_limit);
     }
@@ -269,13 +270,15 @@ fn update_txn_entry_size_limit_if_needed(txn: &mut dyn Transaction) {
 /// The options Go's reorganization gives each snapshot and transaction of
 /// `reorg`'s job: `kv.Priority`, `kv.ResourceGroupTagger` and
 /// `kv.ResourceGroupName`.
-fn set_job_options(txn: &mut dyn Transaction, reorg: &AddIndexReorg, disk_full_opt: DiskFullOpt) {
+fn set_job_options(store: &dyn Storage, txn: &mut dyn Transaction, reorg: &AddIndexReorg, disk_full_opt: DiskFullOpt) {
     let priority = tidb_kv::Priority::from_raw(reorg.priority as isize);
     txn.set_write_level(tidb_kv::TxnWriteLevel { priority, disk_full_opt });
-    if let Some(tagger) = crate::job_ctx::get_resource_group_tagger_for_top_sql(reorg.job_id) {
+    let job = crate::job_ctx::JobKey::new(store.keyspace_id(), reorg.job_id);
+    let keyspace = std::sync::Arc::new(tidb_keyspace::KeyspaceContext::new(store.get_keyspace(), None));
+    if let Some(tagger) = crate::job_ctx::get_resource_group_tagger_for_top_sql(job, Some(&keyspace)) {
         txn.set_resource_group_tagger(&tagger);
     }
-    txn.set_resource_group_name(&crate::job_ctx::job_resource_group_name(reorg.job_id, None));
+    txn.set_resource_group_name(&crate::job_ctx::job_resource_group_name(job, None));
 }
 
 /// Go `store.GetSnapshot(ver)` with the options `iterateSnapshotKeys` and
@@ -283,11 +286,13 @@ fn set_job_options(txn: &mut dyn Transaction, reorg: &AddIndexReorg, disk_full_o
 fn reorg_snapshot(store: &dyn Storage, ver: u64, reorg: &AddIndexReorg) -> Arc<dyn ClusterSnapshot> {
     let snap = store.get_snapshot(ver);
     snap.set_priority(tidb_kv::Priority::from_raw(reorg.priority as isize));
-    if let Some(tagger) = crate::job_ctx::get_resource_group_tagger_for_top_sql(reorg.job_id) {
+    let job = crate::job_ctx::JobKey::new(store.keyspace_id(), reorg.job_id);
+    let keyspace = std::sync::Arc::new(tidb_keyspace::KeyspaceContext::new(store.get_keyspace(), None));
+    if let Some(tagger) = crate::job_ctx::get_resource_group_tagger_for_top_sql(job, Some(&keyspace)) {
         snap.set_resource_group_tagger(&tagger);
     }
-    snap.set_resource_group_name(&crate::job_ctx::job_resource_group_name(reorg.job_id, None));
-    snap.set_request_source(&crate::job_ctx::backfill_request_source(reorg.job_id));
+    snap.set_resource_group_name(&crate::job_ctx::job_resource_group_name(job, None));
+    snap.set_request_source(&crate::job_ctx::backfill_request_source(job));
     Arc::from(snap)
 }
 
@@ -677,9 +682,11 @@ impl ReorgSlot {
                 let rows = Arc::new(AtomicI64::new(reorg.row_count));
                 let reorg_warnings = Arc::new(Mutex::new(Vec::new()));
                 let (thread_rows, thread_warnings) = (Arc::clone(&rows), Arc::clone(&reorg_warnings));
-                tidb_goruntime::go::spawn_os_thread(tidb_cpuprofile::labels::inherit(move || {
+                // The reorganization reads the vardef values of the
+                // keyspace whose DDL step starts it (design §6.3).
+                tidb_goruntime::go::spawn_os_thread(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                     let _ = done_tx.send(reorg_fn(thread_rows, thread_warnings));
-                }));
+                })));
                 ReorgCtx {
                     step_cancelled: Arc::clone(step_cancelled),
                     done,
@@ -1118,10 +1125,11 @@ pub static TEST_REORG_GOROUTINE_RUNNING: std::sync::LazyLock<(
 fn update_config_from_sys_tbl(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &AddIndexReorg,
+    vardef: &tidb_vardef::VardefSnapshot,
 ) -> Option<(usize, usize)> {
     let job = latest_alterable_job(sess_pool, reorg.job_id)?;
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkReorgWorkerCnt", &mut job.clone());
-    Some((crate::cluster_ddl::add_index::job_concurrency(&job), crate::cluster_ddl::add_index::job_batch_size(&job)))
+    Some((crate::cluster_ddl::add_index::job_concurrency(&job, vardef), crate::cluster_ddl::add_index::job_batch_size(&job, vardef)))
 }
 
 /// Go's local `reorgFn` (`addTableIndex`, `updatePhysicalTableRow`,
@@ -1306,12 +1314,14 @@ impl<S: StoreClient> LocalReorg<'_, S> {
             );
         }
         let counters = crate::backfill_metrics::BackfillCounters::new(self.reorg, handle.physical_id);
+        let vardef = tidb_vardef::snapshot::current();
         let backfill_data = |start: &[u8], end: &[u8], batch_size: usize| match index_id {
             Some(index_id) => merge_temp_index_batch(
                 "AddIndexMergeDataInTxn",
                 self.opener,
                 self.backfiller,
                 self.reorg,
+                &vardef,
                 handle.physical_id,
                 index_id,
                 start,
@@ -1335,6 +1345,7 @@ impl<S: StoreClient> LocalReorg<'_, S> {
                 self.opener,
                 self.backfiller,
                 self.reorg,
+                &vardef,
                 handle.physical_id,
                 start,
                 end,
@@ -1344,7 +1355,7 @@ impl<S: StoreClient> LocalReorg<'_, S> {
                 self.step_cancelled,
             ),
         };
-        let reload_config = || update_config_from_sys_tbl(self.sess_pool, self.reorg);
+        let reload_config = || update_config_from_sys_tbl(self.sess_pool, self.reorg, &vardef);
         let range_end_key = |start: &[u8], end: &[u8]| {
             let snap = reorg_snapshot(self.opener, u64::MAX, self.reorg);
             table_backfill::get_range_end_key(&snapshot_tables(snap), start, end)
@@ -1360,7 +1371,7 @@ impl<S: StoreClient> LocalReorg<'_, S> {
         let region_store = self.backfiller.region_store();
         let job_query = self.reorg.query.to_utf8_lossy_go();
         let exec = BackfillExecutor {
-            job_id: self.reorg.job_id,
+            job: crate::job_ctx::JobKey::new(self.opener.keyspace_id(), self.reorg.job_id),
             job_query: &job_query,
             worker_type: backfiller_type(self.reorg),
             region_store: region_store.as_deref(),
@@ -1414,6 +1425,7 @@ fn run_batch(
     store: &dyn Storage,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
+    vardef: &tidb_vardef::VardefSnapshot,
     physical_id: i64,
     start: &[u8],
     end: &[u8],
@@ -1434,18 +1446,18 @@ fn run_batch(
         panic!("panic test");
     }
     let opr_start_time = std::time::Instant::now();
-    let ctx = crate::job_ctx::backfill_ctx(reorg.job_id);
+    let ctx = crate::job_ctx::backfill_ctx(crate::job_ctx::JobKey::new(store.keyspace_id(), reorg.job_id));
     let step = run_in_new_txn(&ctx, store, merge_index.is_none(), |txn| {
         if !reorg_runnable(step_cancelled, check_owner)? {
             return Ok(BatchStep::Interrupted);
         }
-        update_txn_entry_size_limit_if_needed(txn);
+        update_txn_entry_size_limit_if_needed(txn, vardef);
         // Go `cleanUpIndexWorker.BackfillData`: it frees space.
         let disk_full_opt = match reorg.clean_up_global_index {
             true => DiskFullOpt::AllowedOnAlmostFull,
             false => DiskFullOpt::NotAllowedOnFull,
         };
-        set_job_options(txn, reorg, disk_full_opt);
+        set_job_options(store, txn, reorg, disk_full_opt);
         // Go `updateColumnWorker.BackfillData`: TiCDC does not want a column
         // change's rewritten rows.
         if reorg.column.is_some() {
@@ -1539,6 +1551,7 @@ pub(super) fn merge_temp_index_batch(
     store: &dyn Storage,
     backfiller: &dyn IndexBackfiller,
     reorg: &AddIndexReorg,
+    vardef: &tidb_vardef::VardefSnapshot,
     physical_id: i64,
     index_id: i64,
     start: &[u8],
@@ -1557,6 +1570,7 @@ pub(super) fn merge_temp_index_batch(
             store,
             backfiller,
             reorg,
+            vardef,
             physical_id,
             start,
             end,
@@ -1740,6 +1754,10 @@ mod tests {
     struct FortyRows;
 
     impl tidb_ddl_build::session_pool::DdlSessionPool for FortyRows {
+        fn keyspace_id(&self) -> u32 {
+            u32::MAX
+        }
+
         fn system_session(&self) -> Box<dyn tidb_ddl_build::session_context::DdlSessionContext> {
             unreachable!("only the estimated row count is read")
         }

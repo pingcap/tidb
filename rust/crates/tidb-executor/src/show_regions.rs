@@ -378,6 +378,7 @@ pub fn fetch_show_distributions(
     partitions: &[String],
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
     let target = resolve(catalog, database, table_name, "show table distributions")?;
+    let scope = crate::region_keyspace::SchedulerScope::current()?;
     let (physical_ids, _) = covered_ids(target, partitions)?;
     // Go: the named partitions (lowercased) or every definition, else the
     // table's own lowercased name.
@@ -394,10 +395,13 @@ pub fn fetch_show_distributions(
     };
     let mut rows = Vec::new();
     for (pid, partition_name) in physical_ids.into_iter().zip(partition_names) {
-        let (start_key, end_key) = keyspace.encode_region_range(
-            &tidb_tablecodec::table_key::gen_table_prefix(pid),
-            &tidb_tablecodec::table_key::gen_table_prefix(pid + 1),
-        );
+        let start = &tidb_tablecodec::table_key::gen_table_prefix(pid);
+        let end = &tidb_tablecodec::table_key::gen_table_prefix(pid + 1);
+        let (start_key, end_key) = if tidb_keyspace::is_multi_keyspace_mode() {
+            scope.region_range(start, end)
+        } else {
+            keyspace.encode_region_range(start, end)
+        };
         // todo: support engine type
         let resp = tidb_domain_infosync::region::get_region_distribution_by_key_range(&start_key, &end_key, "")
             .map_err(|error| DriverError::Mysql(MysqlError::unknown(error)))?;

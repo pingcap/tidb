@@ -2133,7 +2133,7 @@ fn the_async_load_takes_each_queued_item_once() {
     .unwrap()
     .parse()
     .unwrap();
-    let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
+    let needed = domain.factory().load_workers();
     let item = |table_id, id, is_index| tidb_model::TableItemID { table_id, id, is_index, is_sync_load_failed: false };
     let mut status = || {
         row_text(session.run("show stats_histograms where table_name = 'async_load'"))
@@ -2151,11 +2151,11 @@ fn the_async_load_takes_each_queued_item_once() {
         (item(table_id, 99, true), true),
         (item(table_id + 1000, 1, false), true),
     ] {
-        needed.insert(queued, full);
+        needed.queue_async_load(queued, full);
     }
     domain.load_needed_histograms().unwrap();
     assert_eq!(status(), ["a allLoaded", "b allEvicted", "c allEvicted", "ia allLoaded"]);
-    assert!(needed.all_items().is_empty());
+    assert!(needed.async_load_items().is_empty());
 
     // A bound that is no value of the column.
     session
@@ -2164,7 +2164,7 @@ fn the_async_load_takes_each_queued_item_once() {
     session
         .run(&format!("insert into mysql.stats_buckets (table_id, is_index, hist_id, bucket_id, count, repeats, upper_bound, lower_bound) values ({table_id}, 0, 3, 0, 1, 1, 'x', 'x')"))
         .unwrap();
-    needed.insert(item(table_id, 3, false), true);
+    needed.queue_async_load(item(table_id, 3, false), true);
     assert!(domain.load_needed_histograms().is_err());
-    assert!(needed.all_items().is_empty());
+    assert!(needed.async_load_items().is_empty());
 }

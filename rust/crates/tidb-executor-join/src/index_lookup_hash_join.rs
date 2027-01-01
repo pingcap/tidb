@@ -741,3 +741,6 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
         &self.meta
     }
 }
+
+#[cfg(test)]
+mod worker_progress;

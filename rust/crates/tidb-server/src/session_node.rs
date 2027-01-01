@@ -28,6 +28,7 @@ use crate::sql_node::{ConcurrentSqlNode, ConnectionTracker, SqlNodeError};
 
 /// A booted node, ready to serve.
 pub(crate) struct SessionNode<'a> {
+    pub registry: Option<&'a Arc<crate::keyspace_registry::KeyspaceRegistry>>,
     pub config: &'a NodeConfig,
     pub factory: &'a Arc<Domain>,
     pub users: &'a Arc<ConfiguredUserStore>,
@@ -57,7 +58,7 @@ pub(crate) fn serve(node: SessionNode<'_>) -> (Result<(), RunConfiguredNodeError
 
 fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Result<(), RunConfiguredNodeError> {
     let SessionNode {
-        config, factory, users, store, schema_version, skipped_tables, stats, init_stats_done, regions, auto_id, gc_resolve_locks,
+        registry, config, factory, users, store, schema_version, skipped_tables, stats, init_stats_done, regions, auto_id, gc_resolve_locks,
     } = node;
     let startup_failure = |error: SqlNodeError| {
         emit_connections_startup_failure(&error);
@@ -67,6 +68,11 @@ fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Resul
     let mut listener = ConcurrentSqlNode::new(config, Arc::clone(factory), Arc::clone(users))
         .map_err(startup_failure)?
         .with_auto_id_service(auto_id.clone());
+    if let Some(registry) = registry {
+        let tls = listener.tls_manager();
+        registry.set_tls(tls.clone(), tls.variables());
+        listener = listener.with_router(Arc::clone(registry) as Arc<dyn crate::keyspace_registry::ConnectionRouter<_>>);
+    }
     listener.prepare_for_activation().map_err(startup_failure)?;
     // Go `signal.SetupSignalHandler`, before `Server.Run`.
     let shutdown = listener.shutdown_handle();

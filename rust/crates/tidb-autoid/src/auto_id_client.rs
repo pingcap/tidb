@@ -203,8 +203,9 @@ impl Discovery {
                 is_unsigned: request.unsigned,
                 base: request.new_base,
                 force: request.force,
-                // Go singlePointAlloc.rebaseRPC omits keyspace on this request.
-                keyspace: None,
+                // Go's singlePointAlloc.rebaseRPC omits it; a multi-keyspace
+                // node serves several.
+                keyspace: Some(autoid::rebase_request::Keyspace::KeyspaceId(request.keyspace_id)),
             })
             .await;
         match response {

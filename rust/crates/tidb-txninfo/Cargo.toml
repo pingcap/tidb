@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 description = "TiDB pkg/session/txninfo: transaction info and summaries (Rust)."
 
-
 [lints]
 workspace = true
 

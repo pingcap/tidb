@@ -25,6 +25,8 @@ use tidb_jemalloc as _;
 
 mod converter;
 mod history;
+mod keyspace_managers;
+
 #[cfg(feature = "mock")]
 pub mod mock;
 mod nodes;
@@ -33,6 +35,7 @@ mod subtask_table;
 mod task_state;
 mod task_table;
 
+pub use keyspace_managers::KeyspaceManagers;
 pub use converter::{row2_sub_task, row2_task, task_id_to_key};
 pub use history::{
     classify_task_error, validate_history_task_page_size, HistoryTaskPage, HistoryTaskSummary, TaskCleanupInfo, TaskCleanupInfoGetter,
@@ -311,6 +314,9 @@ static DXF_SVC_TASK_MGR: tidb_goruntime::sync::RwLock<Option<Arc<TaskManager>>> 
 /// # Errors
 /// No task manager is set.
 pub fn get_task_manager() -> Result<Arc<TaskManager>> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return keyspace_managers::own();
+    }
     TASK_MANAGER_INSTANCE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -328,6 +334,9 @@ pub fn set_task_manager(is: Option<Arc<TaskManager>>) {
 /// # Errors
 /// The needed task manager is not set.
 pub fn get_dxf_svc_task_mgr() -> Result<Arc<TaskManager>> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return keyspace_managers::service();
+    }
     if tidb_config_kerneltype::is_next_gen()
         && tidb_config::config_tree::config::get_global_keyspace_name() != tidb_keyspace::SYSTEM
     {

@@ -75,6 +75,7 @@ pub fn run_unistore_cluster_session(
         config: &config,
         factory: &factory,
         users: &users,
+        registry: None,
         store: "unistore",
         schema_version,
         skipped_tables: "",

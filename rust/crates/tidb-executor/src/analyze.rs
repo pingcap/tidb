@@ -580,7 +580,7 @@ fn build_collector_parts(
     tidb_goruntime::thread::scope(|scope| {
         for _ in 0..concurrency.clamp(1, total.max(1)) {
             let (task_rx, built, failure, build) = (task_rx.clone(), &built, &failure, &build);
-            scope.spawn(tidb_cpuprofile::labels::inherit(move || {
+            scope.spawn(tidb_cpuprofile::labels::inherit(tidb_vardef::snapshot::inherit(move || {
                 // Go `subBuildWorker`.
                 let log = |fields: &[tidb_log::Field]| {
                     tidb_logutil::bg_logger().warn("analyze subBuildWorker panicked", fields);
@@ -606,7 +606,7 @@ fn build_collector_parts(
                         .expect("build failure")
                         .replace(AnalyzeError::Unsupported(panic.rendered_message().to_owned()));
                 }
-            }));
+            })));
         }
     });
     if let Some(error) = failure.into_inner().expect("build failure") {

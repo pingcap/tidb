@@ -82,7 +82,7 @@ fn test_fetch_show_brie() {
 
 /// Go's `modifyStore` failpoint set to `tikv`, held exclusively: the
 /// failpoint is process-wide and its guard disables it on drop.
-fn tikv_store() -> (tidb_failpoint::Guard, tidb_goruntime::sync::MutexGuard<'static, ()>) {
+pub(super) fn tikv_store() -> (tidb_failpoint::Guard, tidb_goruntime::sync::MutexGuard<'static, ()>) {
     static STORE_TYPE: Mutex<()> = Mutex::new(());
     let lock = STORE_TYPE.lock().unwrap_or_else(|e| e.into_inner());
     // Tuple fields drop in order: the failpoint is disabled before unlocking.
@@ -93,7 +93,7 @@ fn tikv_store() -> (tidb_failpoint::Guard, tidb_goruntime::sync::MutexGuard<'sta
     (failpoint, lock)
 }
 
-fn parse_brie(sql: &str) -> BrieStmt {
+pub(super) fn parse_brie(sql: &str) -> BrieStmt {
     let tidb_ast::Stmt::Admin(admin) = tidb_parser::parse(sql).unwrap() else {
         panic!()
     };

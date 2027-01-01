@@ -75,8 +75,8 @@ pub(super) enum TableRecordOutcome {
 
 /// What [`write_physical_table_record`] runs its tasks with.
 pub(super) struct BackfillExecutor<'a> {
-    /// Go `job.ID`.
-    pub job_id: i64,
+    /// Go `job.ID`, with its DDL's keyspace.
+    pub job: crate::job_ctx::JobKey,
     /// Go `job.Query`.
     pub job_query: &'a str,
     /// Go `backfillerType.String()`.
@@ -123,7 +123,7 @@ impl ReorgBackfillTask {
             exec.physical_id,
             hex::encode(&self.start_key),
             hex::encode(&self.end_key),
-            exec.job_id
+            exec.job.job_id
         )
     }
 }
@@ -407,7 +407,7 @@ fn handle_backfill_task(
                     result.done = true;
                     tidb_failpoint::inject_call(
                         "github.com/pingcap/tidb/pkg/ddl/afterHandleBackfillTask",
-                        &mut exec.job_id.clone(),
+                        &mut exec.job.job_id.clone(),
                     );
                     info(
                         "backfill worker finish task",
@@ -502,7 +502,7 @@ pub(super) fn write_physical_table_record(
                 let _done = Done(wg);
                 let logger = tidb_ddl_logutil::ddl_logger().with_fields(&[
                     tidb_log::Field::string("worker", format!("backfill-worker {id}, tp {}", exec.worker_type)),
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(exec.job_id)),
+                    tidb_log::Field::new("jobID", tidb_log::Value::I64(exec.job.job_id)),
                 ]);
                 let mut exited = false;
                 while !worker_closed.load(Ordering::SeqCst) {
@@ -512,7 +512,7 @@ pub(super) fn write_physical_table_record(
                         }
                         return;
                     };
-                    crate::job_ctx::attach_top_profiling_info(exec.job_id, exec.job_query);
+                    crate::job_ctx::attach_top_profiling_info(exec.job, exec.job_query);
                     if logger.enabled(tidb_log::Level::Debug) {
                         logger.debug(
                             "backfill worker got task",
@@ -686,7 +686,7 @@ pub(super) fn write_physical_table_record(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "backfill worker failed",
                     &[
-                        tidb_log::Field::new("job ID", tidb_log::Value::I64(exec.job_id)),
+                        tidb_log::Field::new("job ID", tidb_log::Value::I64(exec.job.job_id)),
                         tidb_log::Field::new("total added count", tidb_log::Value::I64(total.load(Ordering::SeqCst))),
                         hex_field("start key", start_key),
                         hex_field("result next key", &result.next_key),
@@ -834,7 +834,7 @@ mod tests {
         let updates = Mutex::new(Vec::new());
         let update = |key: &[u8]| updates.lock().unwrap().push(key.to_vec());
         let exec = BackfillExecutor {
-            job_id: 7,
+            job: crate::job_ctx::JobKey::new(u32::MAX, 7),
             job_query: "ALTER TABLE t ADD INDEX i (a)",
             worker_type: "add index",
             region_store: Some(&Regions),
@@ -955,7 +955,7 @@ mod tests {
         let range_end = |_: &[u8], end: &[u8]| Ok(end.to_vec());
         let update = |_: &[u8]| {};
         let exec = BackfillExecutor {
-            job_id: 7,
+            job: crate::job_ctx::JobKey::new(u32::MAX, 7),
             job_query: "",
             worker_type: "add index",
             region_store: Some(&Regions),

@@ -15,28 +15,35 @@
 //! Domain's leased numeric server identity and connection-admission lifetime.
 //! Go `domain.go`: acquireServerID, proposeServerID, refreshServerIDTTL,
 //! serverIDKeeper and releaseServerID. Connection IDs consume this live owner.
-
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+//!
+//! A multi-keyspace node (`rust/docs/design/2026-11-24-multi-keyspace-server.md`,
+//! §6.6) holds one ID for the whole process: it reserves a candidate in
+//! SYSTEM's namespace ([`ServerIdAuthority::new_process_reservation`]), then
+//! the same ID in each tenant's namespace with the key, lease and CAS above
+//! ([`ServerIdAuthority::new_tenant_reservation`]). A tenant reservation
+//! never proposes another ID: a collision fails it.
 
 use tidb_domain_serverinfo::serverinfo_syncer::Syncer;
-use tidb_ddl_util::put_kv_to_etcd;
-use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
-use tidb_gocontext::GoContext as _;
-use tidb_gocontext::{CancelFunc, Context};
-use tidb_goruntime::sync::Mutex;
-use tidb_log::{Field, Value};
+use tidb_pd_client::{EtcdClient, EtcdError};
 use tidb_logutil::{bg_logger, zap_error};
-use tidb_pd_client::EtcdClient;
-use tidb_util::etcd::Session;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tidb_goruntime::chan as mpsc;
+use tidb_goruntime::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
+
+// Only confirmed expiry retires a claim immediately. A transport failure
+// follows the keeper's normal loss timeout.
+fn refresh_lease(client: &EtcdClient, lease: i64) -> Result<bool, EtcdError> {
+    match client.lease_keep_alive_once(lease) {
+        Ok(ttl) => Ok(ttl > 0),
+        Err(EtcdError::LeaseExpired) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
 
 const SERVER_ID_PATH: &str = "/tidb/server_id";
-/// Go `refreshServerIDRetryCnt`.
-const REFRESH_SERVER_ID_RETRY_CNT: usize = 3;
-const ACQUIRE_SERVER_ID_TIMEOUT: Duration = Duration::from_secs(10);
-/// Go `acquire32BitsServerIDRetryCnt`.
-const ACQUIRE_32BITS_SERVER_ID_RETRY_CNT: i64 = 3;
 
 /// Source timing policy; tests can shorten intervals without changing production.
 #[derive(Clone, Copy)]
@@ -70,9 +77,23 @@ type KillConnections = Arc<dyn Fn() + Send + Sync>;
 pub struct ServerIdAuthority {
     id: AtomicU64,
     lost: AtomicBool,
+    /// Counts the losses of the lease: an [`AdmissionTicket`] taken before
+    /// one admits nothing after it.
+    generation: AtomicU64,
+    /// Held shared while an admitted connection registers, and exclusively
+    /// while a loss retires the registered connections, so a registration
+    /// either precedes the retirement (which then retires it) or sees the
+    /// loss and does not happen.
+    admission: RwLock<()>,
     enable_32bits: bool,
     etcd: Option<Arc<EtcdClient>>,
     kill_connections: Mutex<Option<KillConnections>>,
+    /// A tenant reservation's process reservation, whose ID it reserves.
+    process: Option<Arc<ServerIdAuthority>>,
+    /// Whether a lost lease retires the connections (Go). A multi-keyspace
+    /// process reservation only closes admission: each tenant's own
+    /// reservation retires that tenant's connections.
+    retire_on_loss: bool,
 }
 impl ServerIdAuthority {
     /// A nil etcd client is Go's standalone mode, with numeric identity one.
@@ -82,10 +103,95 @@ impl ServerIdAuthority {
         Arc::new(Self {
             id: AtomicU64::new(if clustered { 0 } else { 1 }),
             lost: AtomicBool::new(clustered),
+            generation: AtomicU64::new(0),
+            admission: RwLock::new(()),
             enable_32bits,
             etcd,
             kill_connections: Mutex::new(None),
+            process: None,
+            retire_on_loss: true,
         })
+    }
+    /// A multi-keyspace process's candidate ID, reserved in SYSTEM's
+    /// namespace `etcd` like [`Self::new`]'s (64-bit IDs only). Losing it
+    /// closes new handshakes on the whole process but retires no connection;
+    /// the keeper then acquires a fresh candidate.
+    #[must_use]
+    pub fn new_process_reservation(etcd: Arc<EtcdClient>) -> Arc<Self> {
+        Arc::new(Self {
+            id: AtomicU64::new(0),
+            lost: AtomicBool::new(true),
+            generation: AtomicU64::new(0),
+            admission: RwLock::new(()),
+            enable_32bits: false,
+            etcd: Some(etcd),
+            kill_connections: Mutex::new(None),
+            process: None,
+            retire_on_loss: false,
+        })
+    }
+    /// `process`'s ID, reserved in a tenant's namespace `etcd` with the key,
+    /// lease and CAS of [`Self::new`]. It never proposes an ID of its own:
+    /// an ID already leased there fails the reservation. Losing the lease
+    /// retires the tenant's connections, as Go does for its node's.
+    #[must_use]
+    pub fn new_tenant_reservation(etcd: Arc<EtcdClient>, process: Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            id: AtomicU64::new(0),
+            lost: AtomicBool::new(true),
+            generation: AtomicU64::new(0),
+            admission: RwLock::new(()),
+            enable_32bits: false,
+            etcd: Some(etcd),
+            kill_connections: Mutex::new(None),
+            process: Some(process),
+            retire_on_loss: true,
+        })
+    }
+    /// Whether this identity may admit a connection: its lease is held and,
+    /// for a tenant reservation, its process holds its own lease on the
+    /// same ID.
+    #[must_use]
+    pub fn admits(&self) -> bool {
+        !self.is_lost()
+            && self
+                .process
+                .as_ref()
+                .is_none_or(|process| !process.is_lost() && process.id() == self.id())
+    }
+    /// The [`Greeting`] of the connection whose ID is allocated next from
+    /// this identity, taken before the allocation; `None` while its lease is
+    /// lost.
+    #[must_use]
+    pub fn greeting(&self) -> Option<Greeting> {
+        // The loss count first: a loss sets `lost` before it counts, so a
+        // held lease read after it was held under this count (or a later
+        // loss makes the count stale).
+        let generation = self.generation.load(Ordering::Acquire);
+        (!self.is_lost()).then_some(Greeting { generation })
+    }
+    /// A ticket for a connection greeted with server ID `greeted` under
+    /// `greeting` (of [`Self::admission`]), if this identity admits it now:
+    /// it holds its lease, on `greeted`, and the identity that greeted the
+    /// connection has held its own lease since the greeting. The ticket
+    /// admits the connection's registration only while all of that still
+    /// holds and neither lease was lost in between
+    /// ([`AdmissionTicket::register`]).
+    #[must_use]
+    pub fn admission_ticket(self: &Arc<Self>, greeted: u64, greeting: Greeting) -> Option<AdmissionTicket> {
+        let ticket = AdmissionTicket {
+            authority: Arc::clone(self),
+            greeted,
+            generation: self.generation.load(Ordering::Acquire),
+            greeting,
+        };
+        ticket.admits().then_some(ticket)
+    }
+    /// The identity whose loss stops new handshakes: a tenant reservation's
+    /// process reservation, otherwise this one.
+    #[must_use]
+    pub fn admission(self: &Arc<Self>) -> Arc<Self> {
+        self.process.clone().unwrap_or_else(|| Arc::clone(self))
     }
     /// Numeric ID read by both globalconn and server-info serialization.
     #[must_use]
@@ -104,105 +210,161 @@ impl ServerIdAuthority {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = kill;
     }
-    /// Go `onConnectionToPDLost`: kills all connections, to avoid the
-    /// possibility that another TiDB instance acquires the same server ID and
-    /// generates a same connection ID, which will lead to a wrong connection
-    /// killed.
-    fn on_connection_to_pd_lost(&self) {
-        bg_logger().warn("lost connection to PD", &[]);
-        self.lost.store(true, Ordering::Release);
-        let kill = self
-            .kill_connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(kill) = kill {
-            kill();
+    fn mark_lost(&self) {
+        let _admission = self.admission.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.lost.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if self.retire_on_loss {
+            let kill = self
+                .kill_connections
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(kill) = kill {
+                kill();
+            }
         }
     }
 }
 
-fn server_id_field(server_id: u64) -> Field {
-    Field::new("serverID", Value::U64(server_id))
+/// The identity a connection was greeted with
+/// ([`ServerIdAuthority::greeting`]): the loss count of the reservation
+/// whose ID its connection ID carries. A connection greeted before a loss
+/// is not admitted after it, even once the same ID is held again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Greeting {
+    generation: u64,
 }
 
-/// Go `strconv.FormatInt(int64(session.Lease()), 16)`.
-fn lease_id_field(session: &Session) -> Field {
-    Field::new("lease id", Value::Str(format!("{:x}", session.lease())))
-}
-
-/// What Go's `Domain` keeps for its server ID.
-struct ServerIdState {
+/// A connection's admission under the identity it was greeted with
+/// ([`ServerIdAuthority::admission_ticket`]).
+pub struct AdmissionTicket {
     authority: Arc<ServerIdAuthority>,
-    etcd: Arc<EtcdClient>,
-    syncer: Arc<Syncer>,
-    session: Option<Arc<Session>>,
-    last_succeed: Option<Instant>,
-    policy: ServerIdIntervals,
+    greeted: u64,
+    /// The authority's loss count when the ticket was taken.
+    generation: u64,
+    /// The greeting identity's ([`ServerIdAuthority::admission`]) loss
+    /// count when the connection was greeted.
+    greeting: Greeting,
+}
+impl AdmissionTicket {
+    /// Runs `register` (the connection's process registration) if the
+    /// identity still admits the greeted ID, with no loss of its lease since
+    /// the ticket was taken and none of the greeting identity's since the
+    /// greeting; `None` otherwise, and nothing is registered. Either loss
+    /// waits for a running `register`: a tenant's then retires what it
+    /// registered.
+    pub fn register<R>(&self, register: impl FnOnce() -> R) -> Option<R> {
+        let greeter = self.authority.admission();
+        // Both identities' admission locks, the greeting identity's first;
+        // a loss takes only its own.
+        let _greeter = (!Arc::ptr_eq(&greeter, &self.authority))
+            .then(|| greeter.admission.read().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let _admission = self.authority.admission.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.admits().then(register)
+    }
+    fn admits(&self) -> bool {
+        let authority = &self.authority;
+        authority.admission().generation.load(Ordering::Acquire) == self.greeting.generation
+            && authority.generation.load(Ordering::Acquire) == self.generation
+            && authority.admits()
+            && authority.id() == self.greeted
+    }
 }
 
-impl ServerIdState {
-    /// Go `retrieveServerIDSession`.
-    fn retrieve_server_id_session(&mut self) -> Result<Arc<Session>, String> {
-        if let Some(session) = &self.session {
-            return Ok(Arc::clone(session));
+struct LeaseState {
+    authority: Arc<ServerIdAuthority>,
+    lease: Option<i64>,
+    last_success: Option<Instant>,
+    policy: ServerIdIntervals,
+    /// The claim is held but its server info is not yet published: the
+    /// keeper publishes before it reopens admission.
+    unpublished: bool,
+}
+impl LeaseState {
+    fn acquire(&mut self, syncer: &Syncer, stop: &mpsc::Receiver<()>) -> Result<(), String> {
+        if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return Err("server-ID keeper stopped".into());
         }
-        let session = Session::new(&Context::background(), Arc::clone(&self.etcd), self.policy.ttl.as_secs() as i64)
-            .inspect_err(|error| {
-                bg_logger().error("retrieveServerIDSession.Grant fail", &[zap_error(error)]);
-            })?;
-        Ok(Arc::clone(self.session.insert(Arc::new(session))))
-    }
-
-    /// Go `acquireServerID`.
-    fn acquire_server_id(&mut self, ctx: &Context) -> Result<(), String> {
         self.authority.id.store(0, Ordering::Release);
-
-        let session = self.retrieve_server_id_session()?;
-
-        let mut conflict_cnt = 0;
+        let etcd = self
+            .authority
+            .etcd
+            .as_ref()
+            .expect("cluster keeper has etcd");
+        // Go's concurrency.Session independently signals expiration. During
+        // recovery, recheck it before reusing a claim lease after an outage.
+        if let Some(lease) = self.lease {
+            if !refresh_lease(etcd, lease)? {
+                self.lease = None;
+            }
+        }
+        let lease = match self.lease {
+            Some(lease) => lease,
+            None => {
+                let lease = etcd.lease_grant(self.policy.ttl.as_secs() as i64)?.0;
+                self.lease = Some(lease);
+                lease
+            }
+        };
+        let mut conflicts = 0;
         loop {
-            if let Some(error) = ctx.err() {
-                return Err(error.to_string());
+            if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                return Err("server-ID keeper stopped".into());
             }
-            let propose_server_id = if self.authority.enable_32bits {
-                self.propose_server_id(conflict_cnt)?
-            } else {
-                // get a random serverID: [1, MaxServerID64]
-                random_id(1, MAX_SERVER_ID64)?
+            let id = match &self.authority.process {
+                Some(process) if process.is_lost() || process.id() == 0 => {
+                    return Err("the process holds no server ID to reserve".into());
+                }
+                Some(process) => process.id(),
+                None => self.propose(syncer, conflicts)?,
             };
-
-            let key = format!("{SERVER_ID_PATH}/{propose_server_id}");
-            // Go's `childCtx` of `acquireServerIDTimeout`.
-            let claimed = self.etcd.create_or_get_with_lease_with_timeout(
-                key.as_bytes(),
-                b"0",
-                session.lease(),
-                ACQUIRE_SERVER_ID_TIMEOUT,
-            )?;
-            if !claimed.created {
-                bg_logger().info(
-                    "propose serverID exists, try again",
-                    &[Field::new("proposeServerID", Value::U64(propose_server_id))],
-                );
-                ctx.sleep(self.policy.collision_retry);
-                conflict_cnt += 1;
-                continue;
+            let key = format!("{SERVER_ID_PATH}/{id}");
+            // A key under this keeper's own live lease is its own claim,
+            // left from before a refresh failure that did not expire it.
+            let claim = etcd.create_or_get_with_lease(key.as_bytes(), b"0", lease)?;
+            if claim.created || claim.existing.is_some_and(|entry| entry.lease == lease) {
+                self.authority.id.store(id, Ordering::Release);
+                return Ok(());
             }
-
-            self.authority.id.store(propose_server_id, Ordering::Release);
-            bg_logger().info("acquireServerID", &[server_id_field(propose_server_id), lease_id_field(&session)]);
-            return Ok(());
+            if self.authority.process.is_some() {
+                // Switching IDs would orphan the process's greeted connections.
+                return Err(collision(syncer, id));
+            }
+            conflicts += 1;
+            if !matches!(
+                stop.recv_timeout(self.policy.collision_retry),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                return Err("server-ID keeper stopped".into());
+            }
         }
     }
-
-    /// Go `proposeServerID`: proposes a server ID by random.
-    fn propose_server_id(&self, conflict_cnt: i64) -> Result<u64, String> {
-        if conflict_cnt < ACQUIRE_32BITS_SERVER_ID_RETRY_CNT {
-            // get existing server IDs. They contain the current TiDB's.
-            let all_server_info = self.syncer.get_all_server_info()?;
-            if all_server_info.len() as f32 <= 0.9 * MAX_SERVER_ID32 as f32 {
-                let server_ids = all_server_info
+    fn propose(&self, syncer: &Syncer, conflicts: usize) -> Result<u64, String> {
+        #[cfg(test)]
+        if let Some(id) = tests::FORCED_CANDIDATES.with(|forced| forced.borrow_mut().pop()) {
+            return Ok(id);
+        }
+        // A test hook for the mixed-fleet check (design §6.6): the first
+        // candidate is the failpoint's ID, so a real second node can be put
+        // on a multi-keyspace node's ID (and moves off it on a collision).
+        if conflicts == 0 {
+            if let Some(id) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/forceServerIDCandidate")
+                .and_then(|value| value.as_int())
+                .and_then(|id| u64::try_from(id).ok())
+            {
+                return Ok(id);
+            }
+        }
+        if !self.authority.enable_32bits {
+            return random_id(1, MAX_SERVER_ID64);
+        }
+        if conflicts < 3 {
+            let peers = syncer.get_all_server_info()?;
+            if peers.len() as f32 <= 0.9 * MAX_SERVER_ID32 as f32 {
+                let ids = peers
                     .values()
                     .map(|info| {
                         info.static_info
@@ -212,120 +374,173 @@ impl ServerIdState {
                     })
                     .collect::<std::collections::HashSet<_>>();
                 for _ in 0..15 {
-                    let rand_server_id = random_id(1, MAX_SERVER_ID32)?;
-                    if !server_ids.contains(&rand_server_id) {
-                        return Ok(rand_server_id);
+                    let id = random_id(1, MAX_SERVER_ID32)?;
+                    if !ids.contains(&id) {
+                        return Ok(id);
                     }
                 }
             }
-            bg_logger().info(
-                "upgrade to 64 bits server ID due to used up",
-                &[Field::new("len(allServerInfo)", Value::I64(all_server_info.len() as i64))],
-            );
-        } else {
-            bg_logger().info(
-                "upgrade to 64 bits server ID due to conflict",
-                &[Field::new("conflictCnt", Value::I64(conflict_cnt))],
-            );
         }
-
-        // upgrade to 64 bits.
         random_id(MAX_SERVER_ID32 + 1, MAX_SERVER_ID64)
     }
-
-    /// Go `refreshServerIDTTL`.
-    fn refresh_server_id_ttl(&mut self) -> Result<(), String> {
-        let session = self.retrieve_server_id_session()?;
-        let server_id = self.authority.id();
-        let key = format!("{SERVER_ID_PATH}/{server_id}");
-        let (ctx, retry_cnt) = (Context::background(), REFRESH_SERVER_ID_RETRY_CNT);
-        let put = put_kv_to_etcd(&ctx, self.etcd.as_ref(), retry_cnt, &key, b"0", Some(session.lease()));
-        match &put {
-            Err(error) => {
-                bg_logger().error("refreshServerIDTTL fail", &[server_id_field(server_id), zap_error(error)]);
+    fn refresh(&mut self) -> Result<(), String> {
+        let etcd = self
+            .authority
+            .etcd
+            .as_ref()
+            .expect("cluster keeper has etcd");
+        let lease = match self.lease {
+            Some(lease) => lease,
+            None => {
+                let lease = etcd.lease_grant(self.policy.ttl.as_secs() as i64)?.0;
+                self.lease = Some(lease);
+                lease
             }
-            Ok(()) => {
-                bg_logger().info("refreshServerIDTTL succeed", &[server_id_field(server_id), lease_id_field(&session)]);
-            }
-        }
-        put
-    }
-
-    /// The `tickerKeepAlive` case of Go `serverIDKeeper`.
-    fn keep_alive(&mut self) {
-        if self.authority.is_lost() {
-            return;
-        }
-        if self.refresh_server_id_ttl().is_ok() {
-            self.last_succeed = Some(Instant::now());
-        } else if !self.policy.lost_timeout.is_zero()
-            && self.last_succeed.is_none_or(|last| last.elapsed() > self.policy.lost_timeout)
-        {
-            self.authority.on_connection_to_pd_lost();
-        }
-    }
-
-    /// The `tickerCheckRestored` case of Go `serverIDKeeper`.
-    fn check_restored(&mut self, exit: &Context) {
-        if self.authority.is_lost() && self.acquire_server_id(exit).is_ok() {
-            // Go `onConnectionToPDRestored`.
-            bg_logger().info("restored connection to PD", &[]);
-            self.authority.lost.store(false, Ordering::Release);
-            self.last_succeed = Some(Instant::now());
-
-            if let Err(error) = self.syncer.store_server_info() {
-                bg_logger().error("StoreServerInfo failed", &[zap_error(&error)]);
-            }
-        }
-    }
-
-    /// The loop of Go `serverIDKeeper`.
-    fn server_id_keeper(&mut self, exit: &Context) {
-        let ticker_keep_alive = tidb_goruntime::chan::tick(self.policy.refresh);
-        let ticker_check_restored = tidb_goruntime::chan::tick(self.policy.retry);
-        let exit_ch = exit.done();
-        while exit.err().is_none() {
-            let session_done = self.session.as_ref().map_or_else(tidb_goruntime::chan::never, |session| session.done());
-            tidb_goruntime::select! {
-                recv(ticker_keep_alive) -> _ => self.keep_alive(),
-                recv(ticker_check_restored) -> _ => self.check_restored(exit),
-                recv(session_done) -> _ => {
-                    // inform that TTL of `serverID` is expired.
-                    //   Should be in `IsLostConnectionToPD` state, as `lostConnectionToPDTimeout` is shorter than
-                    //   `serverIDTTL`. So just drop the session to restart it in `retrieve_server_id_session`.
-                    bg_logger().info("serverIDSession need restart", &[]);
-                    self.session = None;
-                }
-                recv(exit_ch) -> _ => return,
-            }
-        }
-    }
-
-    /// Go `releaseServerID`.
-    fn release_server_id(&mut self) {
-        let server_id = self.authority.id.swap(0, Ordering::AcqRel);
-        if server_id == 0 {
-            return;
-        }
-        // closing session releases attached server id and etcd lease.
-        let Some(session) = self.session.take() else {
-            return;
         };
-        let fields = [server_id_field(server_id), Field::new("leaseID", Value::I64(session.lease()))];
-        match session.close() {
-            Err(error) => {
-                let [server_id, lease_id] = fields;
-                bg_logger().error("releaseServerID fail", &[server_id, lease_id, zap_error(&error)]);
+        // Go concurrency.Session owns lease keepalive independently of the
+        // claim refresh. Both operations run under this retained Rust worker.
+        if !refresh_lease(etcd, lease)? {
+            self.lease = None;
+            self.authority.mark_lost();
+            return Err("server-ID lease expired".into());
+        }
+        let key = format!("{SERVER_ID_PATH}/{}", self.authority.id());
+        tidb_ddl_util::put_kv_to_etcd(
+            &tidb_gocontext::Context::background(), etcd.as_ref(), 3, &key, b"0", Some(lease),
+        )
+    }
+    /// Whether a tenant reservation's process now holds another ID: a
+    /// fresh candidate after its SYSTEM lease was lost.
+    fn process_moved(&self) -> bool {
+        self.authority.process.as_ref().is_some_and(|process| {
+            let id = process.id();
+            id != 0 && !process.is_lost() && id != self.authority.id()
+        })
+    }
+    fn tick(&mut self, now: Instant, syncer: &Syncer, stop: &mpsc::Receiver<()>) {
+        if self.authority.process.is_some()
+            && !self.authority.is_lost()
+            && !self.process_moved()
+            && self
+                .last_success
+                .is_some_and(|last| now.saturating_duration_since(last) < self.policy.refresh)
+        {
+            return;
+        }
+        if !self.authority.is_lost() && self.process_moved() {
+            // The tenant's connections carry the old ID: drain them, then
+            // reserve the process's new ID in their place.
+            bg_logger().warn(
+                "process server ID changed; draining the keyspace and reserving the new ID",
+                &[tidb_log::Field::new("old", tidb_log::Value::U64(self.authority.id()))],
+            );
+            self.release();
+        }
+        if self.authority.is_lost() {
+            // A claim acquired on an earlier tick keeps its lease alive
+            // while its publication is retried.
+            let claimed = if self.unpublished {
+                let refreshed = self.refresh();
+                if let Err(error) = &refreshed {
+                    bg_logger().warn("refreshServerIDTTL before republishing failed", &[zap_error(&error)]);
+                }
+                self.unpublished = self.lease.is_some();
+                refreshed.is_ok()
+            } else {
+                self.acquire(syncer, stop).is_ok()
+            };
+            if claimed {
+                // Publish the new identity before reopening admission; a
+                // failed publication keeps the claim and admission closed.
+                match syncer.store_server_info() {
+                    Ok(()) => {
+                        self.unpublished = false;
+                        self.last_success = Some(now);
+                        self.authority.lost.store(false, Ordering::Release);
+                    }
+                    Err(error) => {
+                        bg_logger().warn("StoreServerInfo after server-ID recovery; admission stays closed", &[zap_error(&error)]);
+                        self.unpublished = true;
+                    }
+                }
             }
-            Ok(()) => bg_logger().info("releaseServerID succeed", &fields),
+        } else {
+            match self.refresh() {
+                Ok(()) => self.last_success = Some(now),
+                Err(error) => {
+                    bg_logger().warn("refreshServerIDTTL failed", &[zap_error(&error)]);
+                    // Go initializes lastSucceedTimestamp to the zero time.
+                    if !self.policy.lost_timeout.is_zero()
+                        && self.last_success.is_none_or(|last| {
+                            now.saturating_duration_since(last) > self.policy.lost_timeout
+                        })
+                    {
+                        self.authority.mark_lost();
+                    }
+                }
+            }
+        }
+    }
+    fn release(&mut self) {
+        self.unpublished = false;
+        self.authority.mark_lost();
+        self.authority.id.store(0, Ordering::Release);
+        if let Some(lease) = self.lease.take() {
+            if let Some(etcd) = &self.authority.etcd {
+                if let Err(error) = etcd.lease_revoke(lease) {
+                    bg_logger().warn("releaseServerID failed", &[zap_error(&error)]);
+                }
+            }
         }
     }
 }
-
-impl Drop for ServerIdState {
-    fn drop(&mut self) {
-        self.release_server_id();
+impl LeaseState {
+    /// [`ServerIdKeeper::start_reserved`]'s reservation, admitting. The
+    /// claim is fresh, so it counts as the last successful refresh: a
+    /// transient refresh error right after it does not lose it.
+    fn reserved(
+        authority: Arc<ServerIdAuthority>,
+        syncer: &Syncer,
+        policy: ServerIdIntervals,
+        stop: &mpsc::Receiver<()>,
+    ) -> Result<Self, String> {
+        let mut state = LeaseState { authority, lease: None, last_success: None, policy, unpublished: false };
+        // A failure drops the state, which revokes the lease.
+        state.acquire(syncer, stop)?;
+        state.last_success = Some(Instant::now());
+        state.authority.lost.store(false, Ordering::Release);
+        Ok(state)
     }
+}
+impl Drop for LeaseState {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A tenant reservation's collision, naming this node and the server-info
+/// record that publishes `id` in the tenant's namespace, if any.
+fn collision(syncer: &Syncer, id: u64) -> String {
+    let node = |info: &tidb_domain_serverinfo::serverinfo::ServerInfo| {
+        format!("{} ({}:{})", info.static_info.id, info.static_info.ip, info.static_info.port)
+    };
+    let holder = syncer
+        .get_all_server_info()
+        .ok()
+        .and_then(|peers| {
+            peers.into_values().find(|info| {
+                info.static_info
+                    .server_id_getter
+                    .as_ref()
+                    .map_or(info.static_info.json_server_id, |get| get())
+                    == id
+            })
+        })
+        .map_or_else(|| "a node without a server-info record".to_owned(), |info| node(&info));
+    format!(
+        "server ID {id} is already leased in this keyspace by {holder}; this node {} does not publish it",
+        node(&syncer.get_local_server_info())
+    )
 }
 
 fn random_id(min: u64, max: u64) -> Result<u64, String> {
@@ -340,48 +555,105 @@ fn random_id(min: u64, max: u64) -> Result<u64, String> {
     }
 }
 
-/// Go `serverIDKeeper`'s goroutine, ended and joined on drop; the server ID
-/// is released with it. Drop precedes etcd retirement.
-pub struct ServerIdKeeper(Option<(CancelFunc, tidb_goruntime::proc::JoinHandle<()>)>);
-
+/// Retained and joined Domain server-ID keeper. Drop precedes etcd retirement.
+pub struct ServerIdKeeper {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
+}
 impl ServerIdKeeper {
-    /// Go `Domain.Init`'s global kill step and `Domain.Start`'s keeper:
-    /// acquires the server ID once, then keeps it until dropped.
+    /// Acquire once at startup, then own refresh/loss/recovery until joined close.
     pub fn start(
         authority: Arc<ServerIdAuthority>,
         syncer: Arc<Syncer>,
         policy: ServerIdIntervals,
     ) -> Result<Self, String> {
-        let Some(etcd) = authority.etcd.clone() else {
-            return Ok(Self(None));
+        if authority.etcd.is_none() {
+            return Ok(Self {
+                stop: None,
+                thread: None,
+            });
+        }
+        let (send, receive) = mpsc::unbounded();
+        let mut state = LeaseState {
+            authority,
+            lease: None,
+            last_success: None,
+            policy,
+            unpublished: false,
         };
-        let mut state = ServerIdState { authority, etcd, syncer, session: None, last_succeed: None, policy };
-        let (exit, cancel) = Context::with_cancel(&Context::background());
-        match state.acquire_server_id(&exit) {
+        match state.acquire(&syncer, &receive) {
             Ok(()) => {
-                state.syncer.store_server_info()?;
+                syncer.store_server_info()?;
                 state.authority.lost.store(false, Ordering::Release);
             }
-            // will retry in `server_id_keeper`
-            Err(error) => bg_logger().error("acquire serverID failed", &[zap_error(&error)]),
+            Err(error) => bg_logger().warn("acquire serverID failed; keeper will retry", &[zap_error(&error)]),
         }
+        Self::run(state, syncer, send, receive)
+    }
+    /// [`Self::start`] for a tenant reservation
+    /// ([`ServerIdAuthority::new_tenant_reservation`]), before `syncer`
+    /// publishes anything: the reservation must succeed now, and the
+    /// caller's first server-info publication then carries the ID. A
+    /// collision or an unreachable etcd is the error, and nothing is left
+    /// leased.
+    pub fn start_reserved(
+        authority: Arc<ServerIdAuthority>,
+        syncer: Arc<Syncer>,
+        policy: ServerIdIntervals,
+    ) -> Result<Self, String> {
+        if authority.process.is_none() || authority.etcd.is_none() {
+            return Err("a tenant reservation needs its process reservation and etcd".into());
+        }
+        let (send, receive) = mpsc::unbounded();
+        let state = LeaseState::reserved(authority, &syncer, policy, &receive)?;
+        Self::run(state, syncer, send, receive)
+    }
+    fn run(
+        mut state: LeaseState,
+        syncer: Arc<Syncer>,
+        send: mpsc::Sender<()>,
+        receive: mpsc::Receiver<()>,
+    ) -> Result<Self, String> {
+        let policy = state.policy;
         let thread = tidb_goruntime::go::Builder::new()
             .name("server-id-keeper".into())
-            .spawn(move || {
-                while !tidb_util::misc::with_recover("domain", "serverIDKeeper", || state.server_id_keeper(&exit)) {
-                    bg_logger().info("recover serverIDKeeper.", &[]);
+            .spawn(move || loop {
+                // A tenant reservation wakes at the retry pace to follow its
+                // process's ID; it still refreshes at the refresh pace.
+                let interval = if state.authority.is_lost() || state.authority.process.is_some() {
+                    policy.retry
+                } else {
+                    policy.refresh
+                };
+                if !matches!(
+                    receive.recv_timeout(interval),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
                 }
-                bg_logger().info("serverIDKeeper exited.", &[]);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    state.tick(Instant::now(), &syncer, &receive)
+                }))
+                .is_err()
+                {
+                    state.authority.mark_lost();
+                    bg_logger().error(
+                        "server-ID keeper recovered panic; admission closed until reacquisition",
+                        &[],
+                    );
+                }
             })
             .map_err(|error| error.to_string())?;
-        Ok(Self(Some((cancel, thread))))
+        Ok(Self {
+            stop: Some(send),
+            thread: Some(thread),
+        })
     }
 }
-
 impl Drop for ServerIdKeeper {
     fn drop(&mut self) {
-        if let Some((cancel, thread)) = self.0.take() {
-            cancel.cancel();
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
@@ -392,55 +664,68 @@ mod tests {
     use super::*;
     use tidb_domain_serverinfo::serverinfo::ServerInfo;
     use tidb_etcd_integration::{Call, ClusterV3, Status};
-    use tidb_pd_client::EtcdKeyValue;
-    use std::sync::atomic::{AtomicI64, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
 
-    /// An etcd member and a client of it.
+    thread_local! {
+        /// Candidates [`LeaseState::propose`] returns first, last pushed
+        /// first: a test's way of forcing two nodes onto one ID.
+        pub(super) static FORCED_CANDIDATES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn force_candidates(ids: &[u64]) {
+        FORCED_CANDIDATES.with(|forced| *forced.borrow_mut() = ids.iter().rev().copied().collect());
+    }
+
     struct Etcd {
         client: Arc<EtcdClient>,
-        cluster: ClusterV3,
+        _cluster: ClusterV3,
+        fail: Arc<AtomicBool>,
+        fail_publish: Arc<AtomicBool>,
+        conflicts: Arc<AtomicUsize>,
     }
-
-    impl Etcd {
-        fn new() -> Self {
+    impl Default for Etcd {
+        fn default() -> Self {
             let cluster = ClusterV3::new();
-            Self { client: cluster.client(), cluster }
-        }
-
-        fn value(&self, key: &str) -> Option<EtcdKeyValue> {
-            self.client.get_key_value(key.as_bytes()).unwrap()
-        }
-
-        /// Whether the member takes puts.
-        fn set_writable(&self, writable: bool) {
-            self.cluster.intercept(move |call, _| match call {
-                Call::Put(_) if !writable => Err(Status::unavailable("unavailable")),
-                _ => Ok(()),
+            let other = cluster.client();
+            let fail = Arc::new(AtomicBool::new(false));
+            let fail_publish = Arc::new(AtomicBool::new(false));
+            let conflicts = Arc::new(AtomicUsize::new(0));
+            let unavailable = Arc::clone(&fail);
+            let publication = Arc::clone(&fail_publish);
+            let taken = Arc::clone(&conflicts);
+            cluster.intercept(move |call, _| {
+                match call {
+                    Call::LeaseKeepAlive(_) if unavailable.load(Ordering::SeqCst) => {
+                        return Err(Status::unavailable("keepalive failed"));
+                    }
+                    Call::Put(request) if publication.load(Ordering::SeqCst)
+                        && !request.key.starts_with(SERVER_ID_PATH.as_bytes()) => {
+                        return Err(Status::unavailable("publication failed"));
+                    }
+                    Call::Txn(request) if request.compare.first().is_some_and(|c| c.key.starts_with(SERVER_ID_PATH.as_bytes()))
+                        && taken.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() => {
+                        other.put(&request.compare[0].key, b"0").unwrap();
+                    }
+                    _ => {}
+                }
+                Ok(())
             });
+            Self { client: cluster.client(), _cluster: cluster, fail, fail_publish, conflicts }
         }
     }
-
-    fn eventually(condition: impl FnMut() -> bool) {
-        tidb_goruntime::testify::eventually(condition, Duration::from_secs(60), Duration::from_millis(5));
-    }
-
-    fn fixture(etcd: &Etcd, name: &str) -> (Arc<ServerIdAuthority>, Arc<Syncer>) {
+    fn fixture(etcd: &Arc<Etcd>, name: &str) -> (Arc<ServerIdAuthority>, Arc<Syncer>) {
         let owner = ServerIdAuthority::new(Some(etcd.client.clone()), true);
         let mut info = ServerInfo::default();
         info.static_info.id = name.into();
         let getter = owner.clone();
         info.static_info.server_id_getter = Some(Arc::new(move || getter.id()));
-        let syncer = Arc::new(Syncer::new_with_status_endpoint_claim(info, Some(etcd.client.clone()), false));
+        let syncer = Arc::new(Syncer::new_with_status_endpoint_claim(
+            info,
+            Some(etcd.client.clone()),
+            false,
+        ));
         syncer.new_session_and_store_server_info().unwrap();
         (owner, syncer)
     }
-
-    /// The `server_id` a server publishes in its server info.
-    fn published_id(etcd: &Etcd, syncer: &Syncer) -> serde_json::Value {
-        let published = etcd.value(syncer.server_info_path()).unwrap().value;
-        serde_json::from_slice::<serde_json::Value>(&published).unwrap()["server_id"].clone()
-    }
-
     fn policy() -> ServerIdIntervals {
         ServerIdIntervals {
             collision_retry: Duration::ZERO,
@@ -450,167 +735,575 @@ mod tests {
 
     #[test]
     fn cluster_lifecycle_batch_claim_collision_fallback_and_release() {
-        let etcd = Etcd::new();
+        let etcd = Arc::new(Etcd::default());
         let (first, first_info) = fixture(&etcd, "first");
         let first_keeper = ServerIdKeeper::start(first.clone(), first_info, policy()).unwrap();
         assert!((1..=MAX_SERVER_ID32).contains(&first.id()));
+        etcd.conflicts.store(3, Ordering::SeqCst);
         let (second, second_info) = fixture(&etcd, "second");
-        // Another server takes each of the first three IDs right before.
-        let (other, taken) = (etcd.cluster.client(), AtomicUsize::new(0));
-        etcd.cluster.intercept(move |call, _| {
-            if let Call::Txn(request) = call {
-                if taken.fetch_add(1, Ordering::SeqCst) < 3 {
-                    other.put(&request.compare[0].key, b"0").unwrap();
-                }
-            }
-            Ok(())
-        });
         let second_keeper =
             ServerIdKeeper::start(second.clone(), second_info.clone(), policy()).unwrap();
         assert!(second.id() > MAX_SERVER_ID32 && second.id() <= MAX_SERVER_ID64);
         assert_ne!(first.id(), second.id());
-        assert_eq!(published_id(&etcd, &second_info), second.id());
+        let published: serde_json::Value =
+            serde_json::from_slice(&etcd.client.get(second_info.server_info_path().as_bytes()).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(published["server_id"], second.id());
         let key = format!("{SERVER_ID_PATH}/{}", second.id());
         drop(second_keeper);
+        assert!(second.is_lost());
         assert_eq!(second.id(), 0);
-        assert!(etcd.value(&key).is_none());
+        assert!(etcd.client.get(key.as_bytes()).unwrap().is_none());
         assert!(!first.is_lost());
         drop(first_keeper);
     }
 
-    fn state(etcd: &Etcd, name: &str, policy: ServerIdIntervals) -> ServerIdState {
-        let (authority, syncer) = fixture(etcd, name);
-        ServerIdState { authority, etcd: etcd.client.clone(), syncer, session: None, last_succeed: None, policy }
-    }
-
     #[test]
     fn cluster_lifecycle_batch_loss_kills_once_then_recovers_and_republishes() {
-        let etcd = Etcd::new();
-        let mut state = state(&etcd, "recover", policy());
-        let owner = state.authority.clone();
+        let etcd = Arc::new(Etcd::default());
+        let (owner, syncer) = fixture(&etcd, "recover");
         let kills = Arc::new(AtomicUsize::new(0));
         let observed = kills.clone();
         owner.set_connection_killer(Some(Arc::new(move || {
             observed.fetch_add(1, Ordering::SeqCst);
         })));
-        state.acquire_server_id(&Context::background()).unwrap();
-        owner.lost.store(false, Ordering::Release);
-        // Nothing has succeeded yet, so one failure is already too old.
-        etcd.set_writable(false);
-        state.keep_alive();
-        assert!(owner.is_lost());
-        state.keep_alive();
-        assert_eq!(kills.load(Ordering::SeqCst), 1);
-        etcd.set_writable(true);
-        state.check_restored(&Context::background());
-        assert!(!owner.is_lost());
-        assert_eq!(published_id(&etcd, &state.syncer), owner.id());
-    }
-
-    #[test]
-    fn a_recent_refresh_tolerates_a_failure_and_a_stop_cancels_acquire() {
-        let etcd = Etcd::new();
-        let policy = ServerIdIntervals { lost_timeout: Duration::from_millis(200), ..policy() };
-        let mut state = state(&etcd, "transient", policy);
-        let owner = state.authority.clone();
-        state.acquire_server_id(&Context::background()).unwrap();
-        owner.lost.store(false, Ordering::Release);
-        state.last_succeed = Some(Instant::now() + Duration::from_secs(60));
-        etcd.set_writable(false);
-        state.keep_alive();
-        assert!(!owner.is_lost());
-        state.last_succeed = Some(Instant::now());
-        tidb_goruntime::proc::sleep(policy.lost_timeout + Duration::from_millis(1));
-        state.keep_alive();
-        assert!(owner.is_lost());
-        let (stopped, cancel) = Context::with_cancel(&Context::background());
-        cancel.cancel();
-        assert_eq!(state.acquire_server_id(&stopped).unwrap_err(), "context canceled");
-    }
-
-    /// Go's `sessionDone()` case: the server ID outlives its first session,
-    /// under the lease of the next one.
-    #[test]
-    fn an_ended_session_is_replaced_on_the_next_refresh() {
-        let etcd = Etcd::new();
-        let (owner, syncer) = fixture(&etcd, "restart");
-        // The first session's lease ends at its first keepalive, once the
-        // server ID is taken under it.
-        let (info_lease, first) = (syncer.session_lease().unwrap(), Arc::new(AtomicI64::new(0)));
-        let (other, ended) = (etcd.cluster.client(), Arc::clone(&first));
-        etcd.cluster.intercept(move |call, _| {
-            if let Call::LeaseKeepAlive(request) = call {
-                let id = request.id;
-                if id != info_lease && ended.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                    eventually(|| !other.get_prefix(SERVER_ID_PATH.as_bytes()).unwrap().is_empty());
-                    other.lease_revoke(id).unwrap();
-                }
-            }
-            Ok(())
-        });
-        let policy = ServerIdIntervals { refresh: Duration::from_millis(10), ..policy() };
-        let keeper = ServerIdKeeper::start(owner.clone(), syncer, policy).unwrap();
-        let (id, key) = (owner.id(), format!("{SERVER_ID_PATH}/{}", owner.id()));
-        let lease = || etcd.value(&key).map(|entry| entry.lease);
-        eventually(|| {
-            let first = first.load(Ordering::SeqCst);
-            first != 0 && lease().is_some_and(|lease| lease != first)
-        });
-        assert_eq!(owner.id(), id);
-        assert!(!owner.is_lost());
-        drop(keeper);
-        assert_eq!(lease(), None);
-    }
-
-    /// Two servers with their IDs, the minimum start timestamp under the
-    /// server info's lease, and one server's end, which frees its ID alone.
-    #[test]
-    fn cluster_lifecycle_batch_claims_recovery_and_minimum_lease() {
-        let cluster = ClusterV3::new();
-        let client = cluster.client();
-        let create = |name: &str| {
-            let identity = ServerIdAuthority::new(Some(client.clone()), true);
-            let get = identity.clone();
-            let mut info = ServerInfo::default();
-            info.static_info.id = name.into();
-            info.static_info.server_id_getter = Some(Arc::new(move || get.id()));
-            let syncer = Arc::new(Syncer::new_with_status_endpoint_claim(
-                info,
-                Some(client.clone()),
-                false,
-            ));
-            syncer.new_session_and_store_server_info().unwrap();
-            let keeper = ServerIdKeeper::start(
-                identity.clone(),
-                syncer.clone(),
-                ServerIdIntervals {
-                    refresh: Duration::from_millis(20),
-                    retry: Duration::from_millis(20),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            (identity, syncer, keeper)
+        let (_send, receive) = mpsc::unbounded();
+        let mut state = LeaseState {
+            authority: owner.clone(),
+            lease: None,
+            last_success: None,
+            policy: policy(),
+            unpublished: false,
         };
-        let (first, info, keeper) = create("first");
-        let (second, _, other_keeper) = create("second");
-        assert_ne!(first.id(), second.id());
-        info.store_min_start_ts(12345).unwrap();
-        let minimum = b"/tidb/server/minstartts/first";
-        assert_eq!(client.get(minimum).unwrap().unwrap(), b"12345");
-        client.lease_revoke(info.session_lease().unwrap()).unwrap();
-        assert!(client.get(minimum).unwrap().is_none());
-        info.restart().unwrap();
-        info.store_min_start_ts(23456).unwrap();
-        assert_eq!(client.get(minimum).unwrap().unwrap(), b"23456");
-        let retired = format!("/tidb/server_id/{}", first.id());
-        assert!(client.get(retired.as_bytes()).unwrap().is_some());
+        force_candidates(&[17, 19]);
+        state.acquire(&syncer, &receive).unwrap();
+        assert_eq!(owner.id(), 17);
+        owner.lost.store(false, Ordering::Release);
+        etcd.fail.store(true, Ordering::SeqCst);
+        state.tick(Instant::now(), &syncer, &receive);
+        assert!(owner.is_lost());
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        owner.mark_lost();
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        etcd.fail.store(false, Ordering::SeqCst);
+        state.tick(Instant::now(), &syncer, &receive);
+        assert!(!owner.is_lost());
+        let published: serde_json::Value =
+            serde_json::from_slice(&etcd.client.get(syncer.server_info_path().as_bytes()).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(published["server_id"], owner.id());
+        // Recovery reused a live lease under another ID. Expiring that one
+        // lease must remove both claims.
+        assert_eq!(owner.id(), 19);
+        let lease = state.lease.unwrap();
+        assert_eq!(claim_lease(&etcd, 17), Some(lease));
+        assert_eq!(claim_lease(&etcd, 19), Some(lease));
+        // Even shortly after a successful refresh, a confirmed expired lease
+        // must close admission before a new owner can reuse its ID.
+        expire(&etcd);
+        assert!(server_id_keys(&etcd).is_empty());
+        state.tick(Instant::now(), &syncer, &receive);
+        assert!(owner.is_lost());
+        assert!(state.lease.is_none());
+        assert_eq!(kills.load(Ordering::SeqCst), 2);
+        state.tick(Instant::now(), &syncer, &receive);
+        assert!(!owner.is_lost());
+    }
+
+    #[test]
+    fn cluster_lifecycle_batch_recent_refresh_tolerates_transient_failure_and_stop_cancels_acquire()
+    {
+        let etcd = Arc::new(Etcd::default());
+        let (owner, syncer) = fixture(&etcd, "transient");
+        let (send, receive) = mpsc::unbounded();
+        let now = Instant::now();
+        let mut state = LeaseState {
+            authority: owner.clone(),
+            lease: None,
+            last_success: Some(now),
+            policy: policy(),
+            unpublished: false,
+        };
+        state.acquire(&syncer, &receive).unwrap();
+        owner.lost.store(false, Ordering::Release);
+        etcd.fail.store(true, Ordering::SeqCst);
+        state.tick(now + Duration::from_secs(1), &syncer, &receive);
+        assert!(!owner.is_lost());
+        state.tick(
+            now + policy().lost_timeout + Duration::from_secs(1),
+            &syncer,
+            &receive,
+        );
+        assert!(owner.is_lost());
+        drop(send);
+        assert!(state
+            .acquire(&syncer, &receive)
+            .unwrap_err()
+            .contains("stopped"));
+    }
+
+    /// A node's server info in `etcd`, publishing `authority`'s ID, not yet
+    /// stored: a tenant reservation comes before the first publication.
+    fn unpublished(etcd: &Arc<Etcd>, name: &str, authority: &Arc<ServerIdAuthority>) -> Arc<Syncer> {
+        let mut info = ServerInfo::default();
+        info.static_info.id = name.into();
+        info.static_info.ip = "127.0.0.1".into();
+        // Distinct addresses: a node's registration removes stale records of its own.
+        info.static_info.port = if name == "single" { 4000 } else { 4001 };
+        let getter = authority.clone();
+        info.static_info.server_id_getter = Some(Arc::new(move || getter.id()));
+        Arc::new(Syncer::new_with_status_endpoint_claim(info, Some(etcd.client.clone()), false))
+    }
+    /// A multi-keyspace process's reservation in SYSTEM's namespace.
+    fn process_reservation(system: &Arc<Etcd>) -> (Arc<ServerIdAuthority>, LeaseState, Arc<Syncer>) {
+        let process = ServerIdAuthority::new_process_reservation(system.client.clone());
+        let syncer = Arc::new(Syncer::new_with_status_endpoint_claim(ServerInfo::default(), None, false));
+        let mut state = LeaseState {
+            authority: process.clone(),
+            lease: None,
+            last_success: None,
+            policy: policy(),
+            unpublished: false,
+        };
+        let (_send, receive) = mpsc::unbounded();
+        state.acquire(&syncer, &receive).unwrap();
+        process.lost.store(false, Ordering::Release);
+        (process, state, syncer)
+    }
+    /// The leases in `etcd` expire: their server-ID keys go with them.
+    fn expire(etcd: &Etcd) {
+        let claims = etcd.client.get_prefix_metadata(SERVER_ID_PATH.as_bytes()).unwrap();
+        assert!(!claims.is_empty());
+        // Revocation deletes every key on the lease, including prior IDs.
+        let leases: std::collections::BTreeSet<_> = claims.into_iter().map(|claim| claim.lease).collect();
+        for lease in leases {
+            etcd.client.lease_revoke(lease).unwrap();
+        }
+    }
+    fn server_id_keys(etcd: &Etcd) -> Vec<String> {
+        etcd.client.get_prefix(SERVER_ID_PATH.as_bytes()).unwrap()
+            .into_iter().map(|(key, _)| String::from_utf8(key).unwrap()).collect()
+    }
+    fn published(etcd: &Etcd, syncer: &Syncer) -> Option<u64> {
+        let bytes = &etcd.client.get(syncer.server_info_path().as_bytes()).unwrap()?;
+        serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["server_id"].as_u64()
+    }
+
+    /// Design §6.6 steps 1 and 2: the process reserves a 64-bit candidate in
+    /// SYSTEM, and each tenant reserves the same ID with the single-keyspace
+    /// key before its server info publishes it.
+    #[test]
+    fn a_tenant_reserves_the_process_id_before_publishing_it() {
+        let system = Arc::new(Etcd::default());
+        let (process, _process_state, _) = process_reservation(&system);
+        let id = process.id();
+        assert!(id > MAX_SERVER_ID32 && id <= MAX_SERVER_ID64);
+        assert_eq!(server_id_keys(&system), [format!("{SERVER_ID_PATH}/{id}")]);
+
+        let tenant_etcd = Arc::new(Etcd::default());
+        let tenant = ServerIdAuthority::new_tenant_reservation(tenant_etcd.client.clone(), process.clone());
+        let syncer = unpublished(&tenant_etcd, "multi", &tenant);
+        let keeper = ServerIdKeeper::start_reserved(tenant.clone(), syncer.clone(), policy()).unwrap();
+        assert_eq!(tenant.id(), id);
+        assert!(!tenant.is_lost());
+        assert_eq!(server_id_keys(&tenant_etcd), [format!("{SERVER_ID_PATH}/{id}")]);
+        assert_eq!(published(&tenant_etcd, &syncer), None, "nothing is published by the reservation");
+        syncer.new_session_and_store_server_info().unwrap();
+        assert_eq!(published(&tenant_etcd, &syncer), Some(id));
+        // Admission follows the process's reservation.
+        assert!(Arc::ptr_eq(&tenant.admission(), &process));
         drop(keeper);
-        assert_eq!(first.id(), 0);
-        assert!(client.get(retired.as_bytes()).unwrap().is_none());
-        assert!(!second.is_lost());
-        drop(other_keeper);
-        info.remove_min_start_ts();
-        assert!(client.get(minimum).unwrap().is_none());
+        assert!(server_id_keys(&tenant_etcd).is_empty(), "closing releases the tenant's lease");
+        assert!(!process.is_lost());
+    }
+
+    /// Mixed fleet, design §6.6 step 3: a single-keyspace node already leases
+    /// the ID the multi-keyspace process holds. The multi-keyspace node's
+    /// reservation fails with both node identities, leaves nothing leased
+    /// and publishes nothing; it never switches IDs.
+    #[test]
+    fn a_tenant_reservation_fails_on_an_id_a_single_keyspace_node_holds() {
+        let system = Arc::new(Etcd::default());
+        let tenant_etcd = Arc::new(Etcd::default());
+        let overlap = MAX_SERVER_ID32 + 777;
+        // The single-keyspace node of the tenant, with its own Go keeper.
+        force_candidates(&[overlap]);
+        let single = ServerIdAuthority::new(Some(tenant_etcd.client.clone()), false);
+        let single_info = unpublished(&tenant_etcd, "single", &single);
+        single_info.new_session_and_store_server_info().unwrap();
+        let _single_keeper = ServerIdKeeper::start(single.clone(), single_info.clone(), policy()).unwrap();
+        assert_eq!(single.id(), overlap);
+        // The multi-keyspace process, forced onto the same candidate.
+        force_candidates(&[overlap]);
+        let (process, _process_state, _) = process_reservation(&system);
+        assert_eq!(process.id(), overlap);
+
+        let tenant = ServerIdAuthority::new_tenant_reservation(tenant_etcd.client.clone(), process.clone());
+        let syncer = unpublished(&tenant_etcd, "multi", &tenant);
+        let error = ServerIdKeeper::start_reserved(tenant.clone(), syncer.clone(), policy()).err().unwrap();
+        assert!(error.contains(&format!("server ID {overlap} is already leased")), "{error}");
+        assert!(error.contains("single (127.0.0.1:4000)") && error.contains("multi (127.0.0.1:4001)"), "{error}");
+        assert!(tenant.is_lost());
+        assert_eq!(tenant.id(), 0);
+        assert_eq!(process.id(), overlap, "the process keeps its ID");
+        assert_eq!(server_id_keys(&tenant_etcd), [format!("{SERVER_ID_PATH}/{overlap}")]);
+        assert_eq!(published(&tenant_etcd, &syncer), None);
+        assert_eq!(published(&tenant_etcd, &single_info), Some(overlap), "the single-keyspace node keeps serving");
+    }
+
+    /// Mixed fleet, the other order: the multi-keyspace node reserved the ID
+    /// first, and a single-keyspace node proposing it collides and, as Go
+    /// does, takes another; it never publishes the reserved ID.
+    #[test]
+    fn a_single_keyspace_node_moves_off_an_id_a_tenant_reservation_holds() {
+        let system = Arc::new(Etcd::default());
+        let tenant_etcd = Arc::new(Etcd::default());
+        let overlap = MAX_SERVER_ID32 + 888;
+        force_candidates(&[overlap]);
+        let (process, _process_state, _) = process_reservation(&system);
+        let tenant = ServerIdAuthority::new_tenant_reservation(tenant_etcd.client.clone(), process.clone());
+        let syncer = unpublished(&tenant_etcd, "multi", &tenant);
+        let _tenant_keeper = ServerIdKeeper::start_reserved(tenant.clone(), syncer.clone(), policy()).unwrap();
+        syncer.new_session_and_store_server_info().unwrap();
+
+        let other = overlap + 1;
+        force_candidates(&[overlap, other]);
+        let single = ServerIdAuthority::new(Some(tenant_etcd.client.clone()), false);
+        let single_info = unpublished(&tenant_etcd, "single", &single);
+        single_info.new_session_and_store_server_info().unwrap();
+        let _single_keeper = ServerIdKeeper::start(single.clone(), single_info.clone(), policy()).unwrap();
+        assert_eq!(single.id(), other);
+        assert_eq!(published(&tenant_etcd, &single_info), Some(other));
+        assert_eq!(published(&tenant_etcd, &syncer), Some(overlap));
+        assert_eq!(tenant.id(), overlap);
+    }
+
+    /// Design §6.6 step 4: losing one tenant's lease retires that tenant's
+    /// connections only, and its keeper reserves the same ID again. Losing
+    /// the SYSTEM lease closes admission (the tenants' admission identity)
+    /// without retiring connections; once the process holds a fresh ID,
+    /// each tenant drains and reserves it.
+    #[test]
+    fn tenant_and_process_lease_loss() {
+        let system = Arc::new(Etcd::default());
+        let (process, mut process_state, process_syncer) = process_reservation(&system);
+        let process_kills = Arc::new(AtomicUsize::new(0));
+        let observed = process_kills.clone();
+        process.set_connection_killer(Some(Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        })));
+        let (_send, receive) = mpsc::unbounded();
+        let tenant = |name: &str| {
+            let etcd = Arc::new(Etcd::default());
+            let authority = ServerIdAuthority::new_tenant_reservation(etcd.client.clone(), process.clone());
+            let syncer = unpublished(&etcd, name, &authority);
+            let kills = Arc::new(AtomicUsize::new(0));
+            let observed = kills.clone();
+            authority.set_connection_killer(Some(Arc::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            })));
+            let mut state = LeaseState {
+                authority: authority.clone(),
+                lease: None,
+                last_success: None,
+                policy: policy(),
+                unpublished: false,
+            };
+            state.acquire(&syncer, &receive).unwrap();
+            authority.lost.store(false, Ordering::Release);
+            syncer.new_session_and_store_server_info().unwrap();
+            (etcd, authority, syncer, state, kills)
+        };
+        let (a_etcd, a, a_syncer, mut a_state, a_kills) = tenant("a");
+        let (b_etcd, b, b_syncer, mut b_state, b_kills) = tenant("b");
+        let id = process.id();
+        assert_eq!((a.id(), b.id()), (id, id));
+
+        // Tenant A's lease expires: only A drains, then A reserves the same ID.
+        expire(&a_etcd);
+        a_state.tick(Instant::now(), &a_syncer, &receive);
+        assert!(a.is_lost() && !a.admits());
+        assert_eq!(a_kills.load(Ordering::SeqCst), 1);
+        b_state.tick(Instant::now(), &b_syncer, &receive);
+        assert!(!b.is_lost() && !process.is_lost());
+        assert_eq!(b_kills.load(Ordering::SeqCst), 0);
+        a_state.tick(Instant::now(), &a_syncer, &receive);
+        assert!(!a.is_lost());
+        assert_eq!(a.id(), id);
+        assert_eq!(published(&a_etcd, &a_syncer), Some(id));
+
+        // The SYSTEM lease expires: admission closes, nothing is retired,
+        // and the tenants keep their reservations while the process has none.
+        expire(&system);
+        process_state.tick(Instant::now(), &process_syncer, &receive);
+        assert!(process.is_lost() && a.admission().is_lost() && b.admission().is_lost());
+        assert!(!a.is_lost() && !b.is_lost(), "the tenants still hold the ID their connections carry");
+        assert!(!a.admits() && !b.admits(), "no new connection while the process holds no lease");
+        assert_eq!(process_kills.load(Ordering::SeqCst), 0);
+        let fresh = id + 1;
+        force_candidates(&[fresh]);
+        process_state.tick(Instant::now(), &process_syncer, &receive);
+        assert!(!process.is_lost());
+        assert_eq!(process.id(), fresh);
+        assert_eq!(server_id_keys(&system), [format!("{SERVER_ID_PATH}/{fresh}")]);
+        assert!(!a.admits() && !b.admits(), "a tenant on the old ID admits no connection greeted with the fresh one");
+        // Each tenant drains its connections (greeted with the old ID) and
+        // reserves the fresh one.
+        for (etcd, authority, syncer, state, kills) in
+            [(&a_etcd, &a, &a_syncer, &mut a_state, &a_kills), (&b_etcd, &b, &b_syncer, &mut b_state, &b_kills)]
+        {
+            state.tick(Instant::now(), syncer, &receive);
+            assert!(!authority.is_lost() && authority.admits());
+            assert_eq!(authority.id(), fresh);
+            assert_eq!(published(etcd, syncer), Some(fresh));
+            assert_eq!(server_id_keys(etcd), [format!("{SERVER_ID_PATH}/{fresh}")]);
+            assert_eq!(kills.load(Ordering::SeqCst), if Arc::ptr_eq(authority, &a) { 2 } else { 1 });
+        }
+    }
+
+    /// A tenant reservation of `process`'s ID in a fresh namespace, as
+    /// [`ServerIdKeeper::start_reserved`] makes it, published.
+    fn reserved_tenant(
+        process: &Arc<ServerIdAuthority>,
+        name: &str,
+        receive: &mpsc::Receiver<()>,
+    ) -> (Arc<Etcd>, Arc<ServerIdAuthority>, Arc<Syncer>, LeaseState) {
+        let etcd = Arc::new(Etcd::default());
+        let authority = ServerIdAuthority::new_tenant_reservation(etcd.client.clone(), process.clone());
+        let syncer = unpublished(&etcd, name, &authority);
+        let state = LeaseState::reserved(authority.clone(), &syncer, policy(), receive).unwrap();
+        syncer.new_session_and_store_server_info().unwrap();
+        (etcd, authority, syncer, state)
+    }
+    /// Tick times a refresh interval apart, so every tick refreshes.
+    #[derive(Default)]
+    struct Clock(u32);
+    impl Clock {
+        fn next(&mut self) -> Instant {
+            self.0 += 1;
+            Instant::now() + (policy().refresh + Duration::from_secs(1)) * self.0
+        }
+    }
+    fn claim_lease(etcd: &Etcd, id: u64) -> Option<i64> {
+        etcd.client.get_key_value(format!("{SERVER_ID_PATH}/{id}").as_bytes()).unwrap().map(|entry| entry.lease)
+    }
+
+    /// A transient refresh error right after a tenant reserves its ID keeps
+    /// the reservation (the fresh claim counts as a success), and three
+    /// healthy refreshes keep it admitting on its original claim. A keeper
+    /// that did lose admission while its lease lived recognizes its own
+    /// claim and keeps it; a lease that really expired is reserved anew.
+    #[test]
+    fn a_tenant_reservation_survives_a_transient_refresh_error() {
+        let system = Arc::new(Etcd::default());
+        let (process, _process_state, _) = process_reservation(&system);
+        let (_send, receive) = mpsc::unbounded();
+        let (etcd, tenant, syncer, mut state) = reserved_tenant(&process, "multi", &receive);
+        let id = tenant.id();
+        let lease = state.lease.unwrap();
+        let mut clock = Clock::default();
+
+        etcd.fail.store(true, Ordering::SeqCst);
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(tenant.admits(), "one transient error loses nothing");
+        etcd.fail.store(false, Ordering::SeqCst);
+        for round in 1..=3 {
+            state.tick(clock.next(), &syncer, &receive);
+            assert!(tenant.admits(), "healthy refresh {round}");
+        }
+        assert_eq!((tenant.id(), claim_lease(&etcd, id)), (id, Some(lease)), "the original claim");
+
+        // Admission lost while the lease lives (no success on record): the
+        // keeper recovers onto its own claim rather than colliding with it.
+        state.last_success = None;
+        etcd.fail.store(true, Ordering::SeqCst);
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(tenant.is_lost());
+        etcd.fail.store(false, Ordering::SeqCst);
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(tenant.admits());
+        assert_eq!((tenant.id(), claim_lease(&etcd, id)), (id, Some(lease)));
+
+        // The lease expires: the claim goes, and the keeper reserves the ID
+        // under a new lease.
+        expire(&etcd);
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(tenant.is_lost() && !tenant.admits());
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(tenant.admits());
+        let renewed = claim_lease(&etcd, id).expect("reserved again");
+        assert_ne!(renewed, lease);
+        assert_eq!(state.lease, Some(renewed));
+    }
+
+    /// Recovery publishes the server info before it admits: while the
+    /// publication fails, the keeper keeps its claim with admission closed,
+    /// and admits once the record is published.
+    #[test]
+    fn recovery_admits_only_after_publishing() {
+        let mut clock = Clock::default();
+        let system = Arc::new(Etcd::default());
+        let (process, _process_state, _) = process_reservation(&system);
+        let (_send, receive) = mpsc::unbounded();
+        let (etcd, tenant, syncer, mut state) = reserved_tenant(&process, "multi", &receive);
+        let id = tenant.id();
+        // The tenant's leases expire: its claim and its server info go.
+        expire(&etcd);
+        etcd.client.delete(syncer.server_info_path().as_bytes()).unwrap();
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(tenant.is_lost());
+        etcd.fail_publish.store(true, Ordering::SeqCst);
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(!tenant.admits(), "admitted while the publication failed");
+        assert_eq!(published(&etcd, &syncer), None);
+        let claim = claim_lease(&etcd, id).expect("the claim is kept");
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(!tenant.admits());
+        assert_eq!(claim_lease(&etcd, id), Some(claim), "the same claim, refreshed");
+        etcd.fail_publish.store(false, Ordering::SeqCst);
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(tenant.admits());
+        assert_eq!(published(&etcd, &syncer), Some(id));
+        assert_eq!(claim_lease(&etcd, id), Some(claim));
+    }
+
+    /// A connection's registration, as a keyspace's process list: the
+    /// tenant's loss retires everything registered.
+    fn registry(authority: &Arc<ServerIdAuthority>) -> Arc<Mutex<Vec<u64>>> {
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        let retired = registered.clone();
+        authority.set_connection_killer(Some(Arc::new(move || retired.lock().unwrap().clear())));
+        registered
+    }
+
+    /// A tenant drains (its lease expires) between a connection's routing
+    /// and its registration: the ticket refuses the registration, even once
+    /// the tenant holds the same ID again, and nothing stays registered.
+    #[test]
+    fn a_drain_between_routing_and_registration_refuses_the_login() {
+        let mut clock = Clock::default();
+        let system = Arc::new(Etcd::default());
+        let (process, _process_state, _) = process_reservation(&system);
+        let (_send, receive) = mpsc::unbounded();
+        let (etcd, tenant, syncer, mut state) = reserved_tenant(&process, "multi", &receive);
+        let registered = registry(&tenant);
+        let id = tenant.id();
+        let routed = tenant.admission_ticket(id, process.greeting().unwrap()).expect("routing admits");
+        expire(&etcd);
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(routed.register(|| registered.lock().unwrap().push(1)).is_none());
+        state.tick(clock.next(), &syncer, &receive);
+        assert_eq!(tenant.id(), id);
+        assert!(routed.register(|| registered.lock().unwrap().push(1)).is_none(), "a drain came in between");
+        assert!(registered.lock().unwrap().is_empty());
+        // A connection routed now registers.
+        let fresh = tenant.admission_ticket(id, process.greeting().unwrap()).expect("routing admits again");
+        assert!(fresh.register(|| registered.lock().unwrap().push(2)).is_some());
+        assert_eq!(*registered.lock().unwrap(), [2]);
+
+        // A loss that starts while a registration runs waits for it, then
+        // retires what it registered.
+        let ticket = tenant.admission_ticket(id, process.greeting().unwrap()).unwrap();
+        let loser = tenant.clone();
+        let seen = registered.clone();
+        let mut drain = None;
+        ticket
+            .register(|| {
+                drain = Some(std::thread::spawn(move || loser.mark_lost()));
+                std::thread::sleep(Duration::from_millis(50));
+                seen.lock().unwrap().push(3);
+            })
+            .expect("admitted before the loss");
+        drain.unwrap().join().unwrap();
+        assert!(registered.lock().unwrap().is_empty(), "the drain retired the late registration");
+    }
+
+    /// The SYSTEM reservation rotates between a connection's greeting and
+    /// its routing, and the tenant has already drained onto the fresh ID:
+    /// a connection greeted with the old ID is refused.
+    #[test]
+    fn a_rotation_between_greeting_and_routing_refuses_the_login() {
+        let mut clock = Clock::default();
+        let system = Arc::new(Etcd::default());
+        let (process, mut process_state, process_syncer) = process_reservation(&system);
+        let (_send, receive) = mpsc::unbounded();
+        let (_etcd, tenant, syncer, mut state) = reserved_tenant(&process, "multi", &receive);
+        let greeted = process.id();
+        let greeting = process.greeting().unwrap();
+        expire(&system);
+        process_state.tick(clock.next(), &process_syncer, &receive);
+        let fresh = greeted + 1;
+        force_candidates(&[fresh]);
+        process_state.tick(clock.next(), &process_syncer, &receive);
+        state.tick(clock.next(), &syncer, &receive);
+        assert!(tenant.admits());
+        assert_eq!(tenant.id(), fresh);
+        assert!(tenant.admission_ticket(greeted, greeting).is_none(), "greeted with the old ID");
+        assert!(tenant.admission_ticket(fresh, process.greeting().unwrap()).is_some());
+    }
+
+    /// SYSTEM loses its lease after a connection was greeted and routed,
+    /// while the process still shows the old number and the tenant still
+    /// holds it: the greeted connection does not register. Once SYSTEM holds
+    /// the same number again, a connection greeted before the loss is still
+    /// refused (its greeting is stale), and one greeted after it registers.
+    #[test]
+    fn a_system_loss_refuses_a_connection_greeted_before_it() {
+        let mut clock = Clock::default();
+        let system = Arc::new(Etcd::default());
+        let (process, mut process_state, process_syncer) = process_reservation(&system);
+        let (_send, receive) = mpsc::unbounded();
+        let (_etcd, tenant, _syncer, _state) = reserved_tenant(&process, "multi", &receive);
+        let registered = registry(&tenant);
+        let id = process.id();
+        let greeting = process.greeting().expect("the process greets");
+        let routed = tenant.admission_ticket(id, greeting).expect("routing admits");
+        let before_loss = process.greeting().unwrap();
+
+        expire(&system);
+        process_state.tick(clock.next(), &process_syncer, &receive);
+        assert!(process.is_lost() && !tenant.is_lost());
+        assert_eq!(process.id(), id, "the loss keeps the number");
+        assert!(process.greeting().is_none(), "no greeting while the lease is lost");
+        assert!(routed.register(|| registered.lock().unwrap().push(1)).is_none(), "registered after SYSTEM's loss");
+        assert!(tenant.admission_ticket(id, before_loss).is_none(), "routed after SYSTEM's loss");
+
+        // SYSTEM holds the same number again; the tenant never moved.
+        force_candidates(&[id]);
+        process_state.tick(clock.next(), &process_syncer, &receive);
+        assert!(!process.is_lost());
+        assert_eq!((process.id(), tenant.id()), (id, id));
+        assert!(routed.register(|| registered.lock().unwrap().push(1)).is_none(), "the routed connection's greeting is stale");
+        assert!(tenant.admission_ticket(id, before_loss).is_none(), "a stale greeting routes");
+        let fresh = tenant.admission_ticket(id, process.greeting().unwrap()).expect("a fresh greeting routes");
+        assert!(fresh.register(|| registered.lock().unwrap().push(2)).is_some());
+        assert_eq!(*registered.lock().unwrap(), [2]);
+    }
+
+    /// A SYSTEM loss that starts while a registration runs waits for it: the
+    /// registration either completes before the loss or does not happen.
+    #[test]
+    fn a_system_loss_waits_for_a_running_registration() {
+        let system = Arc::new(Etcd::default());
+        let (process, _process_state, _) = process_reservation(&system);
+        let (_send, receive) = mpsc::unbounded();
+        let (_etcd, tenant, _syncer, _state) = reserved_tenant(&process, "multi", &receive);
+        let id = process.id();
+        let ticket = tenant.admission_ticket(id, process.greeting().unwrap()).unwrap();
+        let loser = process.clone();
+        let lost_during = Arc::new(AtomicBool::new(false));
+        let seen = lost_during.clone();
+        let mut loss = None;
+        ticket
+            .register(|| {
+                loss = Some(std::thread::spawn(move || loser.mark_lost()));
+                std::thread::sleep(Duration::from_millis(50));
+                seen.store(process.is_lost(), Ordering::SeqCst);
+            })
+            .expect("admitted before the loss");
+        loss.unwrap().join().unwrap();
+        assert!(!lost_during.load(Ordering::SeqCst), "the loss did not wait for the registration");
+        assert!(process.is_lost());
+        assert!(ticket.register(|| ()).is_none());
     }
 }

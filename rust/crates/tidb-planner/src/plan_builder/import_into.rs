@@ -19,7 +19,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn build_import_into(&mut self, stmt: &ImportIntoStmt) -> Result<Plan, PlanError> {
         let (path, format, local) = match &stmt.source {
             ImportSource::File { path, format } => {
-                let (path, local) = check_import_source_path(path, &|| allowed_endpoints(self.ctx))?;
+                let keyspace = self.session_ctx.map_or_else(
+                    tidb_config::config_tree::config::get_global_keyspace_name,
+                    |session| session.keyspace_name(),
+                );
+                let (path, local) = check_import_source_path(path, &keyspace, &|| allowed_endpoints(self.ctx))?;
                 (path, format.clone(), local)
             }
             ImportSource::Select(_) => (String::new(), None, false),
@@ -218,6 +222,7 @@ pub fn parse_import_source(
 /// ID. Answers the (possibly rewritten) path and whether it is server disk.
 pub(crate) fn check_import_source_path(
     path: &str,
+    keyspace: &str,
     allowed_endpoints: &dyn Fn() -> Option<String>,
 ) -> Result<(String, bool), PlanError> {
     let mut u = parse_import_source(path, allowed_endpoints)?;
@@ -238,14 +243,11 @@ pub(crate) fn check_import_source_path(
         if is_starter {
             check_starter_s3_path(&u)?;
         }
-        check_next_gen_s3_path_with_sem(&u)?;
+        check_next_gen_s3_path_with_sem(&u, keyspace)?;
         // Non-Starter deployments derive the external ID from the keyspace.
         if !is_starter {
             let mut values = u.query();
-            values.set(
-                tidb_objstore_s3like::S3_EXTERNAL_ID,
-                tidb_config::config_tree::config::get_global_keyspace_name(),
-            );
+            values.set(tidb_objstore_s3like::S3_EXTERNAL_ID, keyspace.to_owned());
             u.raw_query = values.encode();
             return Ok((u.string(), import_from_server));
         }
@@ -279,8 +281,12 @@ pub(crate) fn check_starter_s3_path(u: &tidb_go_url::URL) -> Result<(), PlanErro
 }
 
 /// Go `checkNextGenS3PathWithSem`: under SEM a tenant must bring its own key
-/// pair or role ARN, and outside Starter may not choose the external ID.
-pub(crate) fn check_next_gen_s3_path_with_sem(u: &tidb_go_url::URL) -> Result<(), PlanError> {
+/// pair or role ARN, and outside Starter may not choose the external ID,
+/// which is the session's keyspace `expected_external_id`.
+pub(crate) fn check_next_gen_s3_path_with_sem(
+    u: &tidb_go_url::URL,
+    expected_external_id: &str,
+) -> Result<(), PlanError> {
     use tidb_objstore_s3like::{S3_ACCESS_KEY, S3_EXTERNAL_ID, S3_ROLE_ARN, S3_SECRET_ACCESS_KEY};
     let not_supported = |feature: &str| {
         PlanError::from(
@@ -289,7 +295,6 @@ pub(crate) fn check_next_gen_s3_path_with_sem(u: &tidb_go_url::URL) -> Result<()
         )
     };
     let values = u.query();
-    let expected_external_id = tidb_config::config_tree::config::get_global_keyspace_name();
     let is_starter = tidb_config_deploymode::is_starter();
     let (mut has_access_key, mut has_secret_access_key, mut has_role_arn) = (false, false, false);
     for (key, vs) in &values.0 {
@@ -327,7 +332,9 @@ mod tests {
 
     fn sem_error(u: &str) -> Option<String> {
         let u = tidb_go_url::parse(u).unwrap();
-        check_next_gen_s3_path_with_sem(&u).err().map(|e| e.to_string())
+        check_next_gen_s3_path_with_sem(&u, &tidb_config::config_tree::config::get_global_keyspace_name())
+            .err()
+            .map(|e| e.to_string())
     }
 
     /// Go `TestProcessNextGenS3Path`.

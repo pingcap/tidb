@@ -662,7 +662,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         let mut users: Vec<(&str, &str)> = Vec::with_capacity(specs.len());
         for (user, host, auth, _) in specs {
             let (user, host) = (*user, *host);
-            tidb_keyspace::get_username_policy().validate_username(user)?;
+            self.username_policy().validate_username(user)?;
             if user.len() > tidb_parser::auth::USER_NAME_MAX_LENGTH {
                 return Err(tidb_planner::preprocess::wrong_string_length_error(
                     user,
@@ -1119,7 +1119,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         for pair in pairs {
             // Go does not expand `CURRENT_USER` here: it names no account.
             let (old, new) = (&pair.old_user, &pair.new_user);
-            tidb_keyspace::get_username_policy().validate_username(&new.user)?;
+            self.username_policy().validate_username(&new.user)?;
             if new.user.len() > tidb_parser::auth::USER_NAME_MAX_LENGTH {
                 return Err(tidb_planner::preprocess::wrong_string_length_error(
                     &new.user,
@@ -1453,7 +1453,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                         tidb_exeerrors::ERR_CANT_CREATE_USER_WITH_GRANT.gen_with_stack_by_args(&[]),
                     ));
                 }
-                tidb_keyspace::get_username_policy().validate_username(&spec.user.user)?;
+                self.username_policy().validate_username(&spec.user.user)?;
                 missing.push(position);
             }
         }

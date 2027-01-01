@@ -24,6 +24,6 @@ use crate::support::testkit::*;
 fn test_already_exists_default_resource_group() {
     let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/infosync/managerAlreadyCreateSomeGroups", "return(true)");
     let _tk = TestKit::new();
-    let groups = tidb_domain_infosync::resource_manager_client::list_resource_groups().unwrap_or_default();
+    let groups = tidb_domain_infosync::info_syncer::list_resource_groups().unwrap_or_default();
     assert_eq!(groups.len(), 2, "{groups:?}");
 }

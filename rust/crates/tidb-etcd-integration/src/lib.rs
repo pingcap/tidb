@@ -102,7 +102,9 @@ impl ClusterV3 {
     /// Panics when the client cannot start.
     #[must_use]
     pub fn client(&self) -> Arc<EtcdClient> {
-        Arc::new(EtcdClient::connect([&self.endpoint], Duration::from_secs(5)).expect("the etcd client starts"))
+        static IO: std::sync::OnceLock<tidb_pd_client::IoRuntime> = std::sync::OnceLock::new();
+        let io = IO.get_or_init(|| tidb_pd_client::IoRuntime::new(2, "etcd-integration-io").unwrap());
+        Arc::new(EtcdClient::connect([&self.endpoint], Duration::from_secs(5), io.clone()).expect("the etcd client starts"))
     }
 
     /// How many watches the member serves, which tells a test that one it

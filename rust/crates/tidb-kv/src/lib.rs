@@ -113,7 +113,7 @@ pub use handle::{HandleRef,
 pub use inner_txn::{
     long_running_inner_txn,
     print_long_time_internal_txn, report_min_start_ts, ActiveStartTs, InnerTxnStartTsBox,
-    LongRunningInnerTxn, StartTsGuard, ACTIVE_START_TS, GLOBAL_INNER_TXN_START_TS,
+    LongRunningInnerTxn, PerKeyspace, StartTsGuard, ACTIVE_START_TS, GLOBAL_INNER_TXN_START_TS,
     TIME_TO_PRINT_LONG_INTERNAL_TXN,
 };
 pub use iteration::KvIterator;
@@ -146,7 +146,7 @@ pub use new_txn::{
 };
 pub use option::{
     get_internal_source_type, PessimisticLockResourceGroupTagger, ReplicaReadType,
-    RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, SqlDigestTagger, StatementKvContext, WriteRunawayPolicy, StatementTagger,
+    RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, SqlDigestTagger, KeyspaceSqlDigestTagger, StatementKvContext, WriteRunawayPolicy, StatementTagger,
     StatementKvContextCell, StatementLockDetails, StatementResourceGroupTagger, StatementTaggers, INTERNAL_DDL_NOTIFIER,
     INTERNAL_DIST_TASK, INTERNAL_IMPORT_INTO, INTERNAL_LOAD_DATA, INTERNAL_TIMER,
     INTERNAL_TXN_ADMIN, INTERNAL_TXN_BACKFILL_DDL_PREFIX, INTERNAL_TXN_BIND_INFO,
