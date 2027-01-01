@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context, CtxError};
 use tidb_goruntime::chan::Receiver;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_pd_client::{EtcdClient, EtcdError};
 
 const NEW_SESSION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -165,7 +165,7 @@ pub fn new_session_with_metric_label(
             tidb_logutil::bg_logger().warn(
                 "failed to establish new session to etcd",
                 &[
-                    Field::new("ownerInfo", Value::Str(log_prefix.to_owned())),
+                    Field::string("ownerInfo", log_prefix),
                     tidb_logutil::zap_error(&last_error),
                 ],
             );

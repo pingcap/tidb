@@ -100,7 +100,7 @@ impl TimerWatchEventNotifier for EtcdNotifier {
             return receiver;
         }
 
-        let logger = self.inner.logger.with_fields(&[Field::new("watcherID", Value::Str(new_uuid_hex()))]);
+        let logger = self.inner.logger.with_fields(&[Field::string("watcherID", new_uuid_hex())]);
         let (etcd, key_prefix) = (Arc::clone(&self.etcd), self.key_prefix.clone());
         let (ctx, notifier_ctx) = (ctx.clone(), self.inner.ctx.clone());
         let watcher = tidb_goruntime::go::Builder::new()
@@ -182,7 +182,7 @@ impl Notifier {
                 events: Vec::with_capacity(8),
                 goroutines: Vec::new(),
             }),
-            logger: bg_logger().with_fields(&[Field::new("EtcdKey", Value::Str(key.clone()))]),
+            logger: bg_logger().with_fields(&[Field::string("EtcdKey", key.clone())]),
             key,
             notify_bg_chan,
         });
@@ -228,7 +228,7 @@ impl Notifier {
                     }
                     session = None;
                     // Go logs the lease after it reset it.
-                    self.logger.warn("keep alive failed with etcd", &[Field::new("lease", Value::I64(0))]);
+                    self.logger.warn("keep alive failed with etcd", &[Field::int("lease", 0)]);
                 },
                 recv(notified) -> _ => {
                     let interval = last_notify.map_or(MIN_NOTIFY_INTERVAL, |last| last.elapsed());

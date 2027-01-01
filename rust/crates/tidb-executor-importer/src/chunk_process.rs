@@ -18,7 +18,7 @@ use tidb_lightning_backend::EngineWriter;
 use tidb_lightning_metric::Common;
 use tidb_lightning_mydump::{CsvError, Parser};
 use tidb_lightning_verification::{KvGroupChecksum, KvPair};
-use tidb_log::{Field, Logger, Value};
+use tidb_log::{Field, Logger};
 
 use super::kv_encode::TableKVEncoder;
 
@@ -382,8 +382,8 @@ impl<'a> ChunkEncoder<'a> {
     /// Go `chunkEncoder.summaryFields`.
     fn summary_fields(&self) -> [Field; 3] {
         [
-            Field::new("readDur", Value::Duration(self.read_total_dur.as_nanos() as i64)),
-            Field::new("encodeDur", Value::Duration(self.encode_total_dur.as_nanos() as i64)),
+            Field::duration("readDur", self.read_total_dur),
+            Field::duration("encodeDur", self.encode_total_dur),
             Field::new("checksum", self.group_checksum.merged_checksum().marshal_log_object()),
         ]
     }
@@ -435,7 +435,7 @@ impl<'a> ChunkProcessor<'a> {
     ) -> Self {
         let key = chunk.get_key();
         let logger =
-            deliver.logger.with_fields(&[Field::string("key", &key), Field::new("chunkSize", Value::I64(chunk.get_size()))]);
+            deliver.logger.with_fields(&[Field::string("key", &key), Field::int("chunkSize", chunk.get_size())]);
         deliver.logger = logger.clone();
         let reader = ParserEncodeReader { parser, end_offset: chunk.end_offset, filename: key.clone() };
         Self {
@@ -483,7 +483,7 @@ impl<'a> ChunkProcessor<'a> {
         group_checksum.add(&self.enc.group_checksum);
 
         let mut log_fields = self.enc.summary_fields().to_vec();
-        log_fields.push(Field::new("deliverDur", Value::Duration(self.deliver.deliver_total_dur.as_nanos() as i64)));
+        log_fields.push(Field::duration("deliverDur", self.deliver.deliver_total_dur));
         log_fields.push(Field::string("type", self.source_type));
         let err = result.as_ref().err().map(|e| e.0.as_ref() as &(dyn std::error::Error + 'static));
         task.end(tidb_log::Level::Error, err, &log_fields);

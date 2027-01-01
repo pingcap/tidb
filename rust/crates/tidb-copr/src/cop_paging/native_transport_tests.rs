@@ -33,7 +33,8 @@ use tikv_client::proto::metapb;
 use tikv_client::{RegionWithLeader, SendReqOptions, SentRequest};
 
 use super::cop_worker::CopTaskResult;
-use super::native_transport::{NativeCopError, NativeCopResponse, NativeCopTransport};
+use super::native_transport::{NativeCopError, NativeCopResponse};
+use crate::cop_client::CopClient;
 use super::CopRuntimeConfig;
 use crate::cop_store::{CopBackoffer, NativeCopStore};
 use crate::copr_cache::CoprCache;
@@ -296,7 +297,7 @@ impl Worker {
     fn with_config(store: &Arc<MockCopStore>, metadata: KvRequestMetadata, config: CopRuntimeConfig) -> Self {
         let request = TransportRequest::new(metadata.clone(), Arc::new(CancelHandle::default()));
         let request = request.bind(tidb_kv::TransportBinding::new()).unwrap();
-        let mut source = NativeCopTransport::new(Arc::clone(store), config)
+        let mut source = CopClient::new(Arc::clone(store), config)
             .build_cop_iterator(&request, metadata)
             .unwrap()
             .unwrap();
@@ -1105,7 +1106,7 @@ fn requests_of_other_clients_are_refused() {
             .bind(tidb_kv::TransportBinding::new())
             .unwrap();
         let store = Arc::new(MockCopStore::new(&[], |_, _| Ok(Default::default())));
-        NativeCopTransport::new(store, CopRuntimeConfig::default())
+        CopClient::new(store, CopRuntimeConfig::default())
             .build_cop_iterator(&transport, request)
             .is_err()
     };

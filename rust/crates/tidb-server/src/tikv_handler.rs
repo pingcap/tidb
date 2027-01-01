@@ -196,12 +196,9 @@ impl FlashReplicaDeprecated {
         tidb_logutil::bg_logger().info(
             "handle flash replica report",
             &[
-                tidb_log::Field::new("table ID", tidb_log::Value::I64(status.id)),
-                tidb_log::Field::new("region count", tidb_log::Value::U64(status.region_count)),
-                tidb_log::Field::new(
-                    "flash region count",
-                    tidb_log::Value::U64(status.flash_region_count),
-                ),
+                tidb_log::Field::int("table ID", status.id),
+                tidb_log::Field::uint("region count", status.region_count),
+                tidb_log::Field::uint("flash region count", status.flash_region_count),
             ],
         );
         ddl_result

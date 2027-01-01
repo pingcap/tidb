@@ -182,10 +182,9 @@ fn global_temporary_analyze_uses_session_rows_and_statistics() {
         .read().id;
     assert!(stack
         .factory
-        .stats()
-        .load()
-        .get(&temporary_id)
-        .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
+        .stats_handle()
+        .cache()
+        .with_loaded_table(temporary_id, |_| ())
         .is_none());
     rows(
         &mut session,
@@ -205,10 +204,11 @@ fn global_temporary_analyze_uses_session_rows_and_statistics() {
     );
 
     rows(&mut session, "ANALYZE TABLE global_stats");
-    let snapshot = stack.factory.stats().load();
-    let analyzed = snapshot
-        .get(&temporary_id)
-        .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
+    let analyzed = stack
+        .factory
+        .stats_handle()
+        .cache()
+        .with_loaded_table(temporary_id, Arc::clone)
         .expect("explicit ANALYZE publishes a real GLOBAL temporary cache object");
     assert_eq!(analyzed.hist_coll.column_count(), 1);
     assert!(!analyzed.hist_coll.pseudo);
@@ -244,46 +244,12 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
         "CREATE TABLE auto_kill_live (a INT, INDEX idx_a(a))",
     );
     rows(&mut client, "INSERT INTO auto_kill_live VALUES (1),(2),(3)");
-    // The statement runs on this node, in the pooled session the seam watches.
+    // The statement runs on this node.
     rows(&mut client, "SET GLOBAL tidb_enable_dist_task_auto_analyze = OFF");
 
-    let process_id = Arc::new(AtomicU64::new(0));
     let pool = factory.advanced_sys_session_pool();
-    let analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> = Arc::new(KillingSystemAnalyze {
-        inner: crate::domain::cluster_session_node::node_services(&factory).analyze(),
-        processes: factory.processes(),
-        factory: Arc::downgrade(&factory),
-        process_id: Arc::clone(&process_id),
-    });
-    // Each pooled session holds the services it was created with, and the
-    // pool already holds the sessions the node's loops used (the privilege
-    // loop's among them): the seam goes onto every session the auto-analyze
-    // can be handed, held at once so the pool hands out distinct ones.
-    fn install_on_pooled(
-        pool: &tidb_domain_core::sys_session::DomainSysSessionPool,
-        factory: &Arc<tidb_domain_core::domain::Domain>,
-        analyze: &Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
-        depth: usize,
-    ) {
-        if depth == 0 {
-            return;
-        }
-        tidb_stats_handle_util::call_with_sctx(
-            pool,
-            |context| {
-                super::super::super::cluster_stats_session(context).with_session(|session| {
-                    session.set_analyzer(factory, Arc::clone(analyze));
-                    Ok(())
-                })?;
-                install_on_pooled(pool, factory, analyze, depth - 1);
-                Ok(())
-            },
-            &[],
-        )
-        .expect("the pooled system session takes the seam");
-    }
-    install_on_pooled(pool.as_ref(), &factory, &analyze, 4);
-
+    let _slow = tidb_failpoint::enable_for_test(MOCK_SLOW_ANALYZE, "return");
+    let killer = kill_running_auto_analyze(&factory, "QUERY");
     let source = super::super::super::ClusterPriorityQueueSource {
         factory: Arc::downgrade(&factory),
         stats_lease: Duration::ZERO,
@@ -299,7 +265,7 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
         &["test".to_owned(), "auto_kill_live".to_owned()],
     );
 
-    let process_id = process_id.load(Ordering::SeqCst);
+    let process_id = killer.join().expect("the killing session ends");
     let (gcid, truncated) = tidb_globalconn::parse_conn_id(process_id)
         .expect("an allocator-minted process ID parses");
     assert!(!truncated);
@@ -373,6 +339,16 @@ fn auto_analyze_window_check_kills_only_outside_the_window_like_go() {
         .with_timezone(&chrono::Utc);
     factory.check_auto_analyze_windows_at(outside);
     assert!(cancelled.load(Ordering::SeqCst));
+
+    // Go `CheckAutoAnalyzeWindow` answers "outside" for a window it cannot parse.
+    cancelled.store(false, Ordering::SeqCst);
+    rows(
+        &mut client,
+        "UPDATE mysql.global_variables SET variable_value = 'noon' \
+         WHERE variable_name = 'tidb_auto_analyze_start_time'",
+    );
+    factory.check_auto_analyze_windows_at(inside);
+    assert!(cancelled.load(Ordering::SeqCst));
     tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.untracker(PROCESS_ID);
 }
 
@@ -419,13 +395,16 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
     let (wait, tick) = (Duration::from_secs(15), Duration::from_millis(10));
     let passes = || stack.loops.stats_reloader.stats().passes;
     tidb_goruntime::testify::eventuallyf(|| passes() != 0, wait, tick, "the initial stats load did not run");
-    let reloads = stack.loops.stats_reloader.stats().reloads;
+    let table_id = table_id_of(&mut session, "refreshed");
+    let count = || stack.factory.stats_handle().cache().with_loaded_table(table_id, |table| table.hist_coll.realtime_count);
+    let analyzed = count();
+    assert_eq!(analyzed, Some(2));
     let before = passes();
     rows(&mut session, "INSERT INTO test.refreshed VALUES (3)");
     rows(&mut session, "FLUSH STATS_DELTA *.*");
     // Without the failpoint the next tick reads the new stats_meta version.
     tidb_goruntime::testify::eventuallyf(|| passes() >= before + 2, wait, tick, "the periodic tick did not run");
-    assert_eq!(stack.loops.stats_reloader.stats().reloads, reloads);
+    assert_eq!(count(), analyzed);
 }
 
 #[test]
@@ -523,11 +502,10 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
     assert_eq!(snapshot.current_jobs[0].table_id, analyze_id);
     assert_ne!(snapshot.current_jobs[0].table_id, dropped_id);
 
-    factory.handle_auto_analyze_tick(true, Duration::ZERO);
+    assert!(factory.handle_auto_analyze(Duration::ZERO));
     let refresher = refresher
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresher.wait_auto_analyze_finished_for_test();
     assert!(refresher.running_jobs().is_empty());
     assert_eq!(refresher.len(), 0);
     drop(refresher);
@@ -554,13 +532,8 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
         &mut session,
         "SET GLOBAL tidb_analyze_column_options = 'ALL'",
     );
-    factory.handle_auto_analyze_tick(true, Duration::ZERO);
+    assert!(factory.handle_auto_analyze(Duration::ZERO));
     assert!(queue.is_initialized());
-    let refresher = factory.auto_analyze_refresher(Duration::ZERO);
-    refresher
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .wait_auto_analyze_finished_for_test();
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -656,12 +629,7 @@ fn auto_analyze_skips_configured_column_types_like_go() {
         "SET GLOBAL tidb_analyze_skip_column_types = 'json'",
     );
 
-    factory.handle_auto_analyze_tick(true, Duration::ZERO);
-    factory
-        .auto_analyze_refresher(Duration::ZERO)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .wait_auto_analyze_finished_for_test();
+    assert!(factory.handle_auto_analyze(Duration::ZERO));
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -1270,7 +1238,7 @@ fn auto_analyze_worker_observes_the_live_process_switch() {
     owner.campaign_owner(&[]).unwrap();
     tidb_goruntime::testify::eventually(|| owner.is_owner(), Duration::from_secs(2), std::time::Duration::from_millis(1));
     let queue = factory.auto_analyze_priority_queue(Duration::ZERO);
-    factory.handle_auto_analyze_tick(true, Duration::ZERO);
+    factory.handle_auto_analyze(Duration::ZERO);
     assert!(queue.is_initialized());
     factory.start_auto_analyze_worker(tidb_domain_core::node_config::StatsLease::Positive(
         Duration::from_millis(10),
@@ -1300,11 +1268,11 @@ fn show_stats_does_not_cache_system_table_statistics() {
     );
     rows(&mut session, "ANALYZE TABLE system_cache_guard");
 
-    let before = stack.factory.stats().receipt();
-    assert_eq!(before.loaded, 1);
+    let before = stack.factory.stats_handle().cache().loaded_tables().len();
+    assert_eq!(before, 1);
     rows(&mut session, "SHOW STATS_META");
     rows(&mut session, "SHOW STATS_HEALTHY");
-    assert_eq!(stack.factory.stats().receipt(), before);
+    assert_eq!(stack.factory.stats_handle().cache().loaded_tables().len(), before);
 }
 
 /// Go master `TestPlanReplayer`: the legacy `WITH STATS AS OF TIMESTAMP`
@@ -1782,7 +1750,7 @@ fn build_global_level_stats_matches_go() {
     rows(&mut session, "SELECT * FROM global_level_plain WHERE a = 0");
     stack
         .factory
-        .dump_col_stats_usage_to_kv()
+        .stats_handle().usage().dump_col_stats_usage_to_kv()
         .expect("predicate-column usage dump");
 
     let count_rows = |session: &mut _, table: &str| {
@@ -2204,16 +2172,23 @@ fn failed_stats_cache_update_fails_the_analyze_statement() {
     rows(&mut session, "INSERT INTO analyze_update_a VALUES (1), (2)");
     rows(&mut session, "INSERT INTO analyze_update_b VALUES (3)");
     let updated = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
-    let analyze = Arc::new(FailingStatsCacheUpdate {
-        inner: crate::domain::cluster_session_node::node_services(session.node().domain()).analyze(),
-        updated: Arc::clone(&updated),
+    let stmt = tidb_parser::parse("ANALYZE TABLE analyze_update_a, analyze_update_b").expect("the statement parses");
+    let conn = session.node_conn();
+    let compiled = conn.session.compile_statement(&stmt).expect("the statement plans");
+    let plan = match compiled.as_ref().and_then(|compiled| compiled.plan()) {
+        Some(tidb_planner::common_plans::Plan::Analyze(plan)) => plan,
+        _ => panic!("the statement plans an Analyze"),
+    };
+    let snapshot_ts = conn.node.fresh_timestamp_for_test().expect("a timestamp");
+    let mut sctx = conn.session.analyze_session(snapshot_ts);
+    sctx.stats_handle = Arc::new(tidb_stats_handle_analyze::Handle {
+        stats_cache_loader: Arc::new(FailingStatsCacheUpdate(Arc::clone(&updated))),
+        ..(*sctx.stats_handle).clone()
     });
-    session.node_conn().set_analyzer(&stack.factory, analyze);
-    let error = session
-        .node_conn()
-        .execute("ANALYZE TABLE analyze_update_a, analyze_update_b")
-        .err()
-        .expect("the cache update failure is the statement's error");
+    let error = tidb_executor::analyze::exec::AnalyzeExec::run_analyze_statements(&mut *conn.session, plan, None, &sctx)
+        .expect_err("the cache update failure is the statement's error")
+        .to_mysql_error();
+    drop(conn);
     assert_eq!(error.message, "statistics cache update failed");
     let ids = displayed(rows(
         &mut session,
@@ -2538,7 +2513,7 @@ fn stats_delta_flush_updates_meta_as_go() {
     let flush = || {
         stack
             .factory
-            .dump_stats_delta_to_kv(true, &[])
+            .stats_handle().usage().dump_stats_delta_to_kv(true, &[])
             .expect("the delta flush succeeds");
     };
     rows(&mut session, "INSERT INTO delta_flush VALUES (1),(2),(3)");
@@ -2586,7 +2561,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
     let lock_table_id = table_id_of(&mut tk, "t_lock");
     let other_table_id = table_id_of(&mut tk, "t_other");
     tk.update_stats_cache().unwrap();
-    stack.factory.dump_stats_delta_to_kv(true, &[]).unwrap();
+    stack.factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[]).unwrap();
     let hist_version = |tk: &mut Session| {
         displayed(rows(
             tk,
@@ -2596,7 +2571,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
     let analyzed_hist_version = hist_version(&mut tk);
     // The stats cache looks back 5 * lease = 500ms, and the blocked dump
     // takes more than that.
-    stack.factory.set_stats_lease(Duration::from_millis(100));
+    stack.factory.stats_handle().set_lease_for_test(Duration::from_millis(100));
 
     rows(&mut tk, "insert into t_lock values (2),(3)");
     let mut tk_lock = stack.factory.open_session(session_context(210)).unwrap();
@@ -2621,7 +2596,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
     let dump_thread = {
         let factory = Arc::clone(&stack.factory);
         std::thread::spawn(move || {
-            let _ = dump_tx.send(factory.dump_stats_delta_to_kv(true, &[lock_table_id]));
+            let _ = dump_tx.send(factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[lock_table_id]));
         })
     };
     ready
@@ -2633,7 +2608,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
     // Before the first dump commits, the cache loads a t_other version newer
     // than its start_ts + 5 * lease.
     rows(&mut tk, "insert into t_other values (2)");
-    stack.factory.dump_stats_delta_to_kv(true, &[other_table_id]).unwrap();
+    stack.factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[other_table_id]).unwrap();
     tk.update_stats_cache().unwrap();
 
     rows(&mut tk_lock, "rollback");
@@ -2652,10 +2627,9 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
         .unwrap();
     let cached = stack
         .factory
-        .stats
-        .load()
-        .get(&lock_table_id)
-        .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
+        .stats_handle()
+        .cache()
+        .with_loaded_table(lock_table_id, Arc::clone)
         .expect("t_lock's statistics are cached")
         .hist_coll
         .modify_count;
@@ -2673,6 +2647,17 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
         [["1"]]
     );
     rows(&mut tk, "set global tidb_stmt_summary_internal_query = 0");
+}
+
+/// A new cache holding what [`init_stats_on`] loads.
+fn init_new_stats(
+    stack: &UnistoreClusterStack,
+    table_ids: &[i64],
+    mode: tidb_stats_handle::bootstrap::InitialStatsLoad,
+) -> tidb_stats_handle_cache::Cache {
+    let cache = tidb_stats_handle_cache::Cache::new().unwrap();
+    init_stats_on(stack, &cache, table_ids, mode);
+    cache
 }
 
 /// Go `Handle.InitStatsLite` / `InitStats` (`bootstrap.go`) on the
@@ -2700,11 +2685,11 @@ fn init_stats_matches_go_table_scope_and_payload_shapes() {
     let a_column = 1;
     let index = 1;
 
-    let one = init_stats_on(&stack, &ids[..1], InitialStatsLoad::Lite);
-    assert_eq!(one.keys().copied().collect::<Vec<_>>(), ids[..1]);
-    let lite = init_stats_on(&stack, &[], InitialStatsLoad::Lite);
+    let one = init_new_stats(&stack, &ids[..1], InitialStatsLoad::Lite);
+    assert_eq!(one.loaded_tables().keys().copied().collect::<Vec<_>>(), ids[..1]);
+    let lite = init_new_stats(&stack, &[], InitialStatsLoad::Lite);
     for id in &ids {
-        let table = lite[id].loaded().expect("an analyzed table loads");
+        let table = lite.with_loaded_table(*id, Arc::clone).expect("an analyzed table loads");
         assert!(table
             .hist_coll
             .get_column(a_column)
@@ -2715,9 +2700,9 @@ fn init_stats_matches_go_table_scope_and_payload_shapes() {
         assert!(existence.has_analyzed(index, true));
     }
 
-    let full = init_stats_on(&stack, &[], InitialStatsLoad::IndexFull);
+    let full = init_new_stats(&stack, &[], InitialStatsLoad::IndexFull);
     for id in &ids {
-        let table = full[id].loaded().expect("an analyzed table loads");
+        let table = full.with_loaded_table(*id, Arc::clone).expect("an analyzed table loads");
         let column = table.hist_coll.get_column(a_column).expect("column metadata loads");
         assert!(column.stats_loaded_status.is_all_evicted());
         let index = table.hist_coll.get_index(index).expect("the index loads");
@@ -2740,8 +2725,8 @@ fn init_stats_loads_topn_only_indexes_and_stops_at_the_cache_quota_as_go() {
     let id = table_id_of(&mut session, "boot_topn");
     let index = 1;
 
-    let full = init_stats_on(&stack, &[], InitialStatsLoad::IndexFull);
-    let table = full[&id].loaded().expect("the analyzed table loads");
+    let full = init_new_stats(&stack, &[], InitialStatsLoad::IndexFull);
+    let table = full.with_loaded_table(id, Arc::clone).expect("the analyzed table loads");
     let loaded = table.hist_coll.get_index(index).expect("the index loads");
     assert!(loaded.stats_loaded_status.is_full_load());
     assert!(loaded.histogram.buckets.is_empty());
@@ -2749,9 +2734,9 @@ fn init_stats_loads_topn_only_indexes_and_stops_at_the_cache_quota_as_go() {
     drop(loaded);
 
     let quota = tidb_vardef::STATS_CACHE_MEM_QUOTA.swap(1, std::sync::atomic::Ordering::SeqCst);
-    let limited = init_stats_on(&stack, &[], InitialStatsLoad::IndexFull);
+    let limited = init_new_stats(&stack, &[], InitialStatsLoad::IndexFull);
     tidb_vardef::STATS_CACHE_MEM_QUOTA.store(quota, std::sync::atomic::Ordering::SeqCst);
-    let table = limited[&id].loaded().expect("the analyzed table loads");
+    let table = limited.with_loaded_table(id, Arc::clone).expect("the analyzed table loads");
     let limited = table.hist_coll.get_index(index).expect("index metadata loads");
     assert!(!limited.stats_loaded_status.is_full_load());
     assert!(limited.top_n.is_none());
@@ -3586,7 +3571,7 @@ fn a_moved_row_counts_two_modifications() {
     rows(&mut session, "INSERT INTO test.moved VALUES (1,1),(2,2),(3,3)");
     let mut counts = |statement: &str| {
         rows(&mut session, statement);
-        factory.dump_stats_delta_to_kv(true, &[]).unwrap();
+        factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[]).unwrap();
         displayed(rows(
             &mut session,
             "SELECT modify_count, count FROM mysql.stats_meta WHERE table_id = \
@@ -3625,7 +3610,7 @@ fn a_panicking_statistics_dump_is_recovered_and_keeps_its_deltas() {
         let after = counts();
         std::array::from_fn::<u64, 3, _>(|i| after[i] - before[i])
     };
-    let dump_delta = || stack.factory.dump_stats_delta_to_kv(true, &[table_id]);
+    let dump_delta = || stack.factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[table_id]);
     let modified = |tk: &mut Session| {
         displayed(rows(tk, &format!("select modify_count, count from mysql.stats_meta where table_id = {table_id}")))
     };
@@ -3634,10 +3619,10 @@ fn a_panicking_statistics_dump_is_recovered_and_keeps_its_deltas() {
         "github.com/pingcap/tidb/pkg/statistics/handle/usage/beforeDumpStatsDeltaToKV",
         "panic",
     );
-    assert_eq!(counted(&|| assert_eq!(dump_delta().unwrap_err(), "panic in CallWithSCtx")), [1, 0, 1]);
+    assert_eq!(counted(&|| assert_eq!(dump_delta().unwrap_err().message, "panic in CallWithSCtx")), [1, 0, 1]);
     drop(panics);
     assert!(modified(&mut tk).is_empty());
     assert_eq!(counted(&|| dump_delta().unwrap()), [1, 0, 0]);
     assert_eq!(modified(&mut tk), [["2", "2"]]);
-    assert_eq!(counted(&|| stack.factory.dump_col_stats_usage_to_kv().unwrap()), [0, 1, 0]);
+    assert_eq!(counted(&|| stack.factory.stats_handle().usage().dump_col_stats_usage_to_kv().unwrap()), [0, 1, 0]);
 }

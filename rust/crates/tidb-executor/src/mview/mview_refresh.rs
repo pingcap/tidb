@@ -24,7 +24,7 @@
 use std::time::Duration;
 
 use tidb_goruntime::time::Instant;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
 use tidb_ast::{RefreshMaterializedViewMode, RefreshMaterializedViewObserveType, RefreshMaterializedViewStmt};
@@ -570,8 +570,8 @@ fn finalize_refresh_hist_with_retry<S: MvSession>(
             tidb_logutil::bg_logger().warn(
                 "refresh materialized view: failed to finalize refresh history after retry",
                 &[
-                    Field::new("refreshJobID", Value::U64(refresh_job_id)),
-                    Field::new("mviewID", Value::I64(mview_id)),
+                    Field::uint("refreshJobID", refresh_job_id),
+                    Field::int("mviewID", mview_id),
                     Field::string("refreshStatus", status),
                     Field::string("firstAttemptErr", driver_message(&first)),
                     Field::string("retryErr", driver_message(&retry)),
@@ -637,10 +637,10 @@ fn report_mv_refresh_failed<S: MvSession>(
         tidb_logutil::bg_logger().warn(
             "refresh materialized view: failed to mark refresh_failed alert",
             &[
-                Field::new("mviewID", Value::I64(mview_id)),
+                Field::int("mviewID", mview_id),
                 Field::string("schema", schema),
                 Field::string("mview", name),
-                Field::new("refreshJobID", Value::U64(refresh_job_id)),
+                Field::uint("refreshJobID", refresh_job_id),
                 tidb_logutil::zap_error(driver_message(&error)),
             ],
         );
@@ -648,12 +648,12 @@ fn report_mv_refresh_failed<S: MvSession>(
     tidb_logutil::bg_logger().error(
         "Materialized_view_refresh_failed",
         &[
-            Field::new("mview_id", Value::I64(mview_id)),
+            Field::int("mview_id", mview_id),
             Field::string("schema", schema),
             Field::string("mview", name),
-            Field::new("refresh_job_id", Value::U64(refresh_job_id)),
+            Field::uint("refresh_job_id", refresh_job_id),
             Field::string("refresh_method", refresh_method),
-            Field::new("internal_sql", Value::Bool(is_internal_sql)),
+            Field::bool("internal_sql", is_internal_sql),
             Field::string("error", refresh_err_msg),
         ],
     );
@@ -794,7 +794,7 @@ pub fn apply_refresh_execution_session_vars<S: MvSession>(
         Err(error) if best_effort => {
             tidb_logutil::bg_logger().warn(
                 "refresh materialized view: failed to apply execution session vars, fallback to internal session defaults",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::string("error", error.to_string())],
             );
             return Ok(None);
         }
@@ -1262,10 +1262,10 @@ pub trait MviewRefreshExec: MvSession {
             fields.extend([
                 Field::string("schema", schema),
                 Field::string("mview", name),
-                Field::new("mviewID", Value::I64(progress.mview_id)),
+                Field::int("mviewID", progress.mview_id),
                 Field::string("refreshType", if s.mode == RefreshMaterializedViewMode::Fast { "fast" } else { "complete" }),
-                Field::new("internalSQL", Value::Bool(self.vars().restricted_sql)),
-                Field::new("success", Value::Bool(result.is_ok())),
+                Field::bool("internalSQL", self.vars().restricted_sql),
+                Field::bool("success", result.is_ok()),
                 Field::duration("lockRefreshInfoRow", progress.lock_refresh_info_row),
                 Field::duration("executeRefreshMaterializedViewDataChanges", progress.execute_data_changes),
                 Field::duration("transactionTotal", progress.transaction_total),
@@ -1568,10 +1568,10 @@ pub trait MviewRefreshExec: MvSession {
                     &[
                         Field::string("schema", schema),
                         Field::string("mview", name.as_str()),
-                        Field::new("schemaID", Value::I64(info.db_id)),
-                        Field::new("mviewID", Value::I64(mview_id)),
+                        Field::int("schemaID", info.db_id),
+                        Field::int("mviewID", mview_id),
                         Field::string("lockName", lock_name.as_str()),
-                        Field::new("releasedCount", Value::I64(released)),
+                        Field::int("releasedCount", released),
                     ],
                 );
                 return match locked {
@@ -2148,9 +2148,9 @@ pub trait MviewRefreshExec: MvSession {
             fields.extend([
                 Field::string("schema", schema),
                 Field::string("mview", info.name.original()),
-                Field::new("mviewID", Value::I64(info.id)),
-                Field::new("internalSQL", Value::Bool(self.vars().restricted_sql)),
-                Field::new("success", Value::Bool(result.is_ok())),
+                Field::int("mviewID", info.id),
+                Field::bool("internalSQL", self.vars().restricted_sql),
+                Field::bool("success", result.is_ok()),
                 Field::duration("createShadow", durations.create_shadow),
                 Field::duration("loadShadow", durations.load_shadow),
                 Field::duration("cutover", durations.cutover),
@@ -2244,22 +2244,16 @@ pub trait MviewRefreshExec: MvSession {
             tidb_logutil::bg_logger().info(
                 "refresh materialized view complete out-of-place: choose shadow build method",
                 &[
-                    tidb_log::Field::new("schema", tidb_log::Value::Str(schema.to_owned())),
-                    tidb_log::Field::new("mview", tidb_log::Value::Str(name.clone())),
-                    tidb_log::Field::new("storeName", tidb_log::Value::Str(store_name.to_owned())),
-                    tidb_log::Field::new(
-                        "expectedStoreName",
-                        tidb_log::Value::Str(MV_REFRESH_IMPORT_INTO_STORE_NAME.to_owned()),
-                    ),
-                    tidb_log::Field::new("caseSensitiveEqual", tidb_log::Value::Bool(import_into)),
-                    tidb_log::Field::new(
+                    tidb_log::Field::string("schema", schema),
+                    tidb_log::Field::string("mview", name.clone()),
+                    tidb_log::Field::string("storeName", store_name),
+                    tidb_log::Field::string("expectedStoreName", MV_REFRESH_IMPORT_INTO_STORE_NAME),
+                    tidb_log::Field::bool("caseSensitiveEqual", import_into),
+                    tidb_log::Field::bool(
                         "caseInsensitiveEqual",
-                        tidb_log::Value::Bool(store_name.eq_ignore_ascii_case(MV_REFRESH_IMPORT_INTO_STORE_NAME)),
+                        store_name.eq_ignore_ascii_case(MV_REFRESH_IMPORT_INTO_STORE_NAME),
                     ),
-                    tidb_log::Field::new(
-                        "method",
-                        tidb_log::Value::Str(if import_into { "import-into" } else { "insert-into" }.to_owned()),
-                    ),
+                    tidb_log::Field::string("method", if import_into { "import-into" } else { "insert-into" }),
                 ],
             );
             let (threads, disk_quota) = if import_into {
@@ -2376,10 +2370,10 @@ pub trait MviewRefreshExec: MvSession {
                         tidb_logutil::bg_logger().warn(
                             "failed to cleanup shadow table after out-of-place complete refresh error",
                             &[
-                                tidb_log::Field::new("schema", tidb_log::Value::Str(schema.to_owned())),
-                                tidb_log::Field::new("mview", tidb_log::Value::Str(name.clone())),
-                                tidb_log::Field::new("shadowTable", tidb_log::Value::Str(shadow_name.clone())),
-                                tidb_log::Field::new("error", tidb_log::Value::Str(driver_message(&drop_error))),
+                                tidb_log::Field::string("schema", schema),
+                                tidb_log::Field::string("mview", name.clone()),
+                                tidb_log::Field::string("shadowTable", shadow_name.clone()),
+                                tidb_log::Field::string("error", driver_message(&drop_error)),
                             ],
                         );
                         Err(annotate(

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 use tidb_ingestor_ingestctrl::{engine::Engine, local::Backend};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::{bg_logger, zap_error};
 
 /// Go `engineInfo`.
@@ -50,7 +50,7 @@ impl EngineInfo {
     }
     /// The fields that name this engine in the log.
     fn log_fields(&self) -> [Field; 2] {
-        [Field::new("job ID", Value::I64(self.job_id)), Field::new("index ID", Value::I64(self.index_id))]
+        [Field::int("job ID", self.job_id), Field::int("index ID", self.index_id)]
     }
     /// Go `engineInfo.Flush` and the caller's `flushLock`.
     pub fn flush(&self) -> Result<()> {
@@ -100,7 +100,7 @@ impl EngineInfo {
         if !self.mem_root.check_consume(STRUCT_SIZE_WRITER_CTX) {
             return Err(self.gen_writer_alloc_mem_failed_err());
         }
-        let worker_id = Field::new("worker ID", Value::I64(id as i64));
+        let worker_id = Field::int("worker ID", id as i64);
         let [job_id, index_id] = self.log_fields();
         let writer = match self.new_writer_context(id, mem_cache_size) {
             Ok(writer) => writer,
@@ -115,9 +115,9 @@ impl EngineInfo {
                 job_id,
                 index_id,
                 worker_id,
-                Field::new("allocate memory", Value::I64(STRUCT_SIZE_WRITER_CTX + mem_cache_size as i64)),
-                Field::new("current memory usage", Value::I64(self.mem_root.current_usage())),
-                Field::new("max memory quota", Value::I64(self.mem_root.max_memory_quota())),
+                Field::int("allocate memory", STRUCT_SIZE_WRITER_CTX + mem_cache_size as i64),
+                Field::int("current memory usage", self.mem_root.current_usage()),
+                Field::int("max memory quota", self.mem_root.max_memory_quota()),
             ],
         );
         Ok(writer)
@@ -151,8 +151,8 @@ pub(crate) fn alloc_mem_failed_err(mem_root: &MemRootImpl, job_id: Field, index:
         &[
             job_id,
             index,
-            Field::new("current memory usage", Value::I64(mem_root.current_usage())),
-            Field::new("max memory quota", Value::I64(mem_root.max_memory_quota())),
+            Field::int("current memory usage", mem_root.current_usage()),
+            Field::int("max memory quota", mem_root.max_memory_quota()),
         ],
     );
     Error::Database(tidb_dbterror::ERR_INGEST_FAILED.fast_gen_by_args(&["memory used up".into()]))

@@ -36,7 +36,7 @@
 
 use std::fmt;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::action_type::ActionType;
 use tidb_model::schema_diff::SchemaDiff;
 use tidb_model::schema_state::SchemaState;
@@ -274,11 +274,11 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
                     tidb_logutil::bg_logger().info(
                         "diff load InfoSchema success",
                         &[
-                            Field::new("isV2", Value::Bool(catalog.is_v2())),
-                            Field::new("currVer", Value::I64(loaded)),
-                            Field::new("neededVer", Value::I64(needed)),
-                            Field::new("gotVer", Value::I64(catalog.schema_meta_version())),
-                            Field::new("elapsed time", Value::Duration(elapsed.as_nanos() as i64)),
+                            Field::bool("isV2", catalog.is_v2()),
+                            Field::int("currVer", loaded),
+                            Field::int("neededVer", needed),
+                            Field::int("gotVer", catalog.schema_meta_version()),
+                            Field::duration("elapsed time", elapsed),
                             Field::string("phyTblIDs", format!("{:?}", changes.phy_tbl_ids)),
                             Field::string("actionTypes", format!("{:?}", changes.action_types)),
                         ],
@@ -318,10 +318,10 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
     tidb_logutil::bg_logger().info(
         "full load InfoSchema success",
         &[
-            Field::new("isV2", Value::Bool(catalog.is_v2())),
-            Field::new("currentSchemaVersion", Value::I64(loaded)),
-            Field::new("neededSchemaVersion", Value::I64(needed)),
-            Field::new("elapsed time", Value::Duration(start.elapsed().as_nanos() as i64)),
+            Field::bool("isV2", catalog.is_v2()),
+            Field::int("currentSchemaVersion", loaded),
+            Field::int("neededSchemaVersion", needed),
+            Field::duration("elapsed time", start.elapsed()),
         ],
     );
     Ok(ReloadedCatalog::Full { catalog, reason })
@@ -391,7 +391,7 @@ fn try_load_schema_diffs<S: MetaSnapshot>(
             // and the DDL's did not, so the version carries no change at all.
             tidb_logutil::bg_logger().info(
                 "diff load InfoSchema get empty schema diff",
-                &[Field::new("version", Value::I64(version))],
+                &[Field::int("version", version)],
             );
             catalog.set_schema_meta_version(version);
             catalog.record_empty_schema_version(version);

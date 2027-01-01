@@ -132,8 +132,7 @@ impl OperatorExplainer<'_> {
             }
             PhysicalPlan::MemTable(scan) => {
                 if let Some(extractor) = crate::memtable_predicate_extractor::extractor_of(scan) {
-                    let session = MemTableExplainSession { eval_ctx: self.eval_ctx };
-                    return extractor.explain_info(scan.table.read().name.original(), &session);
+                    return extractor.explain_info(scan.table.read().name.original(), self.statement_context);
                 }
             }
             PhysicalPlan::TableDual(dual) => return dual.explain_info(),
@@ -992,51 +991,6 @@ fn format_used_stats_for_explain(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .format_for_explain(&column_name, &index_name)
-}
-
-/// The session facts a memory-table extractor's `ExplainInfo` reads.
-struct MemTableExplainSession<'a> {
-    eval_ctx: &'a dyn tidb_exprctx::Columns,
-}
-
-impl MemTableExplainSession<'_> {
-    fn sysvar_int(&self, name: &str, default: i64) -> i64 {
-        self.eval_ctx
-            .sysvar(None, name)
-            .and_then(|value| value.sql_string().ok())
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(default)
-    }
-}
-
-impl crate::memtable_predicate_extractor::MemTableExplainEnv for MemTableExplainSession<'_> {
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.eval_ctx.time_zone()
-    }
-
-    fn slow_query_file(&self) -> String {
-        // Go's `SessionVars.SlowQueryFile` starts as the configured
-        // `log.slow-query-file`, `tidb-slow.log` by default.
-        self.eval_ctx
-            .sysvar(None, tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE)
-            .and_then(|value| value.sql_string().ok())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "tidb-slow.log".to_owned())
-    }
-
-    fn metric_schema_step(&self) -> i64 {
-        self.sysvar_int(
-            tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_STEP,
-            tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP,
-        )
-    }
-
-    fn metric_schema_range_duration(&self) -> i64 {
-        self.sysvar_int(
-            tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_RANGE_DURATION,
-            tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
-        )
-    }
 }
 
 #[cfg(test)]

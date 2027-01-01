@@ -493,7 +493,7 @@ impl RecoverIndexExec {
                     if handle.as_ref().map(tidb_table::tables::TableHandle::from).as_ref() != Some(in_table) {
                         tidb_logutil::bg_logger().warn(
                             "recover index: the constraint of unique index is broken, handle in index is not equal to handle in table",
-                            &[tidb_log::Field::new("index", tidb_log::Value::Str(self.index.read().name.original().to_owned()))],
+                            &[tidb_log::Field::string("index", self.index.read().name.original())],
                         );
                     }
                 }
@@ -780,7 +780,7 @@ impl CleanupIndexExec {
                         &[
                             tidb_log::Field::string("table", self.table.read_meta().name.original()),
                             tidb_log::Field::string("index", self.index.read().name.original()),
-                            tidb_log::Field::new("count", tidb_log::Value::U64(self.remove_cnt)),
+                            tidb_log::Field::uint("count", self.remove_cnt),
                         ],
                     );
                 }

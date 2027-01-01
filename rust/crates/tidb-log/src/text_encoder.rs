@@ -149,6 +149,26 @@ impl Field {
         Field::new(key, Value::Str(value.into()))
     }
 
+    /// zap `zap.Int`, `zap.Int32` and `zap.Int64` of `(key, value)`.
+    pub fn int(key: impl Into<String>, value: impl TryInto<i64>) -> Field {
+        Field::new(key, Value::I64(value.try_into().unwrap_or(i64::MAX)))
+    }
+
+    /// zap `zap.Uint`, `zap.Uint32` and `zap.Uint64` of `(key, value)`.
+    pub fn uint(key: impl Into<String>, value: impl TryInto<u64>) -> Field {
+        Field::new(key, Value::U64(value.try_into().unwrap_or(u64::MAX)))
+    }
+
+    /// zap `zap.Bool(key, value)`.
+    pub fn bool(key: impl Into<String>, value: bool) -> Field {
+        Field::new(key, Value::Bool(value))
+    }
+
+    /// zap `zap.Float64(key, value)`.
+    pub fn float64(key: impl Into<String>, value: f64) -> Field {
+        Field::new(key, Value::F64(value))
+    }
+
     /// zap `zap.Duration(key, value)`.
     pub fn duration(key: impl Into<String>, value: std::time::Duration) -> Field {
         Field::new(key, Value::Duration(i64::try_from(value.as_nanos()).unwrap_or(i64::MAX)))

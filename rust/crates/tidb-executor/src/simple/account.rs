@@ -770,7 +770,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             // Go logs the statement, which holds the password hashes.
             let accounts = users.iter().map(|(user, host)| format!("{user}@{host}")).collect::<Vec<_>>().join(",");
             tidb_logutil::bg_logger()
-                .warn("Fail to create user", &[tidb_log::Field::new("users", tidb_log::Value::Str(accounts))]);
+                .warn("Fail to create user", &[tidb_log::Field::string("users", accounts)]);
         })?;
         if !history_values.is_empty() {
             self.run_user_table_write(&format!(

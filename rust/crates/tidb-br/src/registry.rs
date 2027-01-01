@@ -29,7 +29,7 @@ use tidb_ast::CiString;
 use tidb_datatype::Datum;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::TableInfo;
 use tidb_sqlescape::SqlArg;
 
@@ -442,7 +442,7 @@ impl Registry {
                 if let Err(rollback) = se.exec_restricted_sql(ctx, "ROLLBACK", &[]) {
                     tidb_log::error(
                         "failed to rollback transaction",
-                        &[Field::new("error", Value::Str(rollback.to_string()))],
+                        &[Field::string("error", rollback.to_string())],
                     );
                 }
                 Err(err)
@@ -451,7 +451,7 @@ impl Registry {
                 if let Err(commit) = se.exec_restricted_sql(ctx, "COMMIT", &[]) {
                     tidb_log::error(
                         "failed to commit transaction",
-                        &[Field::new("error", Value::Str(commit.to_string()))],
+                        &[Field::string("error", commit.to_string())],
                     );
                     return Err(commit);
                 }
@@ -491,8 +491,8 @@ impl Registry {
             tidb_log::info(
                 "using resolved restoredTS from existing task",
                 &[
-                    Field::new("original_restored_ts", Value::U64(info.restored_ts)),
-                    Field::new("resolved_restored_ts", Value::U64(resolved_restore_ts)),
+                    Field::uint("original_restored_ts", info.restored_ts),
+                    Field::uint("resolved_restored_ts", resolved_restore_ts),
                 ],
             );
             info.restored_ts = resolved_restore_ts;
@@ -503,21 +503,15 @@ impl Registry {
         tidb_log::info(
             "attempting to resume or create registration",
             &[
-                Field::new("filter_strings", Value::Str(filter_strings.clone())),
-                Field::new("filter_hash_input", Value::Str(filter_hash_input.clone())),
-                Field::new(
-                    "route_strings",
-                    Value::Str(format!("{:?}", info.route_strings)),
-                ),
-                Field::new("start_ts", Value::U64(info.start_ts)),
-                Field::new("restored_ts", Value::U64(info.restored_ts)),
-                Field::new("upstream_cluster_id", Value::U64(info.upstream_cluster_id)),
-                Field::new("with_sys_table", Value::Bool(info.with_sys_table)),
-                Field::new("cmd", Value::Str(info.cmd.clone())),
-                Field::new(
-                    "is_restored_ts_user_specified",
-                    Value::Bool(is_restored_ts_user_specified),
-                ),
+                Field::string("filter_strings", filter_strings.clone()),
+                Field::string("filter_hash_input", filter_hash_input.clone()),
+                Field::string("route_strings", format!("{:?}", info.route_strings)),
+                Field::uint("start_ts", info.start_ts),
+                Field::uint("restored_ts", info.restored_ts),
+                Field::uint("upstream_cluster_id", info.upstream_cluster_id),
+                Field::bool("with_sys_table", info.with_sys_table),
+                Field::string("cmd", info.cmd.clone()),
+                Field::bool("is_restored_ts_user_specified", is_restored_ts_user_specified),
             ],
         );
         let task_id = self.execute_in_transaction(ctx, |se| {
@@ -536,7 +530,7 @@ impl Registry {
                 {
                     tidb_log::warn(
                         "task already exists and is running",
-                        &[Field::new("restore_id", Value::U64(existing))],
+                        &[Field::uint("restore_id", existing)],
                     );
                     return Err(errors::annotatef(
                         &ERR_INVALID_ARGUMENT,
@@ -552,15 +546,15 @@ impl Registry {
                     .map_err(|e| errors::annotate(e, "failed to resume paused task"))?;
                     tidb_log::info(
                         "successfully resumed existing registration",
-                        &[Field::new("restore_id", Value::U64(existing))],
+                        &[Field::uint("restore_id", existing)],
                     );
                     return Ok(existing);
                 }
                 tidb_log::warn(
                     "task exists but in unexpected state",
                     &[
-                        Field::new("restore_id", Value::U64(existing)),
-                        Field::new("status", Value::Str(status.clone())),
+                        Field::uint("restore_id", existing),
+                        Field::string("status", status.clone()),
                     ],
                 );
                 return Err(errors::annotatef(
@@ -595,7 +589,7 @@ impl Registry {
             }
             tidb_log::info(
                 "successfully created new registration",
-                &[Field::new("restore_id", Value::U64(id))],
+                &[Field::uint("restore_id", id)],
             );
             Ok(id)
         })?;
@@ -632,9 +626,9 @@ impl Registry {
         tidb_log::info(
             "attempting to update task status from multiple possible statuses",
             &[
-                Field::new("restore_id", Value::U64(restore_id)),
-                Field::new("current_statuses", Value::Str(format!("{names:?}"))),
-                Field::new("new_status", Value::Str(new.as_str().into())),
+                Field::uint("restore_id", restore_id),
+                Field::string("current_statuses", format!("{names:?}")),
+                Field::string("new_status", new.as_str()),
             ],
         );
         self.se
@@ -676,7 +670,7 @@ impl Registry {
             })?;
         tidb_log::info(
             "unregistered restore task",
-            &[Field::new("restore_id", Value::U64(restore_id))],
+            &[Field::uint("restore_id", restore_id)],
         );
         Ok(())
     }
@@ -725,8 +719,8 @@ impl Registry {
             tidb_log::info(
                 "found existing restore task",
                 &[
-                    Field::new("restore_id", Value::U64(id)),
-                    Field::new("max_id", Value::U64(max_id)),
+                    Field::uint("restore_id", id),
+                    Field::uint("max_id", max_id),
                 ],
             );
             let mut filter_strings = row.get_string(1);
@@ -822,11 +816,8 @@ impl Registry {
                     tidb_log::warn(
                         "failed to parse filter strings from registration",
                         &[
-                            Field::new(
-                                "filter_strings",
-                                Value::Str(format!("{:?}", reg.info.filter_strings)),
-                            ),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::string("filter_strings", format!("{:?}", reg.info.filter_strings)),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     continue;
@@ -852,8 +843,8 @@ impl Registry {
         tidb_log::info(
             "no conflicts found with existing restore tasks",
             &[
-                Field::new("tables_count", Value::U64(tables.len() as u64)),
-                Field::new("current_restore_id", Value::U64(restore_id)),
+                Field::uint("tables_count", tables.len()),
+                Field::uint("current_restore_id", restore_id),
             ],
         );
         Ok(())
@@ -870,7 +861,7 @@ impl Registry {
         *self.heartbeat_manager.lock().unwrap() = Some(manager);
         tidb_log::info(
             "started heartbeat manager for restore task",
-            &[Field::new("restore_id", Value::U64(restore_id))],
+            &[Field::uint("restore_id", restore_id)],
         );
     }
 
@@ -905,7 +896,7 @@ impl Registry {
         let Some(row) = rows.first() else {
             tidb_log::info(
                 "no existing tasks found with same parameters",
-                &[Field::new("restored_ts", Value::U64(info.restored_ts))],
+                &[Field::uint("restored_ts", info.restored_ts)],
             );
             return Ok(info.restored_ts);
         };
@@ -918,10 +909,10 @@ impl Registry {
         tidb_log::info(
             "found existing task with same parameters",
             &[
-                Field::new("existing_task_id", Value::U64(id)),
-                Field::new("existing_restored_ts", Value::U64(existing_ts)),
-                Field::new("existing_status", Value::Str(status.clone())),
-                Field::new("current_restored_ts", Value::U64(info.restored_ts)),
+                Field::uint("existing_task_id", id),
+                Field::uint("existing_restored_ts", existing_ts),
+                Field::string("existing_status", status.clone()),
+                Field::uint("current_restored_ts", info.restored_ts),
             ],
         );
         if user_specified && existing_ts != info.restored_ts {
@@ -936,7 +927,7 @@ impl Registry {
         if status == TaskStatus::Paused.as_str() {
             tidb_log::info(
                 "existing task is paused, reusing its restoredTS",
-                &[Field::new("existing_task_id", Value::U64(id))],
+                &[Field::uint("existing_task_id", id)],
             );
             return Ok(existing_ts);
         }
@@ -947,8 +938,8 @@ impl Registry {
                     tidb_log::warn(
                         "failed to check if task is stale, using current restoredTS",
                         &[
-                            Field::new("task_id", Value::U64(id)),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::uint("task_id", id),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     return Ok(info.restored_ts);
@@ -957,7 +948,7 @@ impl Registry {
             if !stale {
                 tidb_log::info(
                     "existing running task is active, using current restoredTS",
-                    &[Field::new("existing_task_id", Value::U64(id))],
+                    &[Field::uint("existing_task_id", id)],
                 );
                 return Ok(info.restored_ts);
             }
@@ -968,8 +959,8 @@ impl Registry {
                     tidb_log::warn(
                         "failed to transition stale task to paused, using current restoredTS",
                         &[
-                            Field::new("task_id", Value::U64(id)),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::uint("task_id", id),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     Ok(info.restored_ts)
@@ -979,8 +970,8 @@ impl Registry {
         tidb_log::warn(
             "existing task is in unexpected state, using current restoredTS",
             &[
-                Field::new("existing_task_id", Value::U64(id)),
-                Field::new("status", Value::Str(status)),
+                Field::uint("existing_task_id", id),
+                Field::string("status", status),
             ],
         );
         Ok(info.restored_ts)
@@ -1003,8 +994,8 @@ impl Registry {
                     tidb_log::warn(
                         "failed to check heartbeat during stale check, assuming task is active",
                         &[
-                            Field::new("task_id", Value::U64(task_id)),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::uint("task_id", task_id),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     return Ok(false);
@@ -1019,7 +1010,7 @@ impl Registry {
         }
         tidb_log::info(
             "task heartbeat unchanged for 5 minutes, task is stale",
-            &[Field::new("task_id", Value::U64(task_id))],
+            &[Field::uint("task_id", task_id)],
         );
         Ok(true)
     }
@@ -1081,11 +1072,11 @@ fn check_for_table_conflicts(
         tidb_log::warn(
             "table already covered by another restore task",
             &[
-                Field::new("existing_restore_id", Value::U64(reg.restore_id)),
-                Field::new("current_restore_id", Value::U64(cur_restore_id)),
-                Field::new("database", Value::Str(db.into())),
-                Field::new("table", Value::Str(name.into())),
-                Field::new("cmd", Value::Str(info.cmd.clone())),
+                Field::uint("existing_restore_id", reg.restore_id),
+                Field::uint("current_restore_id", cur_restore_id),
+                Field::string("database", db),
+                Field::string("table", name),
+                Field::string("cmd", info.cmd.clone()),
             ],
         );
         errors::annotatef(
@@ -1100,9 +1091,9 @@ fn check_for_table_conflicts(
         tidb_log::warn(
             "schema already covered by another restore task",
             &[
-                Field::new("existing_restore_id", Value::U64(reg.restore_id)),
-                Field::new("current_restore_id", Value::U64(cur_restore_id)),
-                Field::new("database", Value::Str(name.into())),
+                Field::uint("existing_restore_id", reg.restore_id),
+                Field::uint("current_restore_id", cur_restore_id),
+                Field::string("database", name),
             ],
         );
         errors::annotatef(

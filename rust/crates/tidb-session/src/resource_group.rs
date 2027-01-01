@@ -225,8 +225,8 @@ impl Session {
         tidb_logutil::bg_logger().info(
             "resource group of the session no longer exists, rebind the session",
             &[
-                tidb_log::Field::new("dropped", tidb_log::Value::Str(dropped.clone())),
-                tidb_log::Field::new("target", tidb_log::Value::Str(target.clone())),
+                tidb_log::Field::string("dropped", dropped.clone()),
+                tidb_log::Field::string("target", target.clone()),
             ],
         );
         self.vars.resource_group.clone_from(&target);

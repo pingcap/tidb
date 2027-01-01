@@ -21,7 +21,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_sqlescape::SqlArg;
 
 use super::{
@@ -377,8 +377,8 @@ pub fn drop_checkpoint_tables(
         tidb_log::warn(
             "user tables in the checkpoint database, skip drop the database",
             &[
-                Field::new("db", Value::Str(db_name.into())),
-                Field::new("table", Value::Str(t.name.lowercase().into())),
+                Field::string("db", db_name),
+                Field::string("table", t.name.lowercase()),
             ],
         );
         return Ok(());

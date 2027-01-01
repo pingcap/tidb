@@ -15,15 +15,15 @@
 //! The statistics statements Go's executors run (`SimpleExec`'s
 //! `FLUSH STATS_DELTA` and `DROP STATS`, `LockStatsExec`, `LoadStatsExec`):
 //! the name resolution, privileges, warnings and the dump's parse are the
-//! executor's, and a [`StatsStatementService`] writes `mysql.stats_*`, as
-//! Go's `domain.StatsHandle()` does.
+//! executor's, and the domain's statistics handle writes `mysql.stats_*`.
 
 use std::sync::Arc;
 
 use crate::analyze::exec::AnalyzeExec;
 use tidb_stats_handle_storage::json::parse_stats_json;
+use tidb_stats_handle_storage::stats_read_writer;
 use tidb_stats_util::JsonTable;
-use crate::{DriverError, TableCommon};
+use crate::{DriverError, SessionExtendedInfoSchema, TableCommon};
 
 /// What [`AnalyzeExec::stats_object_tables`] logs of an object that is not there
 /// or empty.
@@ -45,32 +45,6 @@ const REFRESHING_STATS: StatsObjectLogs = StatsObjectLogs {
     missing_table: "Failed to find table when refreshing stats",
 };
 
-/// Writes the statistics storage the statistics statements change.
-pub trait StatsStatementService {
-    /// Go `DumpStatsDeltaToKV` for `target_ids`; empty means every table.
-    fn flush_stats_delta(&self, target_ids: &[i64]) -> Result<(), DriverError>;
-    /// Go `Handle.InitStats` (`IndexFull`) or `Handle.InitStatsLite` for
-    /// `table_ids` over the latest schema. Empty ids load every table and
-    /// the result replaces the cache (`Replace`); otherwise each loaded
-    /// table is put into it (`Put`).
-    fn init_stats(
-        &self,
-        table_ids: &[i64],
-        mode: tidb_stats_handle::bootstrap::InitialStatsLoad,
-    ) -> Result<(), DriverError>;
-    /// Go `DeleteTableStatsFromKV(ids, soft = true)` and the cache refresh
-    /// after it.
-    fn drop_stats(&self, physical_ids: &[i64]) -> Result<(), DriverError>;
-    /// One `LOCK`/`UNLOCK STATS` internal transaction; returns the warning
-    /// Go appends (empty for none).
-    fn lock_stats(
-        &self,
-        statement: &tidb_executor_lockstats::ClusterStatsLockStatement,
-    ) -> Result<String, DriverError>;
-    /// Go `LoadStatsFromJSON` for one parsed, non-null dump.
-    fn load_stats(&self, json: &JsonTable) -> Result<(), DriverError>;
-}
-
 /// Go's statistics-statement executors over the session.
 pub trait StatsExec: AnalyzeExec {
     /// Go `executeRefreshStatsOnCurrentInstance`: `Handle.InitStats(Lite)`
@@ -79,7 +53,7 @@ pub trait StatsExec: AnalyzeExec {
     fn execute_refresh_stats_on_current_instance(
         &mut self,
         stmt: &tidb_ast::RefreshStatsStmt,
-        service: &dyn StatsStatementService,
+        stats_handle: &tidb_stats_handle::Handle,
     ) -> Result<(), DriverError> {
         let mut table_ids = Vec::new();
         if let Some(tables) = self.stats_object_tables(&stmt.objects, &REFRESHING_STATS)? {
@@ -101,7 +75,9 @@ pub trait StatsExec: AnalyzeExec {
             }
             None => InitialStatsLoad::IndexFull,
         };
-        service.init_stats(&table_ids, mode)
+        let is = Arc::new(self.get_txn_info_schema()?);
+        tidb_stats_handle::bootstrap::init_stats(Arc::clone(stats_handle.pool()), &is, stats_handle.cache(), &table_ids, mode)
+            .map_err(DriverError::unsupported)
     }
 
     /// Go `SimpleExec.executeDropStats`' id resolution. `None` is a statement
@@ -155,17 +131,21 @@ pub trait StatsExec: AnalyzeExec {
         Ok((tables, ids))
     }
 
-    /// Runs `DROP STATS` through `service`. Go's statistics handle commits
-    /// its own transaction, so the user's is not moved.
+    /// Go `SimpleExec.executeDropStats`: `DeleteTableStatsFromKV(ids, true)`,
+    /// then `Update(ctx, is)`. The statistics handle commits its own
+    /// transaction, so the user's is not moved.
     fn run_drop_stats(
         &mut self,
         physical_ids: &[i64],
-        service: &dyn StatsStatementService,
+        stats_handle: &tidb_stats_handle::Handle,
     ) -> Result<(), DriverError> {
-        service.drop_stats(physical_ids)
+        stats_read_writer::delete_table_stats_from_kv(&**stats_handle.pool(), physical_ids, true)?;
+        Ok(stats_handle.analyze_handle().stats_cache_loader.update(&self.get_txn_info_schema()?, &[])?)
     }
 
-    /// Runs one `LOCK`/`UNLOCK STATS` through `service`.
+    /// Go `LockExec.Next` and `UnlockExec.Next`: the tables resolve against
+    /// the domain's latest schema (`do.InfoSchema()`) before the handle's
+    /// transaction.
     ///
     /// Unlike DDL and ANALYZE, Go does not move the user's transaction: the
     /// stats handle borrows a separate restricted session and commits only
@@ -174,9 +154,20 @@ pub trait StatsExec: AnalyzeExec {
     fn run_stats_lock(
         &mut self,
         statement: &tidb_executor_lockstats::ClusterStatsLockStatement,
-        service: &dyn StatsStatementService,
+        latest_info_schema: &SessionExtendedInfoSchema,
+        stats_handle: &tidb_stats_handle::Handle,
     ) -> Result<(), DriverError> {
-        let warning = service.lock_stats(statement)?;
+        let request = statement
+            .resolve(latest_info_schema)
+            .map_err(tidb_stats_handle_lockstats::cluster_stats_lock::cluster_stats_lock_error)?;
+        let mut warning = String::new();
+        stats_handle.pool().call_with_sctx(
+            &mut |sctx| {
+                warning = tidb_stats_handle_lockstats::session_stats_lock::execute_stats_lock(sctx, &request)?;
+                Ok(())
+            },
+            &[tidb_stats_handle_util::FLAG_WRAP_TXN],
+        )?;
         if !warning.is_empty() {
             self.append_routed_warning(1105, warning);
         }
@@ -189,12 +180,30 @@ pub trait StatsExec: AnalyzeExec {
     fn run_load_stats(
         &mut self,
         data: &[u8],
-        service: &dyn StatsStatementService,
+        stats_handle: &tidb_stats_handle::Handle,
     ) -> Result<(), DriverError> {
         let Some(json) = parse_load_stats_dump(data)? else {
             return Ok(());
         };
-        service.load_stats(&json)
+        self.load_stats_from_json(&json, stats_handle)
+    }
+
+    /// Go `ReadWriter.LoadStatsFromJSON(ctx, is, json, 0)`.
+    fn load_stats_from_json(
+        &self,
+        json: &JsonTable,
+        stats_handle: &tidb_stats_handle::Handle,
+    ) -> Result<(), DriverError> {
+        let is = self.get_txn_info_schema()?;
+        stats_read_writer::load_stats_from_json_no_update(
+            &tidb_gocontext::Context::background(),
+            &**stats_handle.pool(),
+            stats_handle.lease(),
+            &is,
+            json,
+            0,
+        )?;
+        Ok(stats_handle.analyze_handle().stats_cache_loader.update(&is, &[])?)
     }
 }
 

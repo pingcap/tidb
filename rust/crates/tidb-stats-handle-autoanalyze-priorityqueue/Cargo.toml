@@ -11,6 +11,7 @@ description = "TiDB auto-analyze priority queue package."
 workspace = true
 
 [dependencies]
+tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-util = { path = "../tidb-util" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-logutil = { path = "../tidb-logutil" }
@@ -49,7 +50,7 @@ tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
 tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

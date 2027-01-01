@@ -257,11 +257,8 @@ pub fn print_long_time_internal_txn(
         &format!("An internal transaction running by {owner} lasts long time"),
         &[
             tidb_log::Field::duration("time", observation.elapsed),
-            tidb_log::Field::new("startTS", tidb_log::Value::U64(observation.start_ts)),
-            tidb_log::Field::new(
-                "start time",
-                tidb_log::Value::Str(tidb_log::format_time(&start_time.fixed_offset())),
-            ),
+            tidb_log::Field::uint("startTS", observation.start_ts),
+            tidb_log::Field::string("start time", tidb_log::format_time(&start_time.fixed_offset())),
         ],
     );
     Some(observation)

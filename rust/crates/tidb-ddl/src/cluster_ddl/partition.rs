@@ -1440,7 +1440,7 @@ fn clear_truncate_partition_tiflash_status(
     if let Err(error) = result {
         tidb_ddl_logutil::ddl_logger().error(
             "ConfigureTiFlashPDForPartitions fails",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            &[tidb_log::Field::string("error", error.to_string())],
         );
         return Err(error);
     }
@@ -1508,8 +1508,8 @@ fn convert_truncate_table_partition_job2_rollback_job(
             tidb_ddl_logutil::ddl_logger().warn(
                 "failed to delete replacement partition affinity groups during rollback",
                 &[
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                    tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
+                    tidb_log::Field::string("error", error),
+                    tidb_log::Field::int("tableID", info.id),
                 ],
             );
         }
@@ -1618,12 +1618,9 @@ pub(super) fn check_partition_replica(
             tidb_ddl_logutil::ddl_logger().info(
                 "partition replicas check failed in replica-only DDL state",
                 &[
-                    tidb_log::Field::new("pID", tidb_log::Value::I64(p_def.id)),
-                    tidb_log::Field::new("wait region ID", tidb_log::Value::U64(region.meta.id)),
-                    tidb_log::Field::new(
-                        "tiflash peer at least one",
-                        tidb_log::Value::Bool(tiflash_peer_at_least_one),
-                    ),
+                    tidb_log::Field::int("pID", p_def.id),
+                    tidb_log::Field::uint("wait region ID", region.meta.id),
+                    tidb_log::Field::bool("tiflash peer at least one", tiflash_peer_at_least_one),
                 ],
             );
             return Ok(true);

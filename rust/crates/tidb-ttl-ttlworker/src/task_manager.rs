@@ -40,7 +40,7 @@ use crate::scan::{
 };
 use crate::session::SessionPool;
 use crate::worker::Worker;
-use crate::{int_field, uint_field, wrap_execute_sql, Result, Session, Store};
+use crate::{wrap_execute_sql, Result, Session, Store};
 
 /// Go `setTTLTaskOwnerTemplate`.
 pub const SET_TTL_TASK_OWNER_TEMPLATE: &str = "UPDATE mysql.tidb_ttl_task
@@ -253,9 +253,9 @@ impl RunningScanTask {
         let success_rows = statistics.success_rows.load(Ordering::SeqCst);
         let processed_rows = success_rows + err_rows;
         let mut fields = self.scan_task.task_log_fields();
-        fields.push(uint_field("totalRows", total_rows));
-        fields.push(uint_field("successRows", success_rows));
-        fields.push(uint_field("errorRows", err_rows));
+        fields.push(tidb_log::Field::uint("totalRows", total_rows));
+        fields.push(tidb_log::Field::uint("successRows", success_rows));
+        fields.push(tidb_log::Field::uint("errorRows", err_rows));
         if processed_rows == total_rows {
             // All rows are processed.
             logger.info("will mark TTL task finished because all scanned rows are processed", &fields);
@@ -402,13 +402,13 @@ impl TaskManager {
             let Some(task) = find_task_with_id(&mut self.running_tasks, &job_id, scan_id) else {
                 logger.warn(
                     "task state changed but job not found",
-                    &[tidb_log::Field::string("jobID", job_id), int_field("scanID", scan_id)],
+                    &[tidb_log::Field::string("jobID", job_id), tidb_log::Field::int("scanID", scan_id)],
                 );
                 continue;
             };
             logger.debug(
                 "scan task finished",
-                &[tidb_log::Field::string("jobID", job_id), int_field("taskID", scan_id), tidb_log::Field::string("error", scan_err)],
+                &[tidb_log::Field::string("jobID", job_id), tidb_log::Field::int("taskID", scan_id), tidb_log::Field::string("error", scan_err)],
             );
             task.result = Some(result);
         }
@@ -438,7 +438,7 @@ impl TaskManager {
         if count < workers.len() {
             self.logger.info(
                 "shrink ttl worker",
-                &[int_field("originalCount", workers.len() as i64), int_field("newCount", count as i64)],
+                &[tidb_log::Field::int("originalCount", workers.len() as i64), tidb_log::Field::int("newCount", count as i64)],
             );
 
             for w in &workers[count..] {
@@ -465,7 +465,7 @@ impl TaskManager {
         if count > workers.len() {
             self.logger.info(
                 "scale ttl worker",
-                &[int_field("originalCount", workers.len() as i64), int_field("newCount", count as i64)],
+                &[tidb_log::Field::int("originalCount", workers.len() as i64), tidb_log::Field::int("newCount", count as i64)],
             );
             for _ in workers.len()..count {
                 let w = factory();
@@ -543,8 +543,8 @@ impl TaskManager {
         for t in tasks {
             let log_fields = vec![
                 tidb_log::Field::string("jobID", t.job_id()),
-                int_field("scanID", t.scan_id()),
-                int_field("tableID", t.table_id()),
+                tidb_log::Field::int("scanID", t.scan_id()),
+                tidb_log::Field::int("tableID", t.table_id()),
             ];
             let task = match self.lock_scan_task(se, &t, now) {
                 Ok(task) => task,
@@ -580,9 +580,9 @@ impl TaskManager {
                 .as_ref()
                 .map_or((0, 0, 0), |state| (state.total_rows, state.success_rows, state.error_rows));
             let mut fields = log_fields;
-            fields.push(uint_field("prevTotalRows", prev_total_rows));
-            fields.push(uint_field("prevSuccessRows", prev_success_rows));
-            fields.push(uint_field("prevErrorRows", prev_error_rows));
+            fields.push(tidb_log::Field::uint("prevTotalRows", prev_total_rows));
+            fields.push(tidb_log::Field::uint("prevSuccessRows", prev_success_rows));
+            fields.push(tidb_log::Field::uint("prevErrorRows", prev_error_rows));
             self.logger.info("scheduled ttl task", &fields);
             self.running_tasks.push(task);
 
@@ -633,7 +633,7 @@ impl TaskManager {
                         "try to lock a heartbeat timeout task",
                         &[
                             tidb_log::Field::string("jobID", task.job_id()),
-                            int_field("scanID", task.scan_id()),
+                            tidb_log::Field::int("scanID", task.scan_id()),
                             tidb_log::Field::string("prevOwner", task.task.owner_id.clone()),
                             tidb_log::Field::string("lastHeartbeat", task.owner_hb_time.format_date_time()),
                         ],
@@ -643,7 +643,7 @@ impl TaskManager {
                         "try to lock a task resigned from another instance",
                         &[
                             tidb_log::Field::string("jobID", task.job_id()),
-                            int_field("scanID", task.scan_id()),
+                            tidb_log::Field::int("scanID", task.scan_id()),
                             tidb_log::Field::string("prevOwner", state.previous_owner.clone()),
                         ],
                     );
@@ -741,10 +741,10 @@ impl TaskManager {
         let mut fields = task.scan_task.task_log_fields();
         fields.push(tidb_log::Field::string("taskEndTime", task_end_time.format_date_time()));
         fields.push(tidb_log::Field::string("reason", reason));
-        fields.push(uint_field("totalRows", total_rows));
-        fields.push(uint_field("processedRows", processed_rows));
-        fields.push(uint_field("successRows", success_rows));
-        fields.push(uint_field("errRows", err_rows));
+        fields.push(tidb_log::Field::uint("totalRows", total_rows));
+        fields.push(tidb_log::Field::uint("processedRows", processed_rows));
+        fields.push(tidb_log::Field::uint("successRows", success_rows));
+        fields.push(tidb_log::Field::uint("errRows", err_rows));
 
         let since_task_end = now.sub(&task_end_time);
         if since_task_end < 0 {
@@ -829,9 +829,9 @@ impl TaskManager {
         }
 
         let mut fields = task.scan_task.task_log_fields();
-        fields.push(uint_field("finalTotalRows", state.total_rows));
-        fields.push(uint_field("finalSuccessRows", state.success_rows));
-        fields.push(uint_field("finalErrorRows", state.error_rows));
+        fields.push(tidb_log::Field::uint("finalTotalRows", state.total_rows));
+        fields.push(tidb_log::Field::uint("finalSuccessRows", state.success_rows));
+        fields.push(tidb_log::Field::uint("finalErrorRows", state.error_rows));
         self.logger.info("TTL task finished", &fields);
         Ok(())
     }

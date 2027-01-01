@@ -200,8 +200,8 @@ impl<S: tikv_client::PdClient> RangeTaskHandler for FlashbackToVersionHandler<S>
         let regions = self.regions.fetch_add(done, Ordering::AcqRel) + done;
         if let FlashbackRpc::Flashback { total_regions, .. } = self.rpc {
             let mut fields = vec![
-                tidb_log::Field::new("complete regions", tidb_log::Value::U64(regions)),
-                tidb_log::Field::new("total regions", tidb_log::Value::U64(total_regions)),
+                tidb_log::Field::uint("complete regions", regions),
+                tidb_log::Field::uint("total regions", total_regions),
             ];
             fields.extend(result.as_ref().err().map(|error| tidb_logutil::zap_error(error.to_string())));
             tidb_ddl_logutil::ddl_logger().info("flashback cluster stats", &fields);
@@ -260,7 +260,7 @@ async fn send_prepare_flashback_to_version_rpc<S: tikv_client::PdClient>(
         tidb_ddl_logutil::ddl_logger().info(
             "send prepare flashback request",
             &[
-                tidb_log::Field::new("region_id", tidb_log::Value::U64(loc.id())),
+                tidb_log::Field::uint("region_id", loc.id()),
                 tidb_log::Field::string("start_key", tidb_goruntime::go_hex::encode_to_string(&start_key)),
                 tidb_log::Field::string("end_key", tidb_goruntime::go_hex::encode_to_string(&end_key)),
             ],
@@ -345,7 +345,7 @@ async fn send_flashback_to_version_rpc<S: tikv_client::PdClient>(
         tidb_ddl_logutil::ddl_logger().info(
             "send flashback request",
             &[
-                tidb_log::Field::new("region_id", tidb_log::Value::U64(loc.id())),
+                tidb_log::Field::uint("region_id", loc.id()),
                 tidb_log::Field::string("start_key", tidb_goruntime::go_hex::encode_to_string(&start_key)),
                 tidb_log::Field::string("end_key", tidb_goruntime::go_hex::encode_to_string(&end_key)),
             ],
@@ -380,7 +380,7 @@ async fn send_flashback_to_version_rpc<S: tikv_client::PdClient>(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "send request meets error",
                     &[
-                        tidb_log::Field::new("region_id", tidb_log::Value::U64(loc.id())),
+                        tidb_log::Field::uint("region_id", loc.id()),
                         tidb_logutil::zap_error(error.to_string()),
                     ],
                 );

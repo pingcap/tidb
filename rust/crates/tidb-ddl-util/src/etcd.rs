@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_pd_client::{EtcdClient, KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL};
 
 /// Go `PutKVToEtcd`: puts `key` under `lease` unless that is `None`, up to
@@ -72,7 +72,7 @@ pub fn log_put_kv_failed(key: &str, value: &[u8], error: &str, retry_cnt: usize)
             Field::string("key", key),
             Field::string("value", String::from_utf8_lossy(value)),
             tidb_logutil::zap_error(error),
-            Field::new("retryCnt", Value::I64(retry_cnt as i64)),
+            Field::int("retryCnt", retry_cnt as i64),
         ],
     );
 }

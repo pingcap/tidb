@@ -12,10 +12,12 @@ description = "TiDB auto-analyze job records: Go pkg/statistics/handle/autoanaly
 test = false
 
 [dependencies]
-tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-timeutil = { path = "../tidb-timeutil" }
+tidb-vardef = { path = "../tidb-vardef" }
+tidb-stats-handle-autoanalyze-exec = { path = "../tidb-stats-handle-autoanalyze-exec" }
+tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-stats = { path = "../tidb-stats" }
-tidb-syssession = { path = "../tidb-syssession" }
 chrono.workspace = true
 tidb-log = { path = "../tidb-log" }
 tidb-failpoint = { path = "../tidb-failpoint" }
@@ -46,7 +48,7 @@ tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

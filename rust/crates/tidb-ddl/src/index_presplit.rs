@@ -24,7 +24,7 @@ use tidb_ddl_build::session_pool::AutoPreSplitStatsProvider;
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_gocontext::Context;
 use tidb_kv::region_map::RegionStore;
-use tidb_log::{Field, Level, Value};
+use tidb_log::{Field, Level};
 use tidb_model::{GoShared, IndexArg, IndexArgSplitOpt, IndexInfo, ModifyIndexArgs, TableInfo};
 use tidb_expr::EvalErrorSql as _;
 use tidb_terror::MysqlError;
@@ -120,7 +120,7 @@ pub(crate) fn pre_split_index_regions(
             match planner.plan(&auto_ctx, &idx_info, &mut boundary_cache) {
                 Ok(AutoPreSplitPlan::Skipped(reason)) => {
                     ended()?;
-                    log(Level::Info, "skip auto presplit index region", &[Field::new("reason", Value::Str(reason))]);
+                    log(Level::Info, "skip auto presplit index region", &[Field::string("reason", reason)]);
                     continue;
                 }
                 Ok(AutoPreSplitPlan::Planned(split_keys)) => split(&auto_ctx, split_keys),
@@ -139,21 +139,21 @@ pub(crate) fn pre_split_index_regions(
                 Level::Info,
                 "split table index region finished",
                 &[
-                    Field::new("splitRegions", Value::I64(split_regions as i64)),
-                    Field::new("scatterRegions", Value::I64(scatter_regions as i64)),
+                    Field::int("splitRegions", split_regions as i64),
+                    Field::int("scatterRegions", scatter_regions as i64),
                 ],
             ),
             // AUTO only speeds the backfill up: the index is added without it.
             Err(error) if idx_arg.auto_pre_split => log(
                 Level::Warn,
                 "auto presplit index region failed, continue add-index",
-                &[Field::new("error", Value::Str(error.to_string()))],
+                &[Field::string("error", error.to_string())],
             ),
             Err(error) => {
                 log(
                     Level::Error,
                     "split table index region failed",
-                    &[Field::new("error", Value::Str(error.to_string()))],
+                    &[Field::string("error", error.to_string())],
                 );
                 return Err(error);
             }
@@ -319,9 +319,9 @@ fn wait_scatter_region_finish(
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "wait scatter region failed",
                 &[
-                    &[Field::new("regionID", Value::U64(region_id))][..],
+                    &[Field::uint("regionID", region_id)][..],
                     &table_index_fields(tbl_info, idx_info),
-                    &[Field::new("error", Value::Str(error))],
+                    &[Field::string("error", error)],
                 ]
                 .concat(),
             ),

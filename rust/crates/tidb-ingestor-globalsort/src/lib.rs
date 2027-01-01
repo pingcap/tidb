@@ -45,6 +45,3 @@ pub(crate) fn sst(e: tidb_ingestor_simplesst::Error) -> Error {
     Box::new(e)
 }
 
-pub(crate) fn int_field(key: &'static str, value: i64) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::I64(value))
-}

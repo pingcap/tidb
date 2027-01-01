@@ -35,7 +35,7 @@ use tidb_goruntime::select;
 use sha2::{Digest, Sha256};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup::CipherInfo;
 
 use crate::errors::{self, Result};
@@ -310,9 +310,9 @@ where
             tidb_log::info(
                 "adjust the tick duration for flush or lock",
                 &[
-                    Field::new("flush", Value::Duration(flush.as_nanos() as i64)),
-                    Field::new("checksum", Value::Duration(checksum.as_nanos() as i64)),
-                    Field::new("lock", Value::Duration(lock.as_nanos() as i64)),
+                    Field::duration("flush", flush),
+                    Field::duration("checksum", checksum),
+                    Field::duration("lock", lock),
                 ],
             );
         }
@@ -393,11 +393,11 @@ where
                             if flush.unwrap_or(false) {
                                 let meta = std::mem::take(&mut state.meta);
                                 if let Err(e) = send(FlushMsg::Meta(meta)) {
-                                    tidb_log::error("failed to flush checkpoint meta", &[Field::new("error", Value::Str(e.to_string()))]);
+                                    tidb_log::error("failed to flush checkpoint meta", &[Field::string("error", e.to_string())]);
                                 } else {
                                     let items = std::mem::take(&mut state.checksum);
                                     if let Err(e) = send(FlushMsg::Checksum(items)) {
-                                        tidb_log::error("failed to flush checkpoint checksum", &[Field::new("error", Value::Str(e.to_string()))]);
+                                        tidb_log::error("failed to flush checkpoint checksum", &[Field::string("error", e.to_string())]);
                                     }
                                 }
                             }
@@ -496,7 +496,7 @@ where
         if self.done_tx.try_send(flush).is_err() {
             tidb_log::warn(
                 "not the first close the checkpoint runner",
-                &[Field::new("category", Value::Str("checkpoint".into()))],
+                &[Field::string("category", "checkpoint")],
             );
         }
         if let Some(worker) = self.worker.lock().unwrap().take() {
@@ -513,15 +513,15 @@ impl RunnerError {
         if sent.is_some() {
             tidb_log::error(
                 "errCh is blocked",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
             return;
         }
         tidb_log::error(
             "send the error",
             &[
-                Field::new("category", Value::Str("checkpoint".into())),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::string("category", "checkpoint"),
+                Field::string("error", err.to_string()),
             ],
         );
         *sent = Some(err.clone());
@@ -557,12 +557,12 @@ fn flush_loop<K, V>(
                 Err(_) => {
                     for meta in &incomplete_metas {
                         if let Err(e) = state.do_flush(ctx, meta) {
-                            tidb_log::warn("failed to retry to flush checkpoint data", &[Field::new("error", Value::Str(e.to_string()))]);
+                            tidb_log::warn("failed to retry to flush checkpoint data", &[Field::string("error", e.to_string())]);
                         }
                     }
                     for items in &incomplete_checksums {
                         if let Err(e) = state.do_checksum_flush(ctx, items) {
-                            tidb_log::warn("failed to retry to flush checkpoint checksum", &[Field::new("error", Value::Str(e.to_string()))]);
+                            tidb_log::warn("failed to retry to flush checkpoint checksum", &[Field::string("error", e.to_string())]);
                         }
                     }
                     tidb_log::info("stop checkpoint flush worker", &[]);
@@ -570,13 +570,13 @@ fn flush_loop<K, V>(
                 }
                 Ok(FlushMsg::Meta(meta)) => {
                     if let Err(e) = state.do_flush(ctx, &meta) {
-                        tidb_log::warn("failed to flush checkpoint data", &[Field::new("error", Value::Str(e.to_string()))]);
+                        tidb_log::warn("failed to flush checkpoint data", &[Field::string("error", e.to_string())]);
                         incomplete_metas.push(meta);
                     }
                 }
                 Ok(FlushMsg::Checksum(items)) => {
                     if let Err(e) = state.do_checksum_flush(ctx, &items) {
-                        tidb_log::warn("failed to flush checkpoint checksum", &[Field::new("error", Value::Str(e.to_string()))]);
+                        tidb_log::warn("failed to flush checkpoint checksum", &[Field::string("error", e.to_string())]);
                         incomplete_checksums.push(items);
                     }
                 }
@@ -590,13 +590,13 @@ fn flush_loop<K, V>(
             recv(retry_tick) -> _ => {
                 if let Some(meta) = incomplete_metas.last() {
                     if let Err(e) = state.do_flush(ctx, meta) {
-                        tidb_log::warn("failed to retry to flush checkpoint data", &[Field::new("error", Value::Str(e.to_string()))]);
+                        tidb_log::warn("failed to retry to flush checkpoint data", &[Field::string("error", e.to_string())]);
                         continue;
                     }
                     incomplete_metas.pop();
                 } else if let Some(items) = incomplete_checksums.last() {
                     if let Err(e) = state.do_checksum_flush(ctx, items) {
-                        tidb_log::warn("failed to retry to flush checkpoint checksum", &[Field::new("error", Value::Str(e.to_string()))]);
+                        tidb_log::warn("failed to retry to flush checkpoint checksum", &[Field::string("error", e.to_string())]);
                         continue;
                     }
                     incomplete_checksums.pop();
@@ -786,9 +786,9 @@ pub fn remove_checkpoint_data(ctx: &Context, s: &Storage, sub_dir: &str) -> Resu
     tidb_log::info(
         "start to remove checkpoint data",
         &[
-            Field::new("checkpoint task", Value::Str(sub_dir.into())),
-            Field::new("remove-count", Value::I64(names.len() as i64)),
-            Field::new("remove-size", Value::I64(size)),
+            Field::string("checkpoint task", sub_dir),
+            Field::int("remove-count", names.len()),
+            Field::int("remove-size", size),
         ],
     );
     let failed = std::sync::atomic::AtomicI64::new(0);
@@ -807,8 +807,8 @@ pub fn remove_checkpoint_data(ctx: &Context, s: &Storage, sub_dir: &str) -> Resu
                     tidb_log::warn(
                         "failed to remove the file",
                         &[
-                            Field::new("filename", Value::Str(name.clone())),
-                            Field::new("error", Value::Str(e.to_string())),
+                            Field::string("filename", name.clone()),
+                            Field::string("error", e.to_string()),
                         ],
                     );
                     if failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 >= 16 {
@@ -829,7 +829,7 @@ pub fn remove_checkpoint_data(ctx: &Context, s: &Storage, sub_dir: &str) -> Resu
     }
     tidb_log::info(
         "all the checkpoint data has been removed",
-        &[Field::new("checkpoint task", Value::Str(sub_dir.into()))],
+        &[Field::string("checkpoint task", sub_dir)],
     );
     Ok(())
 }
@@ -900,8 +900,8 @@ impl ExternalCheckpointStorage {
                     tidb_log::info(
                         "failed to get ts",
                         &[
-                            Field::new("retry", Value::I64(retry)),
-                            Field::new("error", Value::Str(e.to_string())),
+                            Field::int("retry", retry),
+                            Field::string("error", e.to_string()),
                         ],
                     );
                     Err(e)
@@ -921,8 +921,8 @@ impl ExternalCheckpointStorage {
         tidb_log::debug(
             "start to flush the checkpoint lock",
             &[
-                Field::new("lock-at", Value::I64(p)),
-                Field::new("expire-at", Value::I64(lock.expire_at)),
+                Field::int("lock-at", p),
+                Field::int("expire-at", lock.expire_at),
             ],
         );
         let data = serde_json::to_vec(&lock).map_err(|e| errors::errorf(e.to_string()))?;
@@ -951,8 +951,8 @@ impl ExternalCheckpointStorage {
                 tidb_log::warn(
                     "The lock has expired.",
                     &[
-                        Field::new("expire-at(ms)", Value::I64(lock.expire_at)),
-                        Field::new("now(ms)", Value::I64(now)),
+                        Field::int("expire-at(ms)", lock.expire_at),
+                        Field::int("now(ms)", now),
                     ],
                 );
             }

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 
-use tidb_log::{Field, Logger, Value};
+use tidb_log::{Field, Logger};
 
 /// Go `initMapSizeForConflictedRows`: the initial capacity hint of a set.
 /// A conflicted row may have several conflicted KVs, and its data KV may not
@@ -85,12 +85,12 @@ impl BoundedKeySet {
             self.logger.info(
                 "too many conflict rows from index, skip checking",
                 &[
-                    Field::new(
+                    Field::string(
                         "totalRowKeySize",
-                        Value::Str(tidb_config_configtypes::bytes_size(self.shared_size.load(Ordering::SeqCst) as f64)),
+                        tidb_config_configtypes::bytes_size(self.shared_size.load(Ordering::SeqCst) as f64),
                     ),
-                    Field::new("sizeLimit", Value::Str(tidb_config_configtypes::bytes_size(self.size_limit as f64))),
-                    Field::new("localRowKeyCount", Value::I64(self.row_keys.len() as i64)),
+                    Field::string("sizeLimit", tidb_config_configtypes::bytes_size(self.size_limit as f64)),
+                    Field::int("localRowKeyCount", self.row_keys.len()),
                 ],
             );
         }

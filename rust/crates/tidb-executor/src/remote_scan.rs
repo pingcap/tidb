@@ -72,6 +72,7 @@ pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatement
         kv_context: ctx.statement_kv_context(),
         memory: ctx.statement_memory(),
         cop_lite_worker: ctx.cop_lite_worker(),
+        original_sql: ctx.original_sql().cloned(),
         kv_vars: ctx.kv_vars().clone(),
         enabled_rate_limit_action: ctx.enabled_rate_limit_action(),
         time_zone: ctx.session_zone(),

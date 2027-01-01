@@ -21,7 +21,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::{DBInfo, TableInfo};
 use tidb_proto::backup::{Schema, StatsFileIndex};
 
@@ -181,10 +181,7 @@ impl Schemas {
         }
         tidb_log::info(
             "Backup calculated table checksum into metas",
-            &[Field::new(
-                "take",
-                Value::Duration(start_all.elapsed().as_nanos() as i64),
-            )],
+            &[Field::duration("take", start_all.elapsed())],
         );
         crate::summary::collect_duration("backup checksum", start_all.elapsed());
         args.meta_writer
@@ -206,8 +203,8 @@ fn backup_one(
         let db = schema.db_info.name.original().to_owned();
         let fields = |extra: Vec<Field>| {
             let mut f = vec![
-                Field::new("db", Value::Str(db.clone())),
-                Field::new("table", Value::Str(table.name.original().to_owned())),
+                Field::string("db", db.clone()),
+                Field::string("table", table.name.original()),
             ];
             f.extend(extra);
             f
@@ -221,9 +218,9 @@ fn backup_one(
                 tidb_log::info(
                     "Calculate table checksum completed (from checkpoint)",
                     &fields(vec![
-                        Field::new("Crc64Xor", Value::U64(schema.crc64xor)),
-                        Field::new("TotalKvs", Value::U64(schema.total_kvs)),
-                        Field::new("TotalBytes", Value::U64(schema.total_bytes)),
+                        Field::uint("Crc64Xor", schema.crc64xor),
+                        Field::uint("TotalKvs", schema.total_kvs),
+                        Field::uint("TotalBytes", schema.total_bytes),
                     ]),
                 );
             } else {
@@ -247,10 +244,10 @@ fn backup_one(
                 tidb_log::info(
                     "Calculate table checksum completed",
                     &fields(vec![
-                        Field::new("Crc64Xor", Value::U64(schema.crc64xor)),
-                        Field::new("TotalKvs", Value::U64(schema.total_kvs)),
-                        Field::new("TotalBytes", Value::U64(schema.total_bytes)),
-                        Field::new("TimeTaken", Value::Duration(cost.as_nanos() as i64)),
+                        Field::uint("Crc64Xor", schema.crc64xor),
+                        Field::uint("TotalKvs", schema.total_kvs),
+                        Field::uint("TotalBytes", schema.total_bytes),
+                        Field::duration("TimeTaken", cost),
                     ]),
                 );
             }
@@ -263,7 +260,7 @@ fn backup_one(
             if let Err(err) = schema.dump_stats_to_json(ctx, &mut writer, handle, args.backup_ts) {
                 tidb_log::error(
                     "dump table stats failed",
-                    &fields(vec![Field::new("error", Value::Str(err.to_string()))]),
+                    &fields(vec![Field::string("error", err.to_string())]),
                 );
                 return Err(err);
             }
@@ -271,7 +268,7 @@ fn backup_one(
         match schema.check_merge_option_allowed(args.store.as_ref(), args.domain) {
             Err(err) => tidb_log::warn(
                 "failed to check merge_option for table",
-                &fields(vec![Field::new("error", Value::Str(err.to_string()))]),
+                &fields(vec![Field::string("error", err.to_string())]),
             ),
             Ok((allowed, partitions)) => {
                 schema.is_merge_option_allowed = allowed;
@@ -333,14 +330,14 @@ impl SchemaInfo {
             tidb_log::error(
                 "checksum mismatch",
                 &[
-                    Field::new("db", Value::Str(db)),
-                    Field::new("table", Value::Str(tbl)),
-                    Field::new("origin tidb crc64", Value::U64(self.crc64xor)),
-                    Field::new("calculated crc64", Value::U64(crc)),
-                    Field::new("origin tidb total kvs", Value::U64(self.total_kvs)),
-                    Field::new("calculated total kvs", Value::U64(kvs)),
-                    Field::new("origin tidb total bytes", Value::U64(self.total_bytes)),
-                    Field::new("calculated total bytes", Value::U64(bytes)),
+                    Field::string("db", db),
+                    Field::string("table", tbl),
+                    Field::uint("origin tidb crc64", self.crc64xor),
+                    Field::uint("calculated crc64", crc),
+                    Field::uint("origin tidb total kvs", self.total_kvs),
+                    Field::uint("calculated total kvs", kvs),
+                    Field::uint("origin tidb total bytes", self.total_bytes),
+                    Field::uint("calculated total bytes", bytes),
                 ],
             );
             return Err(errors::new(&ERR_BACKUP_CHECKSUM_MISMATCH));
@@ -348,8 +345,8 @@ impl SchemaInfo {
         tidb_log::info(
             "checksum success",
             &[
-                Field::new("db", Value::Str(db)),
-                Field::new("table", Value::Str(tbl)),
+                Field::string("db", db),
+                Field::string("table", tbl),
             ],
         );
         Ok(())
@@ -367,8 +364,8 @@ impl SchemaInfo {
         tidb_log::info(
             "dump stats to json",
             &[
-                Field::new("db", Value::Str(self.db_info.name.original().to_owned())),
-                Field::new("table", Value::Str(table.name.original().to_owned())),
+                Field::string("db", self.db_info.name.original()),
+                Field::string("table", table.name.original()),
             ],
         );
         handle.persist_stats_by_snapshot(

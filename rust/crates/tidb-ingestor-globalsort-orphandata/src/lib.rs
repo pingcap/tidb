@@ -168,21 +168,21 @@ impl Cleaner {
             self.warn(
                 ctx,
                 "global sort orphan data cleaner failed to delete objects",
-                &[int_field("deletion-candidate-count", stats.deletion_candidates.len() as i64)],
+                &[tidb_log::Field::int("deletion-candidate-count", stats.deletion_candidates.len() as i64)],
             );
         }
         if let Some(logger) = &self.logger {
             logger.info(
                 "global sort orphan data cleaner finished",
                 &[
-                    int_field("size-bytes", stats.size_bytes),
-                    int_field("object-count", stats.object_count),
-                    int_field("deletion-candidate-count", stats.deletion_candidates.len() as i64),
+                    tidb_log::Field::int("size-bytes", stats.size_bytes),
+                    tidb_log::Field::int("object-count", stats.object_count),
+                    tidb_log::Field::int("deletion-candidate-count", stats.deletion_candidates.len() as i64),
                     Field::new(
                         "sample-objects",
                         Value::Array(stats.sample_objects.iter().map(|object| Value::Str(object.clone())).collect()),
                     ),
-                    Field::new("sample-truncated", Value::Bool(stats.truncated)),
+                    Field::bool("sample-truncated", stats.truncated),
                 ],
             );
         }
@@ -204,10 +204,6 @@ impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         self.0.close();
     }
-}
-
-fn int_field(name: &str, value: i64) -> Field {
-    Field::new(name, Value::I64(value))
 }
 
 /// Go `newStore`.

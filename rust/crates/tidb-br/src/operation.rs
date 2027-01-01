@@ -18,7 +18,7 @@
 
 use std::time::SystemTime;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_objstore::locking::LockMetaInput;
 
 use crate::errors::{self, Result};
@@ -70,11 +70,11 @@ impl Context {
         tidb_log::info(
             "BR operation started",
             &[
-                Field::new("operation_id", Value::Str(ctx.operation_id.clone())),
-                Field::new("operation_started_at", Value::Str(ctx.started_at.map(rfc3339).unwrap_or_default())),
-                Field::new("host", Value::Str(host)),
-                Field::new("pid", Value::U64(u64::from(std::process::id()))),
-                Field::new("command", Value::Str(command.to_owned())),
+                Field::string("operation_id", ctx.operation_id.clone()),
+                Field::string("operation_started_at", ctx.started_at.map(rfc3339).unwrap_or_default()),
+                Field::string("host", host),
+                Field::uint("pid", std::process::id()),
+                Field::string("command", command),
             ],
         );
         ctx

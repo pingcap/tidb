@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_objstore::storeapi::Storage;
 use tidb_proto::backup::{StorageBackend, StreamBackupTaskInfo};
 
@@ -245,9 +245,9 @@ where
         tidb_log::warn(
             "retry resolving locks with lower maxVersion due to ScanLock locked error",
             &[
-                Field::new("current-max-version", Value::U64(current_max_version)),
-                Field::new("next-max-version", Value::U64(next_max_version)),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::uint("current-max-version", current_max_version),
+                Field::uint("next-max-version", next_max_version),
+                Field::string("error", err.to_string()),
             ],
         );
         current_max_version = next_max_version;
@@ -380,9 +380,9 @@ impl CheckpointAdvancer {
                 tidb_log::warn(
                     "failed to refresh TiKV log-backup.max-flush-interval; keep previous advancer intervals",
                     &[
-                        Field::new("current-resolve-lock-interval", Value::Str(format!("{:?}", self.get_resolve_lock_interval()))),
-                        Field::new("current-try-advance-threshold", Value::Str(format!("{:?}", self.get_default_start_poll_threshold()))),
-                        Field::new("error", Value::Str(err.to_string())),
+                        Field::string("current-resolve-lock-interval", format!("{:?}", self.get_resolve_lock_interval())),
+                        Field::string("current-try-advance-threshold", format!("{:?}", self.get_default_start_poll_threshold())),
+                        Field::string("error", err.to_string()),
                     ],
                 );
                 return;
@@ -391,7 +391,7 @@ impl CheckpointAdvancer {
         if flush_interval.is_zero() {
             tidb_log::warn(
                 "ignore invalid TiKV log-backup.max-flush-interval; keep previous advancer intervals",
-                &[Field::new("flush-interval", Value::Str(format!("{flush_interval:?}")))],
+                &[Field::string("flush-interval", format!("{flush_interval:?}"))],
             );
             return;
         }
@@ -405,10 +405,10 @@ impl CheckpointAdvancer {
             tidb_log::info(
                 "refreshed TiKV log-backup.max-flush-interval for advancer intervals",
                 &[
-                    Field::new("previous-resolve-lock-interval", Value::Str(format!("{previous:?}"))),
-                    Field::new("resolve-lock-interval", Value::Str(format!("{flush_interval:?}"))),
-                    Field::new("previous-try-advance-threshold", Value::Str(format!("{previous_try_advance_threshold:?}"))),
-                    Field::new("try-advance-threshold", Value::Str(format!("{try_advance_threshold:?}"))),
+                    Field::string("previous-resolve-lock-interval", format!("{previous:?}")),
+                    Field::string("resolve-lock-interval", format!("{flush_interval:?}")),
+                    Field::string("previous-try-advance-threshold", format!("{previous_try_advance_threshold:?}")),
+                    Field::string("try-advance-threshold", format!("{try_advance_threshold:?}")),
                 ],
             );
         }
@@ -435,7 +435,7 @@ impl CheckpointAdvancer {
     fn try_advance(self: &Arc<Self>, ctx: &Context, ranges: &[Range], task_range: &[Range]) -> Result<()> {
         let _cost = RecordTimeCost::new("try-advance");
         if let Some(err) = ctx.err() {
-            tidb_log::info("tryAdvance aborted due to context cancellation", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::info("tryAdvance aborted due to context cancellation", &[Field::string("error", err.to_string())]);
             return Err(Arc::new(err));
         }
         let ranges = crate::spans::collapse(ranges);
@@ -460,7 +460,7 @@ impl CheckpointAdvancer {
             });
         }
         if let Err(err) = eg.wait() {
-            tidb_log::warn("meet error during getting checkpoint", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::warn("meet error during getting checkpoint", &[Field::string("error", err.to_string())]);
             return Err(err);
         }
         collector.finish(ctx).map(|_| ())
@@ -514,11 +514,11 @@ impl CheckpointAdvancer {
         let (sctx, cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(1));
         let hint = self.fetch_region_hint(&sctx, &min_value.key.start_key);
         let fields = [
-            Field::new("category", Value::Str("log backup advancer hint".into())),
-            Field::new("min", Value::Str(min_value.to_string())),
-            Field::new("for-polling", Value::U64(targets.len() as u64)),
-            Field::new("min-ts", Value::Str(rfc3339(tikv_client::oracle::get_time_from_ts(min_value.value)))),
-            Field::new("region-hint", Value::Str(hint)),
+            Field::string("category", "log backup advancer hint"),
+            Field::string("min", min_value.to_string()),
+            Field::uint("for-polling", targets.len()),
+            Field::string("min-ts", rfc3339(tikv_client::oracle::get_time_from_ts(min_value.value))),
+            Field::string("region-hint", hint),
         ];
         if min_value.value < threshold_tso {
             tidb_log::info("current last region", &fields);
@@ -538,10 +538,10 @@ impl CheckpointAdvancer {
     fn consume_all_task(&self, ctx: &Context, ch: &tidb_goruntime::chan::Receiver<TaskEvent>) -> Result<()> {
         loop {
             let Ok(e) = ch.try_recv() else { return Ok(()) };
-            tidb_log::info("meet task event", &[Field::new("event", Value::Str(e.to_string()))]);
+            tidb_log::info("meet task event", &[Field::string("event", e.to_string())]);
             if let Err(err) = self.on_task_event(ctx, &e) {
                 if !is_canceled(e.err.as_ref()) {
-                    tidb_log::warn("listen task meet error, would reopen.", &[Field::new("error", Value::Str(err.to_string()))]);
+                    tidb_log::warn("listen task meet error, would reopen.", &[Field::string("error", err.to_string())]);
                     return Err(err);
                 }
                 return Ok(());
@@ -570,7 +570,7 @@ impl CheckpointAdvancer {
             match self.begin_listen_task_change(&cx) {
                 Ok(ch) => break ch,
                 Err(err) => {
-                    tidb_log::warn("failed to begin listening, retrying...", &[Field::new("error", Value::Str(err.to_string()))]);
+                    tidb_log::warn("failed to begin listening, retrying...", &[Field::string("error", err.to_string())]);
                     tidb_goruntime::proc::sleep(self.config().get_backoff_time());
                 }
             }
@@ -578,7 +578,7 @@ impl CheckpointAdvancer {
         let this = Arc::clone(self);
         let ctx = ctx.clone();
         tidb_goruntime::go::spawn(move || {
-            let category = || Field::new("category", Value::Str("log backup advancer".into()));
+            let category = || Field::string("category", "log backup advancer");
             loop {
                 tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => break,
@@ -587,10 +587,10 @@ impl CheckpointAdvancer {
                             tidb_log::info("Task watcher exits due to stream ends.", &[category()]);
                             break;
                         };
-                        tidb_log::info("Meet task event", &[category(), Field::new("event", Value::Str(e.to_string()))]);
+                        tidb_log::info("Meet task event", &[category(), Field::string("event", e.to_string())]);
                         if let Err(err) = this.on_task_event(&ctx, &e) {
                             if !is_canceled(e.err.as_ref()) {
-                                tidb_log::warn("listen task meet error, would reopen.", &[Field::new("error", Value::Str(err.to_string()))]);
+                                tidb_log::warn("listen task meet error, would reopen.", &[Field::string("error", err.to_string())]);
                                 let (this, ctx) = (Arc::clone(&this), ctx.clone());
                                 let backoff = this.config().get_backoff_time();
                                 tidb_goruntime::go::spawn(move || {
@@ -599,7 +599,7 @@ impl CheckpointAdvancer {
                                     }
                                 });
                             }
-                            tidb_log::info("Task watcher exits due to some error.", &[category(), Field::new("error", Value::Str(err.to_string()))]);
+                            tidb_log::info("Task watcher exits due to some error.", &[category(), Field::string("error", err.to_string())]);
                             break;
                         }
                     }
@@ -625,24 +625,24 @@ impl CheckpointAdvancer {
                 self.set_checkpoints(Some(sorted(ValuedFull::new_full_with(&e.ranges, 0))));
                 let mut global_checkpoint_ts = self.env.get_global_checkpoint_for_task(ctx, &e.name).unwrap_or_else(|err| {
                     // The error is only logged.
-                    tidb_log::warn("failed to get global checkpoint, skipping.", &[Field::new("error", Value::Str(err.to_string()))]);
+                    tidb_log::warn("failed to get global checkpoint, skipping.", &[Field::string("error", err.to_string())]);
                     0
                 });
                 global_checkpoint_ts = global_checkpoint_ts.max(info.start_ts);
-                tidb_log::info("get global checkpoint", &[Field::new("checkpoint", Value::U64(global_checkpoint_ts))]);
+                tidb_log::info("get global checkpoint", &[Field::uint("checkpoint", global_checkpoint_ts)]);
                 let cp = Checkpoint::with_ts(global_checkpoint_ts);
                 let safe_ts = cp.safe_ts();
                 *lock(&self.last_checkpoint) = Some(cp);
                 let p = self.env.block_gc_until(ctx, safe_ts).unwrap_or_else(|err| {
-                    tidb_log::warn("failed to upload service GC safepoint, skipping.", &[Field::new("error", Value::Str(err.to_string()))]);
+                    tidb_log::warn("failed to upload service GC safepoint, skipping.", &[Field::string("error", err.to_string())]);
                     0
                 });
                 tidb_log::info(
                     "added event",
                     &[
-                        Field::new("task", Value::Str(info.name.clone())),
-                        Field::new("ranges", Value::Str(st.task_range.iter().map(crate::spans::stringify_range).collect::<Vec<_>>().join(", "))),
-                        Field::new("current-checkpoint", Value::U64(p)),
+                        Field::string("task", info.name.clone()),
+                        Field::string("ranges", st.task_range.iter().map(crate::spans::stringify_range).collect::<Vec<_>>().join(", ")),
+                        Field::uint("current-checkpoint", p),
                     ],
                 );
                 st.task = Some(info);
@@ -659,10 +659,10 @@ impl CheckpointAdvancer {
                 }
                 self.set_checkpoints(None);
                 if let Err(err) = self.env.clear_v3_global_checkpoint_for_task(ctx, &e.name) {
-                    tidb_log::warn("failed to clear global checkpoint", &[Field::new("error", Value::Str(err.to_string()))]);
+                    tidb_log::warn("failed to clear global checkpoint", &[Field::string("error", err.to_string())]);
                 }
                 if let Err(err) = self.env.unblock_gc(ctx) {
-                    tidb_log::warn("failed to remove service GC safepoint", &[Field::new("error", Value::Str(err.to_string()))]);
+                    tidb_log::warn("failed to remove service GC safepoint", &[Field::string("error", err.to_string())]);
                 }
                 let _ = tidb_metrics::log_backup::LAST_CHECKPOINT.remove_label_values(&[e.name.as_str()]);
                 let _ = tidb_metrics::log_backup::EXTERNAL_STORAGE_CHECKPOINT.remove_label_values(&[e.name.as_str()]);
@@ -691,7 +691,7 @@ impl CheckpointAdvancer {
             if cp.ts < l.ts {
                 tidb_log::warn(
                     "failed to update global checkpoint: stale",
-                    &[Field::new("old", Value::U64(l.ts)), Field::new("new", Value::U64(cp.ts))],
+                    &[Field::uint("old", l.ts), Field::uint("new", cp.ts)],
                 );
                 return false;
             }
@@ -711,10 +711,10 @@ impl CheckpointAdvancer {
             tidb_log::info(
                 "uploading checkpoint for task",
                 &[
-                    Field::new("checkpoint", Value::Str(rfc3339(tikv_client::oracle::get_time_from_ts(cp.value)))),
-                    Field::new("checkpoint", Value::U64(cp.value)),
-                    Field::new("task", Value::Str(task_name.to_owned())),
-                    Field::new("take", Value::Str(format!("{:?}", start.elapsed()))),
+                    Field::string("checkpoint", rfc3339(tikv_client::oracle::get_time_from_ts(cp.value))),
+                    Field::uint("checkpoint", cp.value),
+                    Field::string("task", task_name),
+                    Field::string("take", format!("{:?}", start.elapsed())),
                 ],
             );
         }
@@ -739,7 +739,7 @@ impl CheckpointAdvancer {
         let es = sub.events();
         *sub_slot = Some(sub);
         drop(sub_slot);
-        tidb_log::info("Subscription handler spawned.", &[Field::new("category", Value::Str("log backup subscription manager".into()))]);
+        tidb_log::info("Subscription handler spawned.", &[Field::string("category", "log backup subscription manager")]);
         let this = Arc::clone(self);
         let ctx = ctx.clone();
         tidb_goruntime::go::spawn(move || loop {
@@ -752,7 +752,7 @@ impl CheckpointAdvancer {
                         let Some(vsf) = vsf else {
                             tidb_log::warn(
                                 "Span tree not found, perhaps stale event of removed tasks.",
-                                &[Field::new("category", Value::Str("log backup subscription manager".into()))],
+                                &[Field::string("category", "log backup subscription manager")],
                             );
                             return;
                         };
@@ -772,8 +772,8 @@ impl CheckpointAdvancer {
             tidb_log::warn(
                 "Error when updating store topology.",
                 &[
-                    Field::new("category", Value::Str("log backup advancer".into())),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::string("category", "log backup advancer"),
+                    Field::string("error", err.to_string()),
                 ],
             );
         }
@@ -800,8 +800,8 @@ impl CheckpointAdvancer {
             tidb_log::warn(
                 "checkpoint lag is too large",
                 &[
-                    Field::new("category", Value::Str("log backup advancer".into())),
-                    Field::new("lag", Value::Str(format!("{lag_duration:?}"))),
+                    Field::string("category", "log backup advancer"),
+                    Field::string("lag", format!("{lag_duration:?}")),
                 ],
             );
             return Ok(true);
@@ -845,9 +845,9 @@ impl CheckpointAdvancer {
         tidb_log::info(
             "uploaded global checkpoint to external storage",
             &[
-                Field::new("category", Value::Str("log backup advancer".into())),
-                Field::new("checkpoint", Value::U64(checkpoint)),
-                Field::new("file", Value::Str(file_name)),
+                Field::string("category", "log backup advancer"),
+                Field::uint("checkpoint", checkpoint),
+                Field::string("file", file_name),
             ],
         );
         Ok(())
@@ -858,18 +858,18 @@ impl CheckpointAdvancer {
         let Some(task) = st.task.as_ref().filter(|t| t.storage.is_some()) else { return };
         let task_name = task.name.clone();
         let (write_ctx, cancel) = Context::with_timeout(ctx, self.config().tick_timeout());
-        let category = || Field::new("category", Value::Str("log backup advancer".into()));
+        let category = || Field::string("category", "log backup advancer");
         match self.env.get_global_checkpoint_for_task(&write_ctx, &task_name) {
             Err(err) => tidb_log::warn(
                 "failed to get uploaded global checkpoint, skip uploading to external storage",
-                &[category(), Field::new("error", Value::Str(err.to_string()))],
+                &[category(), Field::string("error", err.to_string())],
             ),
             Ok(global_checkpoint) if global_checkpoint <= st.last_external_storage_checkpoint => {}
             Ok(global_checkpoint) => {
                 if let Err(err) = self.write_global_checkpoint_to_storage(&write_ctx, st, global_checkpoint) {
                     tidb_log::warn(
                         "failed to upload global checkpoint to external storage, skip it",
-                        &[category(), Field::new("error", Value::Str(err.to_string()))],
+                        &[category(), Field::string("error", err.to_string())],
                     );
                 }
             }
@@ -892,7 +892,7 @@ impl CheckpointAdvancer {
         let res = (|| {
             let is_lagged = self.is_checkpoint_lagged(ctx, &task).unwrap_or_else(|err| {
                 // The error is only logged.
-                tidb_log::warn("failed to check timestamp", &[Field::new("error", Value::Str(err.to_string()))]);
+                tidb_log::warn("failed to check timestamp", &[Field::string("error", err.to_string())]);
                 false
             });
             if is_lagged {
@@ -921,12 +921,12 @@ impl CheckpointAdvancer {
             if p <= last.safe_ts() {
                 tidb_log::info(
                     "updated log backup GC safe point.",
-                    &[Field::new("checkpoint", Value::U64(p)), Field::new("target", Value::U64(last.safe_ts()))],
+                    &[Field::uint("checkpoint", p), Field::uint("target", last.safe_ts())],
                 );
             } else {
                 tidb_log::warn(
                     "update log backup GC safe point failed: stale.",
-                    &[Field::new("checkpoint", Value::U64(p)), Field::new("target", Value::U64(last.safe_ts()))],
+                    &[Field::uint("checkpoint", p), Field::uint("target", last.safe_ts())],
                 );
             }
             Ok(())
@@ -944,8 +944,8 @@ impl CheckpointAdvancer {
             tidb_log::warn(
                 "Subscriber meet error, would polling the checkpoint.",
                 &[
-                    Field::new("category", Value::Str("log backup advancer".into())),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::string("category", "log backup advancer"),
+                    Field::string("error", err.to_string()),
                 ],
             );
             threshold = self.get_subscriber_error_start_poll_threshold();
@@ -970,8 +970,8 @@ impl CheckpointAdvancer {
                 tidb_log::warn(
                     "failed to fetch current timestamp for resolving locks",
                     &[
-                        Field::new("resolve-lock-interval", Value::Str(format!("{resolve_lock_interval:?}"))),
-                        Field::new("error", Value::Str(err.to_string())),
+                        Field::string("resolve-lock-interval", format!("{resolve_lock_interval:?}")),
+                        Field::string("error", err.to_string()),
                     ],
                 );
                 self.in_resolving_lock.store(false, Ordering::SeqCst);
@@ -983,10 +983,10 @@ impl CheckpointAdvancer {
             tidb_log::info(
                 "skip resolving locks because maxVersion is not greater than checkpoint",
                 &[
-                    Field::new("checkpoint", Value::U64(checkpoint_to_resolve.ts)),
-                    Field::new("current-ts", Value::U64(current_ts)),
-                    Field::new("resolve-lock-interval", Value::Str(format!("{resolve_lock_interval:?}"))),
-                    Field::new("max-version", Value::U64(max_version)),
+                    Field::uint("checkpoint", checkpoint_to_resolve.ts),
+                    Field::uint("current-ts", current_ts),
+                    Field::string("resolve-lock-interval", format!("{resolve_lock_interval:?}")),
+                    Field::uint("max-version", max_version),
                 ],
             );
             self.in_resolving_lock.store(false, Ordering::SeqCst);
@@ -1002,21 +1002,15 @@ impl CheckpointAdvancer {
         tidb_log::info(
             "Advancer starts to resolve locks",
             &[
-                Field::new("category", Value::Str("advancer".into())),
-                Field::new(
-                    "StartKey",
-                    Value::Str(tidb_redact::key_owned(&checkpoint_to_resolve.start_key)),
-                ),
-                Field::new(
-                    "EndKey",
-                    Value::Str(tidb_redact::key_owned(&checkpoint_to_resolve.end_key)),
-                ),
-                Field::new("checkpoint", Value::U64(checkpoint_to_resolve.ts)),
-                Field::new("current-ts", Value::U64(current_ts)),
-                Field::new("max-version", Value::U64(max_version)),
-                Field::new("retry-lower-bound", Value::U64(retry_lower_bound)),
-                Field::new("retry-lower-bound-valid", Value::Bool(retry_lower_bound_valid)),
-                Field::new("targets", Value::U64(targets.len() as u64)),
+                Field::string("category", "advancer"),
+                Field::string("StartKey", tidb_redact::key_owned(&checkpoint_to_resolve.start_key)),
+                Field::string("EndKey", tidb_redact::key_owned(&checkpoint_to_resolve.end_key)),
+                Field::uint("checkpoint", checkpoint_to_resolve.ts),
+                Field::uint("current-ts", current_ts),
+                Field::uint("max-version", max_version),
+                Field::uint("retry-lower-bound", retry_lower_bound),
+                Field::bool("retry-lower-bound-valid", retry_lower_bound_valid),
+                Field::uint("targets", targets.len()),
             ],
         );
         // A new context, so the tick's deadline doesn't cut it short.
@@ -1065,7 +1059,7 @@ impl CheckpointAdvancer {
                     if let Err(err) = this.env.resolve_locks_on_range(&ctx, &target.key.start_key, &target.key.end_key, plan) {
                         // Wait for the next tick.
                         meet_error.store(true, Ordering::SeqCst);
-                        tidb_log::warn("resolve locks failed, wait for next tick", &[Field::new("error", Value::Str(err.to_string()))]);
+                        tidb_log::warn("resolve locks failed, wait for next tick", &[Field::string("error", err.to_string())]);
                     }
                     Ok(())
                 });
@@ -1098,14 +1092,14 @@ impl CheckpointAdvancer {
         if let Err(err) = self.optional_tick(&cx, &st) {
             tidb_log::warn(
                 "option tick failed.",
-                &[Field::new("category", Value::Str("log backup advancer".into())), Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("category", "log backup advancer"), Field::string("error", err.to_string())],
             );
             errs.push(err.to_string());
         }
         if let Err(err) = self.important_tick(ctx, &mut st) {
             tidb_log::warn(
                 "important tick failed.",
-                &[Field::new("category", Value::Str("log backup advancer".into())), Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("category", "log backup advancer"), Field::string("error", err.to_string())],
             );
             errs.push(err.to_string());
         }

@@ -761,13 +761,12 @@ fn go_partition_table_scan_keeps_partition_ids_next_to_ranges() {
     assert!(request.shared_metadata_for_send().is_err());
     let bound = request.bind(TransportBinding::new()).expect("bind request");
     let source_bound = request
-        .bind_with_request_source(
-            TransportBinding::new(),
-            RequestSource {
-                source_type: std::borrow::Cow::Borrowed("stats"),
-                ..RequestSource::default()
-            },
-        )
+        .clone()
+        .with_request_source(RequestSource {
+            source_type: std::borrow::Cow::Borrowed("stats"),
+            ..RequestSource::default()
+        })
+        .bind(TransportBinding::new())
         .expect("bind request with source");
     assert!(std::ptr::eq(request.metadata(), bound.metadata()));
     assert_eq!(bound.metadata().request_source.source_type, "");

@@ -26,7 +26,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::analyze::AnalyzeStatement;
-use crate::real_tikv_analyze::AnalyzeExecReport;
+use crate::analyze::panic_recovery::recover_analyze_panic;
+use crate::real_tikv_analyze::{analyze_exec_next, AnalyzeExecReport, AnalyzeSession};
 use crate::DriverError;
 
 /// Go `AnalyzeExec` for the tables this session's catalog holds.
@@ -37,9 +38,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
     /// than its node's.
     fn is_cross_ks(&self) -> bool;
     /// Go `pdhelper.GlobalPDHelper`.
-    fn approximate_table_counts(
-        &self,
-    ) -> std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>;
     /// Moves the statement context's warnings onto the session.
     fn drain_context_warnings(&mut self, ctx: &crate::StmtContext);
 
@@ -54,17 +52,18 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
     fn append_routed_warning(&mut self, code: u16, message: String);
     /// Appends one note of a routed statement.
     fn append_routed_note(&mut self, code: u16, message: String);
-    /// The session's catalog, read even after a panic poisoned its lock.
-    fn catalog_ignoring_poison(&self) -> tidb_goruntime::sync::MutexGuard<'_, crate::SessionExtendedInfoSchema>;
+    /// Go `TxnManager.GetTxnInfoSchema()`: the statement's schema, with the
+    /// session's LOCAL temporary tables.
+    fn get_txn_info_schema(&self) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
 
-    /// Go `AnalyzeExec` for the planned `Analyze`: runs it through `service`
-    /// after `Compile` checked its privileges. The user's transaction is left
-    /// alone, as Go's executor leaves it.
+    /// Go `executorBuilder.buildAnalyze` and `AnalyzeExec.Next` for the
+    /// planned `Analyze`, after `Compile` checked its privileges. The user's
+    /// transaction is left alone, as Go's executor leaves it.
     fn run_analyze_statements(
         &mut self,
         plan: &tidb_planner::plan_builder::analyze::Analyze,
         build_ctx: Option<&crate::StmtContext>,
-        service: &dyn AnalyzeService,
+        sctx: &AnalyzeSession,
     ) -> Result<(), DriverError> {
         // Go `executorBuilder.buildAnalyze` flushes `FLUSH STATS_DELTA` for
         // the column tasks' tables before they read `mysql.stats_meta`; this
@@ -78,7 +77,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         session_tracker.set_bytes_limit(-1);
         session_tracker.attach_to(&tidb_memory::GLOBAL_ANALYZE_MEMORY_TRACKER);
         let column_task_tables = crate::real_tikv_analyze::analyze_col_task_tables(plan);
-        self.flush_stats_delta_for_analyze(&column_task_tables, service)?;
+        self.flush_stats_delta_for_analyze(&column_task_tables)?;
         // The planner's warnings, appended while `Compile` built the plan.
         if let Some(build_ctx) = build_ctx {
             self.drain_context_warnings(build_ctx);
@@ -92,7 +91,8 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             dctx: statement_context.dist_sql_stats(),
             plan_id: i64::from(plan.id),
         };
-        crate::explain::publish_analyze_process_info(&statement_context, plan, &self.catalog_ignoring_poison())?;
+        let info_schema = self.get_txn_info_schema()?;
+        crate::explain::publish_analyze_process_info(&statement_context, plan, &info_schema)?;
         statement_context.record_statement_ru_plan(
             crate::StoredPlan::new(Arc::new(plan.clone())),
             statement_context
@@ -100,35 +100,22 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
                 .cloned()
                 .map(|source| crate::StoredPlan::of_any(source as _)),
         );
-        // Go's session `InfoSchema` holds the LOCAL temporary tables beside
-        // the stored ones, so the cache update reloads them too.
-        let mut local_temporary_tables = Vec::new();
-        for tbl_info in plan
-            .col_tasks
-            .iter()
-            .map(|task| &task.tbl_info)
-            .chain(plan.idx_tasks.iter().map(|task| &task.tbl_info))
-        {
-            let local = tbl_info.read().temp_table_type == tidb_model::TempTableType::LOCAL;
-            if local && !local_temporary_tables.iter().any(|known: &tidb_model::GoShared<tidb_model::TableInfo>| known.read().id == tbl_info.read().id) {
-                local_temporary_tables.push(tbl_info.clone());
-            }
-        }
         let started = tidb_goruntime::time::Instant::now();
-        let analyzed = service.execute(plan, &vars);
+        let mut report = AnalyzeExecReport::default();
+        let analyzed = recover_analyze_panic(|_| {}, || analyze_exec_next(sctx, plan, &vars, &info_schema, &mut report))
+            .map_err(|error| tidb_terror::MysqlError::unknown(error.rendered_message()))
+            .flatten();
+        // NOTE: auto-analyze always runs with InRestrictedSQL set to true.
+        if !self.session_vars().restricted_sql {
+            let result = if analyzed.is_ok() { "succ" } else { "failed" };
+            tidb_stats_handle_metrics::manual_analyze_counter(result).inc();
+        }
         if let Some(basic) = statement_context
             .executor_runtime_stats_source()
             .and_then(|stats| stats.basic_runtime_stats(i64::from(plan.id)))
         {
             basic.record_next(started.elapsed(), 0);
         }
-        let report = match analyzed {
-            Ok(report) => report,
-            Err(error) => {
-                self.drain_context_warnings(&vars.eval_context);
-                return Err(error);
-            }
-        };
         // Go's builder appends its notes before the executor runs.
         for (note, code, message) in report.build_diagnostics {
             if note {
@@ -138,15 +125,10 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             }
         }
         self.drain_context_warnings(&vars.eval_context);
-        for (code, message) in report.exec_warnings {
-            self.append_routed_warning(code, message);
+        for warning in report.exec_warnings {
+            self.append_routed_warning(warning.code, warning.message);
         }
-        // Go ends `AnalyzeExec.Next` with `return statsHandle.Update(...)`, so
-        // a failed cache update fails the statement although every table's
-        // statistics are already stored.
-        if let Some(physical_ids) = report.table_and_partition_ids {
-            service.update_stats_cache(&physical_ids, &local_temporary_tables)?;
-        }
+        analyzed?;
         // Go `handleNoDelayExecutor`.
         statement_context.record_statement_ru_root_eof();
         Ok(())
@@ -160,7 +142,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
     fn flush_stats_delta_for_analyze(
         &mut self,
         column_task_tables: &[(String, String)],
-        service: &dyn AnalyzeService,
     ) -> Result<(), DriverError> {
         if self.is_cross_ks() {
             // On next-gen, a DXF service node runs ANALYZE for tables of other keyspaces. It cannot
@@ -173,7 +154,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
                 .iter()
                 .map(|(db_name, table_name)| (db_name.as_str(), table_name.as_str())),
         );
-        self.flush_stats_delta(flush_objects, service)
+        self.flush_stats_delta(flush_objects)
     }
 
     /// Go `FlushTableStatsDeltaForAnalyze`: makes the TiDB nodes flush their
@@ -182,20 +163,18 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         &mut self,
         db_name: &str,
         table_name: &str,
-        service: &dyn AnalyzeService,
     ) -> Result<(), DriverError> {
         let object = tidb_ast::StatsObject::Table {
             database: Some(db_name.to_owned()),
             table: table_name.to_owned(),
         };
-        self.flush_stats_delta(vec![object], service)
+        self.flush_stats_delta(vec![object])
     }
 
     /// Go `flushStatsDelta`.
     fn flush_stats_delta(
         &mut self,
         flush_objects: Vec<tidb_ast::StatsObject>,
-        service: &dyn AnalyzeService,
     ) -> Result<(), DriverError> {
         if flush_objects.is_empty() {
             return Ok(());
@@ -203,7 +182,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         // HACK: test binaries have no real RPC peer to broadcast to; dump
         // locally instead.
         if tidb_intest::in_test() && !self.can_broadcast_analyze_stats_delta_for_test() {
-            return self.flush_stats_delta_on_current_instance(&flush_objects, &|ids| service.flush_stats_delta(ids));
+            return self.flush_stats_delta_on_current_instance(&flush_objects);
         }
         let stmt = tidb_ast::Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::Flush(
             Box::new(tidb_ast::FlushStmt {
@@ -232,7 +211,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         tidb_stats_handle_logutil::stats_logger().warn(
             "FLUSH STATS_DELTA CLUSTER broadcast rejected by a peer TiDB during analyze; \
              proceeding without the cluster-wide pre-analyze flush",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            &[tidb_log::Field::string("error", error.to_string())],
         );
         Ok(())
     }
@@ -287,7 +266,7 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             let missing = match object {
                 tidb_ast::StatsObject::Database(database) => {
                     let tables = {
-                        let is = self.catalog_ignoring_poison();
+                        let is = self.get_txn_info_schema()?;
                         is.schema_exists(database).then(|| is.schema_table_infos(database))
                     };
                     let db = [Field::string("db", database)];
@@ -329,12 +308,9 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
 
     /// Go `flushStatsDeltaOnCurrentInstance`, after publishing this session's
     /// own pending deltas: each table and its partitions.
-    /// `dump_stats_delta_to_kv` is the statistics handle's
-    /// `DumpStatsDeltaToKV`, whose empty list means every table.
     fn flush_stats_delta_on_current_instance(
         &mut self,
         objects: &[tidb_ast::StatsObject],
-        dump_stats_delta_to_kv: &dyn Fn(&[i64]) -> Result<(), DriverError>,
     ) -> Result<(), DriverError> {
         let mut target_ids = Vec::new();
         if let Some(tables) = self.stats_object_tables(objects, &crate::stats_exec::FLUSHING_STATS_DELTA)? {
@@ -347,7 +323,10 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             }
         }
         self.publish_table_delta();
-        dump_stats_delta_to_kv(&target_ids)
+        match self.stats_usage() {
+            Some(stats_usage) => Ok(stats_usage.dump_stats_delta_to_kv(true, &target_ids)?),
+            None => Ok(()),
+        }
     }
 
     /// The statement with the options Go reads from session variables when
@@ -390,31 +369,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         statement.eval_context = self.analyze_statement_context().into();
         statement
     }
-}
-
-/// Samples and persists the statistics an `ANALYZE` builds.
-pub trait AnalyzeService {
-    /// Go `AnalyzeExec.Next`'s `FLUSH STATS_DELTA` before sampling, over the
-    /// physical ids the session resolved (never empty: empty would mean
-    /// every table).
-    fn flush_stats_delta(&self, target_ids: &[i64]) -> Result<(), DriverError>;
-    /// Go `buildAnalyze` and `AnalyzeExec.Next` over the planned `Analyze`:
-    /// runs and persists its analysis.
-    fn execute(
-        &self,
-        plan: &tidb_planner::plan_builder::analyze::Analyze,
-        vars: &AnalyzeStatement,
-    ) -> Result<AnalyzeExecReport, DriverError>;
-    /// Go `AnalyzeExec.Next`'s closing `statsHandle.Update(ctx, infoSchema,
-    /// tableAndPartitionIDs...)` over every analyzed table's physical ids;
-    /// its failure is the statement's error. `local_temporary_tables` are
-    /// the analyzed tables the session's `InfoSchema` holds beside the
-    /// stored ones.
-    fn update_stats_cache(
-        &self,
-        physical_ids: &[i64],
-        local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
-    ) -> Result<(), DriverError>;
 }
 
 /// Go `collectStatsDeltaFlushObjectsForAnalyze`: the database-qualified

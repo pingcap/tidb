@@ -245,7 +245,7 @@ pub fn dump_plan_replayer_info(
             Field::string("sql-digest", task.key.sql_digest.as_str()),
             Field::string("plan-digest", task.key.plan_digest.as_str()),
             Field::new("sql", quoted),
-            Field::new("isContinues", Value::Bool(task.is_continues_capture)),
+            Field::bool("isContinues", task.is_continues_capture),
         ]
     } else {
         vec![Field::new("sqls", quoted)]
@@ -442,7 +442,7 @@ fn dump_stats_mem_status(
     for pair in pairs.iter().filter(|pair| !pair.is_view) {
         let table = table_by_name(is, &pair.db_name, &pair.table_name)?;
         let table = table.read();
-        let stats = PhysicalTableStatsGetter::get_physical_table_stats(dom.stats().as_ref(), table.id, &table, &pair.db_name)
+        let stats = PhysicalTableStatsGetter::get_physical_table_stats(dom.stats_handle().cache().as_ref(), table.id, &table, &pair.db_name)
             .unwrap_or_else(|| tidb_stats::pseudo_table(&table, false, true).into());
         let mut lines = "[INDEX]\n".to_owned();
         stats.hist_coll.for_each_index(|_, idx| {

@@ -28,32 +28,13 @@ use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 use tidb_meta::transaction::{KvTransaction, Mutator};
 
+pub use crate::domain::cluster_session_node::upgrade_session::BootstrapSession;
 use crate::mysql_bootstrap::TIDB_SERVER_VERSION_VAR;
 use crate::upgrade_def::CURRENT_BOOTSTRAP_VERSION;
 
 /// Go's `logutil.BgLogger().Fatal` message, answered instead of ending the
 /// process: the startup that ran the step fails with it.
 pub type UpgradeResult = Result<(), String>;
-
-/// Go `sessionapi.Session` as the bootstrap and upgrade functions reach it.
-pub trait UpgradeSession {
-    /// Go `ExecuteInternal` of one statement with no arguments: the rows of a
-    /// result set, none otherwise.
-    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, MysqlError>;
-    /// Go `GetSessionVars().GlobalVarsAccessor.SetGlobalSysVar`.
-    fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), String>;
-    /// Go `GetStore()`.
-    fn get_store(&self) -> &dyn Storage;
-    /// Go `domain.GetDomain(s).DDL().StateSyncer()`.
-    fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer;
-    /// Go `Parse`: the statements of `sql` under the session's sql_mode.
-    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, MysqlError>;
-    /// Go `AffectedRows`: the last statement's count.
-    fn affected_rows(&mut self) -> Result<u64, MysqlError>;
-    /// Go `GetSessionVars().InRestrictedSQL = restricted`: answers the
-    /// previous value.
-    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, MysqlError>;
-}
 
 /// Go `kv.RunInNewTxn` with a meta mutator over the transaction, as the
 /// bootstrap and the upgrade run it.
@@ -118,7 +99,7 @@ pub(crate) fn internal_sql_timeout() -> Duration {
 /// Go `ExecuteInternal(ctx, sql, args...)`: with arguments the statement is
 /// `sqlescape.EscapeSQL`'d first (`ParseWithParams`).
 pub(crate) fn execute_internal(
-    s: &mut dyn UpgradeSession,
+    s: &mut BootstrapSession<'_>,
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, MysqlError> {
@@ -135,7 +116,7 @@ pub(crate) fn execute_internal(
 /// A statement failing for a reason other than the system database or the
 /// table not existing yet (Go ends the process on the first and returns the
 /// second).
-pub fn check_bootstrapped(s: &mut dyn UpgradeSession) -> Result<bool, String> {
+pub fn check_bootstrapped(s: &mut BootstrapSession<'_>) -> Result<bool, String> {
     //  Check if system db exists.
     if let Err(error) = execute_internal(s, "USE %n", &[SqlArg::string(b"mysql")]) {
         if error.code != tidb_mysql::errors::errcode::ErrBadDB {
@@ -184,7 +165,7 @@ pub(crate) fn global_variables() -> Vec<(String, String)> {
 ///
 /// A statement's error; the COMMIT's when the store is still not
 /// bootstrapped (where Go ends the process).
-pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
+pub fn do_dml_works(s: &mut BootstrapSession<'_>) -> UpgradeResult {
     use crate::mysql_bootstrap::{BOOTSTRAPPED_VAR, VAR_TRUE};
     use crate::upgrade_def::{
         write_cluster_id, write_ddl_table_version, write_new_collation_parameter, write_stmt_summary_vars,
@@ -269,7 +250,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
         tidb_logutil::bg_logger().info(
             "doDMLWorks failed",
             &[
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.error_string())),
+                tidb_log::Field::string("error", error.error_string()),
                 tidb_log::Field::duration("sleeping time", sleep_time),
             ],
         );
@@ -286,7 +267,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
 /// Go `getTiDBVar` gets variable value from mysql.tidb table; `None` is Go's
 /// `isNull`.
 pub(crate) fn get_tidb_var(
-    s: &mut dyn UpgradeSession,
+    s: &mut BootstrapSession<'_>,
     name: &str,
 ) -> Result<Option<String>, MysqlError> {
     let rows = execute_internal(
@@ -330,7 +311,7 @@ pub fn acquire_lock(
 /// Go `initGlobalVariableIfNotExists` initialize a global variable with
 /// specific val if it does not exist.
 pub(crate) fn init_global_variable_if_not_exists(
-    s: &mut dyn UpgradeSession,
+    s: &mut BootstrapSession<'_>,
     name: &str,
     val: SqlArg<'_>,
 ) -> UpgradeResult {
@@ -361,7 +342,7 @@ pub(crate) fn init_global_variable_if_not_exists(
 }
 
 /// Go `writeOOMAction`.
-pub(crate) fn write_oom_action(s: &mut dyn UpgradeSession) -> UpgradeResult {
+pub(crate) fn write_oom_action(s: &mut BootstrapSession<'_>) -> UpgradeResult {
     let comment = "oom-action is `log` by default in v3.0.x, `cancel` by default in v4.0.11+";
     let log = tidb_vardef::tidb_vars::OOM_ACTION_LOG;
     must_execute(
@@ -380,7 +361,7 @@ pub(crate) fn write_oom_action(s: &mut dyn UpgradeSession) -> UpgradeResult {
 
 /// Go `updateBootstrapVer` updates bootstrap version variable in mysql.TiDB
 /// table.
-pub(crate) fn update_bootstrap_ver(s: &mut dyn UpgradeSession) -> UpgradeResult {
+pub(crate) fn update_bootstrap_ver(s: &mut BootstrapSession<'_>) -> UpgradeResult {
     // Update bootstrap version.
     must_execute(
         s,
@@ -396,7 +377,7 @@ pub(crate) fn update_bootstrap_ver(s: &mut dyn UpgradeSession) -> UpgradeResult 
 }
 
 /// Go `getBootstrapVersion` gets bootstrap version from mysql.tidb table.
-pub(crate) fn get_bootstrap_version(s: &mut dyn UpgradeSession) -> Result<i64, String> {
+pub(crate) fn get_bootstrap_version(s: &mut BootstrapSession<'_>) -> Result<i64, String> {
     let Some(s_val) = get_tidb_var(s, TIDB_SERVER_VERSION_VAR).map_err(|error| error.error_string())?
     else {
         return Ok(0);
@@ -406,7 +387,7 @@ pub(crate) fn get_bootstrap_version(s: &mut dyn UpgradeSession) -> Result<i64, S
 
 /// Go `mustExecute`.
 pub(crate) fn must_execute(
-    s: &mut dyn UpgradeSession,
+    s: &mut BootstrapSession<'_>,
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> UpgradeResult {

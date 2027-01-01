@@ -457,7 +457,7 @@ pub(crate) fn update_binding_usage_info_to_storage(
         binding_logger().info(
             "update binding usage info to storage",
             &[
-                tidb_log::Field::new("count", tidb_log::Value::I64(count)),
+                tidb_log::Field::int("count", count),
                 tidb_log::Field::duration("duration", begin.elapsed()),
             ],
         );

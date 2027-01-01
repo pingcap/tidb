@@ -17,7 +17,7 @@
 use std::time::{Duration, SystemTime};
 
 use tidb_datatype::DatumRow as _;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::table_info::TableInfo;
 use tidb_model::GoShared;
 use tidb_sqlescape::SqlArg;
@@ -176,7 +176,7 @@ fn gc_table_stats<C: StatsSessionContext + ?Sized>(
             // to notify other TiDB nodes.
             tidb_logutil::bg_logger().info(
                 "remove stats in GC due to dropped table",
-                &[Field::new("tableID", Value::I64(physical_id))],
+                &[Field::int("tableID", physical_id)],
             );
             return wrap_txn(sctx, |sctx| delete_table_stats_from_kv(sctx, &[physical_id], false));
         }

@@ -17,7 +17,7 @@
 
 use tidb_driver_error::DriverError;
 use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::zap_error;
 use tidb_terror::MysqlError;
 use tidb_terror::TerrorIdentity;
@@ -75,7 +75,7 @@ impl Session {
     }
 
     pub(crate) fn sql_label_field(&self) -> Field {
-        Field::new("label", Value::Str(self.get_sql_label().to_owned()))
+        Field::string("label", self.get_sql_label())
     }
 
     /// Go `session.String`: the map's keys in order, the user's fields as
@@ -142,7 +142,7 @@ impl Session {
         }
         let sql = tidb_parser::normalize(sql, self.redact_mode());
         let expected = sql == "select $$";
-        let fields = [zap_error(&failure.text), Field::new("SQL", Value::Str(sql))];
+        let fields = [zap_error(&failure.text), Field::string("SQL", sql)];
         if expected {
             self.logger().debug("compile SQL failed, expected for this query", &fields);
         } else {
@@ -158,10 +158,10 @@ impl Session {
             "Transaction abort for the safety of lazy uniqueness check. Note this may not be a uniqueness violation.",
             &[
                 zap_error(error.error_string()),
-                Field::new("statement", Value::Str(tidb_parser::normalize(text, self.redact_mode()))),
-                Field::new("conn", Value::U64(self.vars.connection_id.unwrap_or(0))),
-                Field::new("txnStartTS", Value::U64(start_ts)),
-                Field::new("forUpdateTS", Value::U64(for_update_ts)),
+                Field::string("statement", tidb_parser::normalize(text, self.redact_mode())),
+                Field::uint("conn", self.vars.connection_id.unwrap_or(0)),
+                Field::uint("txnStartTS", start_ts),
+                Field::uint("forUpdateTS", for_update_ts),
             ],
         );
     }
@@ -175,9 +175,9 @@ impl Session {
         self.logger().warn(
             "run statement failed",
             &[
-                Field::new("schemaVersion", Value::I64(self.info_schema_version().unwrap_or(0))),
+                Field::int("schemaVersion", self.info_schema_version().unwrap_or(0)),
                 zap_error(&failure.text),
-                Field::new("session", Value::Str(self.string())),
+                Field::string("session", self.string()),
             ],
         );
     }
@@ -198,7 +198,7 @@ impl Session {
             let id = tidb_tablecodec::table_key::decode_table_id(key);
             let Some(table) = tidb_telemetry::Session::info_schema(self).physical_table_info_by_id(id) else {
                 let key = tidb_tablecodec::table_key::hex(key);
-                let fields = [Field::new("tableID", Value::I64(id)), Field::new("key", Value::Str(key))];
+                let fields = [Field::int("tableID", id), Field::string("key", key)];
                 self.logger().warn("cannot find table by id", &fields);
                 return;
             };
@@ -234,8 +234,8 @@ impl Session {
         self.logger().error(
             "assertion failed",
             &[
-                Field::new("message", Value::Str(error.error_string())),
-                Field::new("mvcc history", Value::Str(tidb_redact::string_cow(&mode, history.as_str()).into_owned())),
+                Field::string("message", error.error_string()),
+                Field::string("mvcc history", tidb_redact::string_cow(&mode, history.as_str()).into_owned()),
             ],
         );
     }

@@ -226,10 +226,7 @@ impl MinJobIdRefresher {
                 .store(current.max(next), Ordering::SeqCst),
             Err(error) => tidb_ddl_logutil::ddl_logger().info(
                 "get min job ID failed",
-                &[tidb_log::Field::new(
-                    "error",
-                    tidb_log::Value::Str(error.to_string()),
-                )],
+                &[tidb_log::Field::string("error", error.to_string())],
             ),
         }
     }

@@ -86,7 +86,7 @@ impl DiskRootImpl {
         let size = (self.get_storage_size)(&self.path).unwrap_or_else(|error| {
             tidb_ddl_logutil::ddl_ingest_logger().error(
                 "get storage quota error",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::string("error", error.to_string())],
             );
             StorageSize::default()
         });
@@ -116,11 +116,11 @@ impl DiskRootImpl {
             }
             (over_quota, disk_full, s.usage_info())
         };
-        let usage = tidb_log::Field::new("usage", tidb_log::Value::Str(usage));
+        let usage = tidb_log::Field::string("usage", usage);
         if over_quota {
             tidb_ddl_logutil::ddl_ingest_logger().info(
                 "disk usage is over quota",
-                &[tidb_log::Field::new("quota", tidb_log::Value::U64(quota)), usage],
+                &[tidb_log::Field::uint("quota", quota), usage],
             );
         } else if disk_full {
             tidb_ddl_logutil::ddl_ingest_logger().warn(
@@ -147,8 +147,8 @@ impl DiskRootImpl {
             tidb_ddl_logutil::ddl_ingest_logger().warn(
                 "available disk space is less than 10%, cannot use ingest mode",
                 &[
-                    tidb_log::Field::new("sort path", tidb_log::Value::Str(self.path.display().to_string())),
-                    tidb_log::Field::new("usage", tidb_log::Value::Str(self.usage_info())),
+                    tidb_log::Field::string("sort path", self.path.display().to_string()),
+                    tidb_log::Field::string("usage", self.usage_info()),
                 ],
             );
             if cfg!(target_os = "macos") {

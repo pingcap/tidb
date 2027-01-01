@@ -265,7 +265,7 @@ pub fn load_all(
         if names > 1024 {
             tidb_logutil::bg_logger().warn(
                 "load all called and user list is long, suggest enabling @@global.tidb_accelerate_user_creation_update",
-                &[tidb_log::Field::new("len", tidb_log::Value::I64(names as i64))],
+                &[tidb_log::Field::int("len", names as i64)],
             );
         }
     }

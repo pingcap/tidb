@@ -25,7 +25,7 @@ use tidb_dxf_storage::{StorageError, TaskExecInfo};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 
-use crate::task_executor::{as_dyn, i64_field, plain, read, retry_err};
+use crate::task_executor::{as_dyn, plain, read, retry_err};
 use crate::{get_task_executor_factory, Error, Param, SlotManager, TaskExecutor, TaskTable};
 
 /// Go `TaskCheckInterval`: how often the manager looks for tasks to run.
@@ -276,7 +276,7 @@ impl Manager {
                 // try to run tasks of low ranking
                 self.logger.debug(
                     "no enough slots to run task",
-                    &[i64_field("task-id", task.task_base.id), tidb_log::Field::string("task-key", task.task_base.key.clone())],
+                    &[tidb_log::Field::int("task-id", task.task_base.id), tidb_log::Field::string("task-key", task.task_base.key.clone())],
                 );
                 continue;
             }
@@ -298,7 +298,7 @@ impl Manager {
     pub(crate) fn cancel_running_subtask_of(&self, task_id: i64) {
         let executors = self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(executor) = executors.get(&task_id) {
-            self.logger.info("onCanceledTasks", &[i64_field("task-id", task_id)]);
+            self.logger.info("onCanceledTasks", &[tidb_log::Field::int("task-id", task_id)]);
             executor.cancel_running_subtask();
         }
     }
@@ -306,7 +306,7 @@ impl Manager {
     /// Go `handlePausingTask`: pauses/cancels the pending/running subtasks.
     pub(crate) fn handle_pausing_task(&self, task_id: i64) -> Result<(), StorageError> {
         let executors = self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.logger.info("handle pausing task", &[i64_field("task-id", task_id)]);
+        self.logger.info("handle pausing task", &[tidb_log::Field::int("task-id", task_id)]);
         if let Some(executor) = executors.get(&task_id) {
             executor.cancel();
         }
@@ -347,7 +347,7 @@ impl Manager {
     pub(crate) fn cancel_task_executors(&self, tasks: &[TaskBase]) {
         let executors = self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         for task in tasks {
-            self.logger.info("cancel task executor", &[i64_field("task-id", task.id)]);
+            self.logger.info("cancel task executor", &[tidb_log::Field::int("task-id", task.id)]);
             if let Some(executor) = executors.get(&task.id) {
                 executor.cancel();
             }
@@ -382,7 +382,7 @@ impl Manager {
             Err(err) => {
                 self.logger.error(
                     "get task failed",
-                    &[i64_field("task-id", task_base.id), tidb_log::Field::string("task-key", task_base.key.clone()), tidb_logutil::zap_error(&err)],
+                    &[tidb_log::Field::int("task-id", task_base.id), tidb_log::Field::string("task-key", task_base.key.clone()), tidb_logutil::zap_error(&err)],
                 );
                 return false;
             }
@@ -392,10 +392,10 @@ impl Manager {
             self.logger.info(
                 "alloc slots failed, maybe other task executor alloc more slots at runtime",
                 &[
-                    i64_field("task-id", task_base.id),
+                    tidb_log::Field::int("task-id", task_base.id),
                     tidb_log::Field::string("task-key", task_base.key.clone()),
-                    i64_field("required-slots", task_base.required_slots as i64),
-                    i64_field("remaining-slots", self.slot_manager.available_slots() as i64),
+                    tidb_log::Field::int("required-slots", task_base.required_slots as i64),
+                    tidb_log::Field::int("remaining-slots", self.slot_manager.available_slots() as i64),
                 ],
             );
             return false;
@@ -419,7 +419,7 @@ impl Manager {
                 Err(err) => {
                     self.logger.warn(
                         "acquire task runtime failed",
-                        &[i64_field("task-id", task_base.id), tidb_log::Field::string("task-key", task_base.key.clone()), tidb_logutil::zap_error(&err)],
+                        &[tidb_log::Field::int("task-id", task_base.id), tidb_log::Field::string("task-key", task_base.key.clone()), tidb_logutil::zap_error(&err)],
                     );
                     return false;
                 }
@@ -458,12 +458,12 @@ impl Manager {
         self.logger.info(
             "task executor started",
             &[
-                i64_field("task-id", task_id),
+                tidb_log::Field::int("task-id", task_id),
                 tidb_log::Field::string("task-key", task_key.clone()),
                 tidb_log::Field::string("type", task_type.to_string()),
-                i64_field("required-slots", required_slots as i64),
-                i64_field("runtime-slots", runtime_slots as i64),
-                i64_field("node-remaining-slots", self.slot_manager.available_slots() as i64),
+                tidb_log::Field::int("required-slots", required_slots as i64),
+                tidb_log::Field::int("runtime-slots", runtime_slots as i64),
+                tidb_log::Field::int("node-remaining-slots", self.slot_manager.available_slots() as i64),
             ],
         );
         let manager = Arc::clone(self);
@@ -481,7 +481,7 @@ impl Manager {
                 manager.slot_manager.free(task_id);
                 manager.logger.info(
                     "task executor exit",
-                    &[i64_field("task-id", task_id), tidb_log::Field::string("task-key", task_key), tidb_log::Field::string("type", task_type.to_string())],
+                    &[tidb_log::Field::int("task-id", task_id), tidb_log::Field::string("task-key", task_key), tidb_log::Field::string("type", task_type.to_string())],
                 );
             })
             .expect("the task executor thread spawns");
@@ -525,7 +525,7 @@ impl Manager {
             "update to subtask failed",
         );
         if err1.is_ok() {
-            self.logger.info("update error to subtask success", &[i64_field("task-id", task_id), tidb_logutil::zap_error(err)]);
+            self.logger.info("update error to subtask success", &[tidb_log::Field::int("task-id", task_id), tidb_logutil::zap_error(err)]);
         }
     }
 

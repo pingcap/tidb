@@ -1104,129 +1104,39 @@ fn check_constraint_runs_through_the_owner_job_queue() {
     assert_eq!(error.message, "Check constraint 'positive' is violated.");
 }
 
-/// Pinned `autoanalyze/exec.TestExecAutoAnalyzes`: the live restricted
-/// session consumes the complete auto-analyze option set, invokes the system
-/// process tracker, releases the allocated process ID, and publishes the
-/// ordinary version-2 statistics result.
-struct ObservedSystemAnalyze {
-    inner: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
-    processes: tidb_sessmgr::ProcessRegistry,
-    kill: Option<bool>,
-    process_id: u64,
-    factory: std::sync::Weak<Domain>,
-    observed: Arc<AtomicBool>,
-    interrupted: Arc<AtomicBool>,
-}
+/// Go's `mockSlowAnalyzeV2`: a running ANALYZE stops until it is killed.
+const MOCK_SLOW_ANALYZE: &str = "github.com/pingcap/tidb/pkg/executor/mockSlowAnalyzeV2";
 
-impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnalyze {
-    fn execute(
-        &self,
-        plan: &tidb_planner::plan_builder::analyze::Analyze,
-        vars: &tidb_executor::cluster_analyze::AnalyzeStatement,
-        resource_group: &str,
-        approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
-        killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
-        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
-    {
-        let process = self
-            .processes
-            .snapshot()
-            .into_iter()
-            .find(|row| row.id == self.process_id)
-            .expect("running system task is visible to the shared manager");
-        assert!(process
-            .info
-            .as_deref()
-            .unwrap()
-            .to_ascii_lowercase()
-            .starts_with("analyze table"));
-        self.observed.store(true, Ordering::SeqCst);
-        if let Some(query) = self.kill {
-            let factory = self.factory.upgrade().unwrap();
-            let mut admin = factory.open_session(session_context(87)).unwrap();
-            let kind = if query { "QUERY" } else { "CONNECTION" };
-            rows(&mut admin, &format!("KILL {kind} {}", self.process_id));
-            self.interrupted
-                .store(killer.handle_signal().is_some(), Ordering::SeqCst);
-        }
-        self.inner.execute(
-            plan,
-            vars,
-            resource_group,
-            approximate_counts,
-            killer,
-            jobs,
-            stats_pool,
-        )
-    }
-
-    fn update_stats_cache(
-        &self,
-        physical_ids: Vec<i64>,
-        local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
-        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        self.inner.update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
-    }
-}
-
-/// Kills the running auto-analyze through SQL `KILL QUERY`, by the process ID
-/// the shared process list shows for it, and records that ID.
-struct KillingSystemAnalyze {
-    inner: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
-    processes: tidb_sessmgr::ProcessRegistry,
-    factory: std::sync::Weak<Domain>,
-    process_id: Arc<AtomicU64>,
-}
-
-impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyze {
-    fn execute(
-        &self,
-        plan: &tidb_planner::plan_builder::analyze::Analyze,
-        vars: &tidb_executor::cluster_analyze::AnalyzeStatement,
-        resource_group: &str,
-        approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
-        killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
-        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
-    {
-        let process_id = self
-            .processes
-            .snapshot()
-            .into_iter()
-            .find(|row| {
-                row.info
-                    .as_deref()
-                    .is_some_and(|info| info.to_ascii_lowercase().starts_with("analyze table"))
-            })
-            .expect("the running auto-analyze is in the shared process list")
-            .id;
-        self.process_id.store(process_id, Ordering::SeqCst);
-        let factory = self.factory.upgrade().unwrap();
-        let mut admin = factory.open_session(session_context(88)).unwrap();
-        rows(&mut admin, &format!("KILL QUERY {process_id}"));
-        self.inner.execute(
-            plan,
-            vars,
-            resource_group,
-            approximate_counts,
-            killer,
-            jobs,
-            stats_pool,
-        )
-    }
-
-    fn update_stats_cache(
-        &self,
-        physical_ids: Vec<i64>,
-        local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
-        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        self.inner.update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
-    }
+/// Waits for the auto analyze that `MOCK_SLOW_ANALYZE` stops, kills it through
+/// SQL `KILL <kind>` by the process ID that the shared process list shows, and
+/// answers that ID.
+fn kill_running_auto_analyze(factory: &Arc<Domain>, kind: &'static str) -> std::thread::JoinHandle<u64> {
+    let factory = Arc::clone(factory);
+    std::thread::spawn(move || {
+        let mut admin = factory.open_session(session_context(87)).expect("the killing session opens");
+        let mut process_id = None;
+        tidb_goruntime::testify::eventuallyf(
+            || {
+                process_id = factory
+                    .processes()
+                    .snapshot()
+                    .into_iter()
+                    .find(|row| {
+                        row.info.as_deref().is_some_and(|info| info.to_ascii_lowercase().starts_with("analyze table"))
+                    })
+                    .map(|row| row.id);
+                process_id.is_some()
+                    && displayed(rows(&mut admin, "SELECT count(*) FROM mysql.analyze_jobs WHERE state = 'running'"))
+                        != [["0"]]
+            },
+            Duration::from_secs(30),
+            Duration::from_millis(10),
+            "the running auto-analyze is in the shared process list",
+        );
+        let process_id = process_id.expect("the running auto-analyze");
+        rows(&mut admin, &format!("KILL {kind} {process_id}"));
+        process_id
+    })
 }
 
 /// The domain's tracker, which records that `process_id` came and went.
@@ -1259,6 +1169,10 @@ impl tidb_sqlexec::Tracker for ObservedTracker {
     }
 }
 
+/// Pinned `autoanalyze/exec.TestExecAutoAnalyzes`: the live restricted
+/// session consumes the complete auto-analyze option set, invokes the system
+/// process tracker, releases the allocated process ID, and publishes the
+/// ordinary version-2 statistics result.
 fn run_tracked_auto_analyze(kill: Option<bool>) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
@@ -1292,8 +1206,10 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
     // node's server ID, so `KILL` routes it to this node
     // (`executeKillStmt` compares `gcid.ServerID` with `sm.ServerID()`).
     let process_id = factory.next_conn_id().next_id();
-    let observed = Arc::new(AtomicBool::new(false));
-    let interrupted = Arc::new(AtomicBool::new(false));
+    let killing = kill.map(|query| {
+        let slow = tidb_failpoint::enable_for_test(MOCK_SLOW_ANALYZE, "return");
+        (slow, kill_running_auto_analyze(&factory, if query { "QUERY" } else { "CONNECTION" }))
+    });
     let tracked = Arc::new(AtomicBool::new(false));
     let untracked = Arc::new(AtomicBool::new(false));
     let released = Arc::new(AtomicU64::new(0));
@@ -1302,21 +1218,6 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
     tidb_stats_handle_util::call_with_sctx(
         pool.as_ref(),
         |context| {
-            super::super::cluster_stats_session(context)
-                .with_session(|session| {
-                    let analyze = Arc::new(ObservedSystemAnalyze {
-                        inner: crate::domain::cluster_session_node::node_services(session.node.domain()).analyze(),
-                        processes: factory.processes(),
-                        kill,
-                        process_id,
-                        factory: Arc::downgrade(&factory),
-                        observed: Arc::clone(&observed),
-                        interrupted: Arc::clone(&interrupted),
-                    });
-                    session.set_analyzer(&factory, analyze);
-                    Ok(())
-                })
-                .unwrap();
             let released_by_generator = Arc::clone(&released);
             let generator = tidb_stats_handle_util::Generator::new(
                 move || process_id,
@@ -1345,12 +1246,14 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
     )
     .expect("auto analyze uses a system session");
     assert_eq!(analyzed, kill.is_none());
-    assert!(observed.load(Ordering::SeqCst));
-    assert_eq!(
-        interrupted.load(Ordering::SeqCst),
-        kill.is_some(),
-        "SQL KILL must reach ANALYZE, not merely cause another failure"
-    );
+    if let Some((_slow, killer)) = killing {
+        assert_eq!(killer.join().expect("the killing session ends"), process_id);
+        assert_eq!(
+            displayed(rows(&mut client, "SELECT state, fail_reason FROM mysql.analyze_jobs")),
+            [["failed", "[executor:1317]Query execution was interrupted"]],
+            "SQL KILL must reach ANALYZE, not merely cause another failure"
+        );
+    }
     assert!(!factory
         .processes()
         .snapshot()
@@ -1930,7 +1833,7 @@ fn assert_global_topn_merge_matches_issue_24349(connection_id: u64) {
     );
     stack
         .factory
-        .dump_col_stats_usage_to_kv()
+        .stats_handle().usage().dump_col_stats_usage_to_kv()
         .expect("predicate-column usage dump");
     rows(
         &mut session,
@@ -2745,7 +2648,7 @@ fn assert_analyze_preserves_generated_execution_error(
         "SELECT state, process_id IS NULL, fail_reason FROM mysql.analyze_jobs \
          IGNORE INDEX (PRIMARY, update_time, idx_schema_table_state, idx_schema_table_partition_state) \
          WHERE table_name = 'analyze_error'")),
-        vec![vec!["failed".to_owned(), "1".to_owned(), original_message]]);
+        vec![vec!["failed".to_owned(), "1".to_owned(), format!("[types:1690]{original_message}")]]);
     rows(&mut session, "ALTER TABLE analyze_error DROP COLUMN b");
     rows(&mut session, "ANALYZE TABLE analyze_error");
     assert!(!rows(
@@ -3893,45 +3796,17 @@ fn distinct_variance_is_computed_in_two_passes_like_go() {
     );
 }
 
-/// Delegates the analysis and fails the statement's closing cache update.
-struct FailingStatsCacheUpdate {
-    inner: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
-    updated: Arc<tidb_goruntime::sync::Mutex<Vec<i64>>>,
-}
+/// A statistics cache that fails to load the analyzed tables.
+struct FailingStatsCacheUpdate(Arc<tidb_goruntime::sync::Mutex<Vec<i64>>>);
 
-impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUpdate {
-    fn execute(
+impl tidb_stats_handle_types::stats_cache::StatsCacheLoader for FailingStatsCacheUpdate {
+    fn update(
         &self,
-        plan: &tidb_planner::plan_builder::analyze::Analyze,
-        vars: &tidb_executor::cluster_analyze::AnalyzeStatement,
-        resource_group: &str,
-        approximate_counts: &dyn tidb_pdhelper::ApproximateTableCountProvider,
-        killer: &tidb_sqlkiller::SqlKiller,
-        jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobRecorder,
-        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_terror::MysqlError>
-    {
-        self.inner.execute(
-            plan,
-            vars,
-            resource_group,
-            approximate_counts,
-            killer,
-            jobs,
-            stats_pool,
-        )
-    }
-
-    fn update_stats_cache(
-        &self,
-        physical_ids: Vec<i64>,
-        _local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
-        _stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
+        _is: &tidb_infoschema::SessionExtendedInfoSchema,
+        physical_ids: &[i64],
     ) -> Result<(), tidb_terror::MysqlError> {
-        self.updated.lock().unwrap().extend(physical_ids);
-        Err(tidb_terror::MysqlError::unknown(
-            "statistics cache update failed",
-        ))
+        self.0.lock().unwrap().extend(physical_ids);
+        Err(tidb_terror::MysqlError::unknown("statistics cache update failed"))
     }
 }
 
@@ -6393,31 +6268,20 @@ fn table_id_of(session: &mut Session, table: &str) -> i64 {
 /// Go `Handle.InitStats` / `InitStatsLite` on the stack's domain sessions.
 fn init_stats_on(
     stack: &UnistoreClusterStack,
+    cache: &tidb_stats_handle_cache::Cache,
     table_ids: &[i64],
     mode: tidb_stats_handle::bootstrap::InitialStatsLoad,
-) -> tidb_stats_handle_syncload::stats_watch::StatsSnapshot {
-    let catalog = stack.factory.catalog.get_latest();
-    // Go `InfoSchema.SchemaTableInfos` over every schema (V2 keeps no
-    // `DBInfo.Deprecated.Tables`).
-    let targets: Vec<_> = catalog
-        .stored_schemas()
-        .iter()
-        .flat_map(|database| {
-            catalog
-                .schema_table_infos(database.read().name.original())
-                .unwrap()
-        })
-        .flat_map(|table| tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read()))
-        .collect();
+) {
     tidb_stats_handle::bootstrap::init_stats(
         Arc::new(tidb_domain_core::sys_session::OwnedStatsPool(
             stack.factory.advanced_sys_session_pool(),
         )),
-        &targets,
+        &stack.factory.catalog.get_latest(),
+        cache,
         table_ids,
         mode,
     )
-    .expect("init stats runs on the domain's sessions")
+    .expect("init stats runs on the domain's sessions");
 }
 
 /// Go `TestBuiltinInEstWithoutStats`: a table whose only statistics are its
@@ -6437,12 +6301,12 @@ fn builtin_in_estimate_survives_statistics_initialization_as_go() {
     );
     stack
         .factory
-        .dump_stats_delta_to_kv(true, &[])
+        .stats_handle().usage().dump_stats_delta_to_kv(true, &[])
         .expect("the delta flush succeeds");
     let id = table_id_of(&mut session, "t");
     for mode in [InitialStatsLoad::Lite, InitialStatsLoad::IndexFull] {
-        let snapshot = init_stats_on(&stack, &[], mode);
-        let table = snapshot[&id].loaded().expect("stats_meta makes the table non-pseudo");
+        init_stats_on(&stack, stack.factory.stats_handle().cache(), &[], mode);
+        let table = stack.factory.stats_handle().cache().with_loaded_table(id, Arc::clone).expect("stats_meta makes the table non-pseudo");
         assert_eq!(table.hist_coll.realtime_count, 10, "{mode:?}");
         let existence = table.existence_map.as_ref().unwrap().read().unwrap();
         assert!(!existence.is_empty(), "{mode:?}");
@@ -6451,7 +6315,6 @@ fn builtin_in_estimate_survives_statistics_initialization_as_go() {
             assert!(!existence.has_analyzed(column, false), "{mode:?}");
         }
         drop(existence);
-        stack.factory.stats.store(snapshot);
         for column in ["a", "b"] {
             assert_eq!(
                 displayed(rows(
@@ -6494,7 +6357,7 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
         Datum::Int(id) => id,
         ref other => panic!("table id: {other:?}"),
     };
-    let stats = &stack.factory.stats;
+    let stats = stack.factory.stats_handle().cache();
     let evicted = Arc::new(
         stats
             .get(table_id)
@@ -6502,7 +6365,7 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
             .copy_as(tidb_stats::CopyIntent::AllDataWritable),
     );
     evicted.hist_coll.drop_evicted();
-    stats.publish_analyzed_table(table_id, evicted);
+    stats.update_stats_cache(tidb_stats_handle_cache::CacheUpdate { updated: vec![evicted], ..Default::default() });
     let v_column = 2;
     let item = tidb_model::TableItemID {
         table_id,
@@ -6513,17 +6376,12 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
     let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
     needed.insert(item, true);
 
-    let catalog = stack.factory.catalog.get_latest();
-    let table = catalog
-        .table_info_by_id(table_id)
-        .expect("the table is in the catalog");
-    let targets = tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read());
     let pool = stack.factory.advanced_sys_session_pool();
     tidb_stats_handle_syncload::real_tikv_stats::load_needed_histograms(
         &tidb_domain_core::sys_session::StatsPool {
             session_pool: Some(&pool),
         },
-        &targets,
+        &stack.factory.catalog.get_latest(),
         stats,
     )
     .expect("the demand drains on the domain's sessions");

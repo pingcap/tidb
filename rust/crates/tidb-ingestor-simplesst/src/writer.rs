@@ -584,13 +584,13 @@ impl Writer {
                 tidb_log::Field::string("writerID", &self.writer_id),
                 tidb_log::Field::string("minKey", &hex::encode(&self.min_key)),
                 tidb_log::Field::string("maxKey", &hex::encode(&self.max_key)),
-                int_field("kv-file-count", self.kv_file_count),
-                int_field("dup-file-count", self.conflict_info.files.len() as i64),
+                tidb_log::Field::int("kv-file-count", self.kv_file_count),
+                tidb_log::Field::int("dup-file-count", self.conflict_info.files.len() as i64),
                 tidb_log::Field::string(
                     "total-size",
                     &tidb_config_configtypes::bytes_size(self.total_size as f64),
                 ),
-                int_field("total-kv-cnt", self.total_cnt as i64),
+                tidb_log::Field::int("total-kv-cnt", self.total_cnt as i64),
             ],
         );
         self.kv_locations = Vec::new();
@@ -767,7 +767,7 @@ impl Writer {
                         "flush sorted kv failed",
                         &[
                             tidb_log::Field::string("error", &e.to_string()),
-                            int_field("retry-count", i as i64),
+                            tidb_log::Field::int("retry-count", i as i64),
                         ],
                     );
                 }
@@ -778,13 +778,13 @@ impl Writer {
         tidb_log::info(
             "flush kv",
             &[
-                int_field("bytes", self.batch_size as i64),
-                int_field("kv-cnt", batch_kv_cnt as i64),
+                tidb_log::Field::int("bytes", self.batch_size as i64),
+                tidb_log::Field::int("kv-cnt", batch_kv_cnt as i64),
                 tidb_log::Field::string("writer-id", &self.writer_id),
                 tidb_log::Field::string("on-dup", &self.on_dup.to_string()),
-                int_field("dup-cnt", dup_cnt as i64),
-                int_field("recorded-dup-cnt", dup_locs.len() as i64),
-                int_field("write-time-ms", write_duration.as_millis() as i64),
+                tidb_log::Field::int("dup-cnt", dup_cnt as i64),
+                tidb_log::Field::int("recorded-dup-cnt", dup_locs.len() as i64),
+                tidb_log::Field::int("write-time-ms", write_duration.as_millis() as i64),
             ],
         );
         observe_write("sort_and_write", sort_start.elapsed(), self.batch_size);
@@ -889,9 +889,9 @@ impl Writer {
         tidb_log::info(
             "flush sorted kv",
             &[
-                int_field("bytes", self.batch_size as i64),
-                int_field("stat-size", encoded_stat.len() as i64),
-                int_field("write-time-ms", write_duration.as_millis() as i64),
+                tidb_log::Field::int("bytes", self.batch_size as i64),
+                tidb_log::Field::int("stat-size", encoded_stat.len() as i64),
+                tidb_log::Field::int("write-time-ms", write_duration.as_millis() as i64),
             ],
         );
         observe_write("write", write_duration, self.batch_size);
@@ -962,10 +962,6 @@ impl Writer {
     fn get_partitioned_prefix(&mut self) -> String {
         rand_partitioned_prefix(&self.filename_prefix, &mut self.rnd)
     }
-}
-
-pub(crate) fn int_field(key: &'static str, value: i64) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::I64(value))
 }
 
 /// Go `GlobalSortWriteToCloudStorageDuration` / `Rate` for one phase.

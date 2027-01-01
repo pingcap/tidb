@@ -49,7 +49,7 @@ impl Drop for TtlJobManagerGuard {
             Ok(()) => tidb_logutil::bg_logger().info("ttlJobManager exited.", &[]),
             Err(error) => tidb_logutil::bg_logger().warn(
                 "fail to wait until the ttl job manager stop",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::string("error", error.to_string())],
             ),
         }
     }

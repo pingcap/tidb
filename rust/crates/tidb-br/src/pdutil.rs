@@ -36,7 +36,7 @@ use serde_json::Value as Json;
 use tidb_go_semver::Version;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tikv_client::pd_http;
 
 use crate::errors::{self, Result, ERR_PD_UPDATE_FAILED};
@@ -168,7 +168,7 @@ pub fn parse_version(version_str: &str) -> Version {
     let mut version = tidb_go_semver::new_version(v).unwrap_or_else(|err| {
         tidb_log::warn(
             "fail back to v0.0.0 version",
-            &[Field::new("version", Value::Str(version_str.into())), Field::new("error", Value::Str(err))],
+            &[Field::string("version", version_str), Field::string("error", err)],
         );
         Version::default()
     });
@@ -302,20 +302,20 @@ impl PdController {
         if let Some(err) = err {
             tidb_log::error(
                 "failed to pause scheduler at beginning",
-                &[Field::new("name", Value::Str(format!("{schedulers:?}"))), Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("name", format!("{schedulers:?}")), Field::string("error", err.to_string())],
             );
             return Err(err);
         }
-        tidb_log::info("pause scheduler successful at beginning", &[Field::new("name", Value::Str(format!("{schedulers:?}")))]);
+        tidb_log::info("pause scheduler successful at beginning", &[Field::string("name", format!("{schedulers:?}"))]);
         if let Some(cfg) = &scheduler_cfg {
             if let Err(err) = self.do_pause_configs(cfg) {
                 tidb_log::error(
                     "failed to pause config at beginning",
-                    &[Field::new("cfg", Value::Str(json_text(cfg))), Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("cfg", json_text(cfg)), Field::string("error", err.to_string())],
                 );
                 return Err(err);
             }
-            tidb_log::info("pause configs successful at beginning", &[Field::new("cfg", Value::Str(json_text(cfg)))]);
+            tidb_log::info("pause configs successful at beginning", &[Field::string("cfg", json_text(cfg))]);
         }
         let (tx, rx) = tidb_goruntime::chan::bounded(1);
         *self.scheduler_pause.lock().unwrap() = Some(tx);
@@ -330,18 +330,18 @@ impl PdController {
                         recv(ctx.done()) -> _ => return,
                         recv(tick) -> _ => {
                             if let (_, Some(err)) = this.do_pause_schedulers(&schedulers) {
-                                tidb_log::warn("pause scheduler failed, ignore it and wait next time pause", &[Field::new("error", Value::Str(err.to_string()))]);
+                                tidb_log::warn("pause scheduler failed, ignore it and wait next time pause", &[Field::string("error", err.to_string())]);
                             }
                             if let Some(cfg) = &scheduler_cfg {
                                 if let Err(err) = this.do_pause_configs(cfg) {
-                                    tidb_log::warn("pause configs failed, ignore it and wait next time pause", &[Field::new("error", Value::Str(err.to_string()))]);
+                                    tidb_log::warn("pause configs failed, ignore it and wait next time pause", &[Field::string("error", err.to_string())]);
                                 }
                             }
                             tidb_log::info(
                                 "pause scheduler(configs)",
                                 &[
-                                    Field::new("name", Value::Str(format!("{removed_names:?}"))),
-                                    Field::new("cfg", Value::Str(scheduler_cfg.as_ref().map(json_text).unwrap_or_else(|| "null".into()))),
+                                    Field::string("name", format!("{removed_names:?}")),
+                                    Field::string("cfg", scheduler_cfg.as_ref().map(json_text).unwrap_or_else(|| "null".into())),
                                 ],
                             );
                         }
@@ -373,7 +373,7 @@ impl PdController {
         let Ok(rules) = rules.map_err(|_| ()).and_then(|r| if r.is_empty() { Err(()) } else { Ok(r) }) else {
             tidb_log::warn(
                 "failed to get the region label rule, the rule may have been removed",
-                &[Field::new("rule-id", Value::Str(rule_id.into()))],
+                &[Field::string("rule-id", rule_id)],
             );
             return;
         };
@@ -381,7 +381,7 @@ impl PdController {
         if let Err(err) = self.block_on(self.pd_http.patch_region_label_rules(&patch)) {
             tidb_log::warn(
                 "failed to delete region label rule, the rule will be removed after ttl expires",
-                &[Field::new("rule-id", Value::Str(rules[0].id.clone())), Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("rule-id", rules[0].id.clone()), Field::string("error", err.to_string())],
             );
         }
     }
@@ -391,7 +391,7 @@ impl PdController {
         if schedulers.is_empty() {
             return Ok(());
         }
-        tidb_log::info("resume scheduler", &[Field::new("schedulers", Value::Str(format!("{schedulers:?}")))]);
+        tidb_log::info("resume scheduler", &[Field::string("schedulers", format!("{schedulers:?}"))]);
         if let Some(tx) = self.scheduler_pause.lock().unwrap().as_ref() {
             let _ = tx.try_send(());
         }
@@ -399,9 +399,9 @@ impl PdController {
             match self.block_on(self.pd_http.set_scheduler_delay(scheduler, 0)) {
                 Err(_) => tidb_log::error(
                     "failed to resume scheduler after retry, you may reset this scheduler manuallyor just wait this scheduler pause timeout",
-                    &[Field::new("scheduler", Value::Str(scheduler.clone()))],
+                    &[Field::string("scheduler", scheduler.clone())],
                 ),
-                Ok(()) => tidb_log::info("resume scheduler successful", &[Field::new("scheduler", Value::Str(scheduler.clone()))]),
+                Ok(()) => tidb_log::info("resume scheduler successful", &[Field::string("scheduler", scheduler.clone())]),
             }
         }
         Ok(())
@@ -429,7 +429,7 @@ impl PdController {
     /// [`ERR_PD_UPDATE_FAILED`].
     pub fn update_pd_schedule_config(&self, _: &Context) -> Result<()> {
         let cfg = default_pd_cfg();
-        tidb_log::info("update pd with default config", &[Field::new("cfg", Value::Str(json_text(&cfg)))]);
+        tidb_log::info("update pd with default config", &[Field::string("cfg", json_text(&cfg))]);
         self.do_update_pd_schedule_config(&cfg, None)
     }
 
@@ -574,7 +574,7 @@ impl PdController {
         }
         origin.schedule_cfg = Some(original);
         removed.schedule_cfg = Some(disable.clone());
-        tidb_log::debug("saved PD config", &[Field::new("config", Value::Str(json_text(&schedule_cfg)))]);
+        tidb_log::debug("saved PD config", &[Field::string("config", json_text(&schedule_cfg))]);
         let exist = self.list_schedulers(ctx)?;
         let need: Vec<String> = exist.into_iter().filter(|s| SCHEDULERS.contains(&s.as_str())).collect();
         let removed_schedulers = self.do_remove_schedulers_with(ctx, need, Some(disable))?;
@@ -589,7 +589,7 @@ impl PdController {
     /// PD's error.
     pub fn get_origin_pd_config(&self, ctx: &Context) -> Result<ClusterConfig> {
         let cfg = self.get_pd_schedule_config(ctx)?;
-        tidb_log::debug("saved PD config", &[Field::new("config", Value::Str(json_text(&cfg)))]);
+        tidb_log::debug("saved PD config", &[Field::string("config", json_text(&cfg))]);
         Ok(ClusterConfig { schedule_cfg: Some(cfg), ..ClusterConfig::default() })
     }
 
@@ -707,7 +707,7 @@ fn restore_schedulers(
         .map_err(|e| errors::annotate(e, "fail to add PD schedulers"))?;
     pd.resume_region_label_rule(ctx, &cfg.rule_id);
     let schedule = cfg.schedule_cfg.clone().unwrap_or_default();
-    tidb_log::info("restoring config", &[Field::new("config", Value::Str(json_text(&schedule)))]);
+    tidb_log::info("restoring config", &[Field::string("config", json_text(&schedule))]);
     let merge: BTreeMap<String, Json> = configs_need_restore
         .keys()
         .filter_map(|k| schedule.get(k).filter(|v| !v.is_null()).map(|v| (k.clone(), v.clone())))
@@ -844,7 +844,7 @@ fn pause_scheduler_by_key_range_with_ttl(
                 if let Err(err) = pd_http_cli.set_region_label_rule(&rule) {
                     tidb_log::warn(
                         "pause scheduler by key range failed, ignore it and wait next time pause",
-                        &[Field::new("error", Value::Str(err))],
+                        &[Field::string("error", err)],
                     );
                 }
             }
@@ -853,8 +853,8 @@ fn pause_scheduler_by_key_range_with_ttl(
                 tidb_log::warn(
                     "failed to delete region label rule, the rule will be removed after ttl expires",
                     &[
-                        Field::new("rule-id", Value::Str(rule.id.clone())),
-                        Field::new("ttl", Value::Duration(ttl.as_nanos() as i64)),
+                        Field::string("rule-id", rule.id.clone()),
+                        Field::duration("ttl", ttl),
                     ],
                 );
             }

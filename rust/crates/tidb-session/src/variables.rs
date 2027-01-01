@@ -384,7 +384,7 @@ impl Session {
             self.active_resource_group = hinted;
         } else {
             self.logger()
-                .warn("Unknown resource group from hint", &[tidb_log::Field::new("name", tidb_log::Value::Str(hinted))]);
+                .warn("Unknown resource group from hint", &[tidb_log::Field::string("name", hinted)]);
         }
     }
 
@@ -546,9 +546,9 @@ impl Session {
         tidb_logutil::bg_logger().info(
             "set global var",
             &[
-                tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
-                tidb_log::Field::new("name", tidb_log::Value::Str(name.to_owned())),
-                tidb_log::Field::new("val", tidb_log::Value::Str(shown)),
+                tidb_log::Field::uint("conn", self.connection_id()),
+                tidb_log::Field::string("name", name),
+                tidb_log::Field::string("val", shown),
             ],
         );
         Ok(())

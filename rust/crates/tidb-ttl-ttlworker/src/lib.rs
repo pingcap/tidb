@@ -110,12 +110,3 @@ pub(crate) fn wrap_execute_sql(err: impl std::fmt::Display, sql: &str) -> Error 
     format!("execute sql: {sql}: {err}")
 }
 
-/// Shorthand for an integer log field.
-pub(crate) fn int_field(key: &str, value: i64) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::I64(value))
-}
-
-/// Shorthand for an unsigned log field.
-pub(crate) fn uint_field(key: &str, value: u64) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::U64(value))
-}

@@ -206,7 +206,7 @@ fn add_nanos(time: DateTime<FixedOffset>, nanos: i64) -> DateTime<FixedOffset> {
 }
 
 fn category() -> Field {
-    Field::new("category", Value::Str("gc worker".to_owned()))
+    Field::string("category", "gc worker")
 }
 
 fn logger() -> tidb_logutil::Logger {
@@ -559,8 +559,8 @@ impl<S: StoreClient + 'static> GcWorker<S> {
             &[
                 category(),
                 tidb_log::Field::string("uuid", self.job.uuid.clone()),
-                Field::new("safePoint", Value::U64(safe_point)),
-                Field::new("concurrency", Value::U64(concurrency.v as u64)),
+                Field::uint("safePoint", safe_point),
+                Field::uint("concurrency", concurrency.v as u64),
             ],
         );
         let job = Arc::clone(&self.job);
@@ -861,9 +861,9 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             &[
                 category(),
                 tidb_log::Field::string("uuid", self.uuid.clone()),
-                Field::new("concurrency", Value::U64(concurrency.v as u64)),
-                Field::new("keyspaceID", Value::U64(u64::from(keyspace_id))),
-                Field::new("GCSafepoint", Value::U64(safe_point)),
+                Field::uint("concurrency", concurrency.v as u64),
+                Field::uint("keyspaceID", keyspace_id),
+                Field::uint("GCSafepoint", safe_point),
             ],
         );
 
@@ -1137,9 +1137,9 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                 &[
                     category(),
                     tidb_log::Field::string("uuid", self.uuid.clone()),
-                    Field::new("target", Value::U64(target)),
-                    Field::new("oldTxnSafePoint", Value::U64(result.old_txn_safe_point)),
-                    Field::new("newTxnSafePoint", Value::U64(result.new_txn_safe_point)),
+                    Field::uint("target", target),
+                    Field::uint("oldTxnSafePoint", result.old_txn_safe_point),
+                    Field::uint("newTxnSafePoint", result.new_txn_safe_point),
                     tidb_log::Field::string("blockerDesc", result.blocker_description.clone()),
                 ],
             );
@@ -1195,8 +1195,8 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                 &[
                     category(),
                     tidb_log::Field::string("uuid", self.uuid.clone()),
-                    Field::new("ourSafePoint", Value::U64(safe_point)),
-                    Field::new("minSafePoint", Value::U64(min_safe_point)),
+                    Field::uint("ourSafePoint", safe_point),
+                    Field::uint("minSafePoint", min_safe_point),
                 ],
             );
             return Ok(min_safe_point);
@@ -1235,7 +1235,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                 &[
                     category(),
                     tidb_log::Field::string("uuid", self.uuid.clone()),
-                    Field::new("txnSafePoint", Value::U64(txn_safe_point)),
+                    Field::uint("txnSafePoint", txn_safe_point),
                     tidb_logutil::zap_error(&error),
                 ],
             );
@@ -1251,7 +1251,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                 &[
                     category(),
                     tidb_log::Field::string("uuid", self.uuid.clone()),
-                    Field::new("gcSafePoint", Value::U64(gc_safe_point)),
+                    Field::uint("gcSafePoint", gc_safe_point),
                     tidb_logutil::zap_error(&error),
                 ],
             );
@@ -1264,7 +1264,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                 &[
                     category(),
                     tidb_log::Field::string("uuid", self.uuid.clone()),
-                    Field::new("gcSafePoint", Value::U64(gc_safe_point)),
+                    Field::uint("gcSafePoint", gc_safe_point),
                     tidb_logutil::zap_error(&error),
                 ],
             );
@@ -1309,7 +1309,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                     "failed to recycle GCV2 task",
                     &[
                         category(),
-                        Field::new("safePoint", Value::U64(safe_point)),
+                        Field::uint("safePoint", safe_point),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -1328,7 +1328,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                             "failed to register GCV2 task",
                             &[
                                 category(),
-                                Field::new("safePoint", Value::U64(safe_point)),
+                                Field::uint("safePoint", safe_point),
                                 tidb_logutil::zap_error(&error),
                             ],
                         );
@@ -1363,7 +1363,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             &[
                 category(),
                 tidb_log::Field::string("uuid", self.uuid.clone()),
-                Field::new("ranges", Value::I64(ranges.len() as i64)),
+                Field::int("ranges", ranges.len()),
             ],
         );
         let start = Instant::now();
@@ -1422,8 +1422,8 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        Field::new("jobID", Value::I64(range.job_id)),
-                        Field::new("elementID", Value::I64(range.element_id)),
+                        Field::int("jobID", range.job_id),
+                        Field::int("elementID", range.element_id),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -1437,8 +1437,8 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        Field::new("jobID", Value::I64(range.job_id)),
-                        Field::new("elementID", Value::I64(range.element_id)),
+                        Field::int("jobID", range.job_id),
+                        Field::int("elementID", range.element_id),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -1450,8 +1450,8 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        Field::new("jobID", Value::I64(range.job_id)),
-                        Field::new("elementID", Value::I64(range.element_id)),
+                        Field::int("jobID", range.job_id),
+                        Field::int("elementID", range.element_id),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -1484,11 +1484,8 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             &[
                 category(),
                 tidb_log::Field::string("uuid", self.uuid.clone()),
-                Field::new("num of ranges", Value::I64(ranges.len() as i64)),
-                Field::new(
-                    "cost time",
-                    Value::Duration(start.elapsed().as_nanos() as i64),
-                ),
+                Field::int("num of ranges", ranges.len()),
+                Field::duration("cost time", start.elapsed()),
             ],
         );
         gc_histogram("delete_ranges", start.elapsed().as_secs_f64());
@@ -1518,7 +1515,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             &[
                 category(),
                 tidb_log::Field::string("uuid", self.uuid.clone()),
-                Field::new("num of ranges", Value::I64(ranges.len() as i64)),
+                Field::int("num of ranges", ranges.len()),
             ],
         );
         let start = Instant::now();
@@ -1576,11 +1573,8 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             &[
                 category(),
                 tidb_log::Field::string("uuid", self.uuid.clone()),
-                Field::new("num of ranges", Value::I64(ranges.len() as i64)),
-                Field::new(
-                    "cost time",
-                    Value::Duration(start.elapsed().as_nanos() as i64),
-                ),
+                Field::int("num of ranges", ranges.len()),
+                Field::duration("cost time", start.elapsed()),
             ],
         );
         gc_histogram("redo_delete_ranges", start.elapsed().as_secs_f64());
@@ -1773,8 +1767,8 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
             &[
                 category(),
                 tidb_log::Field::string("uuid", self.uuid.clone()),
-                Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                Field::new("concurrency", Value::U64(concurrency as u64)),
+                Field::uint("txnSafePoint", txn_safe_point),
+                Field::uint("concurrency", concurrency as u64),
             ],
         );
         let start = Instant::now();
@@ -1862,7 +1856,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        Field::new("txnSafePoint", Value::U64(txn_safe_point)),
+                        Field::uint("txnSafePoint", txn_safe_point),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -1873,8 +1867,8 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                 &[
                     category(),
                     tidb_log::Field::string("uuid", self.uuid.clone()),
-                    Field::new("txnSafePoint", Value::U64(txn_safe_point)),
-                    Field::new("regions", Value::I64(runner.completed_regions() as i64)),
+                    Field::uint("txnSafePoint", txn_safe_point),
+                    Field::int("regions", runner.completed_regions() as i64),
                 ],
             );
             gc_histogram("resolve_locks", start.elapsed().as_secs_f64());
@@ -1907,7 +1901,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                         &[
                             category(),
                             tidb_log::Field::string("uuid", self.uuid.clone()),
-                            Field::new("txnSafePoint", Value::U64(txn_safe_point)),
+                            Field::uint("txnSafePoint", txn_safe_point),
                             tidb_log::Field::string(
                                 "subRangeStartKey",
                                 tidb_goruntime::go_hex::encode_to_string(range_start),
@@ -1949,7 +1943,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                             &[
                                 category(),
                                 tidb_log::Field::string("uuid", self.uuid.clone()),
-                                Field::new("txnSafePoint", Value::U64(txn_safe_point)),
+                                Field::uint("txnSafePoint", txn_safe_point),
                                 tidb_logutil::zap_error(&error),
                             ],
                         );
@@ -1964,7 +1958,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                         &[
                             category(),
                             tidb_log::Field::string("uuid", self.uuid.clone()),
-                            Field::new("txnSafePoint", Value::U64(txn_safe_point)),
+                            Field::uint("txnSafePoint", txn_safe_point),
                             tidb_logutil::zap_error(&error),
                         ],
                     );
@@ -2019,7 +2013,7 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                     &[
                         category(),
                         tidb_log::Field::string("uuid", self.uuid.clone()),
-                        Field::new("gcSafePoint", Value::U64(gc_safe_point)),
+                        Field::uint("gcSafePoint", gc_safe_point),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -2032,9 +2026,9 @@ impl<S: StoreClient + 'static> GcJobContext<S> {
                 &[
                     category(),
                     tidb_log::Field::string("uuid", self.uuid.clone()),
-                    Field::new("target", Value::U64(gc_safe_point)),
-                    Field::new("oldGCSafePoint", Value::U64(result.old_gc_safe_point)),
-                    Field::new("newGCSafePoint", Value::U64(result.new_gc_safe_point)),
+                    Field::uint("target", gc_safe_point),
+                    Field::uint("oldGCSafePoint", result.old_gc_safe_point),
+                    Field::uint("newGCSafePoint", result.new_gc_safe_point),
                 ],
             );
         }

@@ -1062,7 +1062,7 @@ fn run_one_pass(
         stats.failures.fetch_add(1, Ordering::AcqRel);
         tidb_logutil::bg_logger().error(
             "reload schema in loop failed",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str("mock reload failed".to_owned()))],
+            &[tidb_log::Field::string("error", "mock reload failed")],
         );
         return;
     }
@@ -1088,7 +1088,7 @@ fn run_one_pass(
             stats.failures.fetch_add(1, Ordering::AcqRel);
             tidb_logutil::bg_logger().error(
                 "reload schema in loop failed",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(message))],
+                &[tidb_log::Field::string("error", message)],
             );
         }
     }

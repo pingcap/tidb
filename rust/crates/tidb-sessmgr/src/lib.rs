@@ -1193,15 +1193,15 @@ impl ProcessRegistry {
         signal: tidb_sqlkiller::KillSignal,
         normal_close_msg: &str,
     ) -> bool {
-        use tidb_log::{Field, Value};
+        use tidb_log::Field;
         use tidb_sqlkiller::KillSignal;
         tidb_logutil::bg_logger().info(
             "kill",
             &[
-                Field::new("conn", Value::U64(id)),
-                Field::new("query", Value::Bool(query)),
-                Field::new("maxExecutionTime", Value::Bool(signal == KillSignal::MaxExecTimeExceeded)),
-                Field::new("runawayExceed", Value::Bool(signal == KillSignal::RunawayQueryExceeded)),
+                Field::uint("conn", id),
+                Field::bool("query", query),
+                Field::bool("maxExecutionTime", signal == KillSignal::MaxExecTimeExceeded),
+                Field::bool("runawayExceed", signal == KillSignal::RunawayQueryExceeded),
             ],
         );
         tidb_metrics::server::EVENT_TOTAL.with_label_values(&["kill"]).inc();

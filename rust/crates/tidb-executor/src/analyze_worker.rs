@@ -73,7 +73,7 @@ impl<'a, R> AnalyzeSaveStatsWorker<'a, R> {
                     Err(error) => {
                         tidb_logutil::bg_logger().warn(
                             "save table stats to storage failed",
-                            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
+                            &[tidb_log::Field::string("error", error.clone())],
                         );
                         finish(&results, Some(&error));
                         if !err_reported {

@@ -23,7 +23,7 @@ use tidb_goruntime::chan as mpsc;
 use std::time::Duration;
 
 use tidb_ddl_build::session_pool::DdlSessionPool;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::job::Job;
 use tidb_model::reorg::analyze_state;
 use tidb_model::schema_state::SchemaState;
@@ -55,9 +55,9 @@ pub(crate) fn check_need_analyze(job: &Job, tbl_info: &TableInfo) -> bool {
         tidb_ddl_logutil::ddl_logger().info(
             "skip analyze",
             &[
-                Field::new("tidb_stats_update_during_ddl", Value::Bool(enable_ddl_analyze)),
-                Field::new("is partitioned table", Value::Bool(has_partition)),
-                Field::new("tidb_analyze_version", Value::I64(analyze_ver)),
+                Field::bool("tidb_stats_update_during_ddl", enable_ddl_analyze),
+                Field::bool("is partitioned table", has_partition),
+                Field::int("tidb_analyze_version", analyze_ver),
             ],
         );
         return false;
@@ -105,8 +105,8 @@ pub(crate) fn do_analyze_without_reorg(txn: &JobTxn<'_>, job: &Job, tbl_info: &T
             tidb_ddl_logutil::ddl_logger().info(
                 "analyze skipped or finished for multi-schema change",
                 &[
-                    Field::new("job", Value::I64(job.id)),
-                    Field::new("state", Value::I64(i64::from(state))),
+                    Field::int("job", job.id),
+                    Field::int("state", state),
                 ],
             );
             true
@@ -158,7 +158,7 @@ fn analyze_table_inner(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "query analyze status failed",
                     &[
-                        Field::new("jobID", Value::I64(job.id)),
+                        Field::int("jobID", job.id),
                         tidb_logutil::zap_error(&error),
                     ],
                 );
@@ -225,9 +225,9 @@ fn analyze_table_inner(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "analyze table failed",
                     &[
-                        Field::new("jobID", Value::I64(job_id)),
-                        Field::new("db", Value::Str(db)),
-                        Field::new("table", Value::Str(table)),
+                        Field::int("jobID", job_id),
+                        Field::string("db", db),
+                        Field::string("table", table),
                         tidb_logutil::zap_error(&error.message),
                     ],
                 );
@@ -251,7 +251,7 @@ fn analyze_table_inner(
     match wait {
         StepWait::Ready(failed) => {
             tidb_ddl_logutil::ddl_logger()
-                .info("analyze table after create index done", &[Field::new("jobID", Value::I64(job.id))]);
+                .info("analyze table after create index done", &[Field::int("jobID", job.id)]);
             (true, failed)
         }
         StepWait::Stopped(error) => {
@@ -268,7 +268,7 @@ fn analyze_table_inner(
 fn log_analyze_context_done(job_id: i64, error: String) {
     tidb_ddl_logutil::ddl_logger().info(
         "analyze table after create index context done",
-        &[Field::new("jobID", Value::I64(job_id)), tidb_logutil::zap_error(error)],
+        &[Field::int("jobID", job_id), tidb_logutil::zap_error(error)],
     );
 }
 
@@ -339,9 +339,9 @@ fn analyze_status_decision(
     let logger = tidb_ddl_logutil::ddl_logger();
     let table_fields = || {
         [
-            Field::new("jobID", Value::I64(job.id)),
-            Field::new("db", Value::Str(db_name.to_owned())),
-            Field::new("table", Value::Str(tbl_name.to_owned())),
+            Field::int("jobID", job.id),
+            Field::string("db", db_name),
+            Field::string("table", tbl_name),
         ]
     };
     match status {

@@ -13,16 +13,15 @@
 // limitations under the License.
 
 //! Go `copr.CopClient` (`pkg/store/copr/coprocessor.go`): the node's
-//! `kv.Client`, which `kv.Storage.GetClient()` hands every reader. Each send
-//! opens a worker-local transport over the node's process authority and
-//! sends the already-built request through it.
+//! `kv.Client`, which `kv.Storage.GetClient()` hands every reader.
 
 use std::fmt;
 use std::sync::Arc;
 
-use crate::query_transport::{send_request, QueryOperation};
-use crate::store::Store;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::RequestTypeSupportedChecker;
+
+use crate::cop_paging::{start_concurrent, CopIterator, CopRuntimeConfig, NativeCopResponse};
 
 /// Go `CopNextMaxBackoff`, in milliseconds: a task's backoff budget, shared
 /// by its sends, its region-miss rebuilds and its lock resolution.
@@ -51,48 +50,56 @@ pub(crate) fn cancelled_error(vars: Option<&tikv_client::Variables>) -> tidb_kv:
 }
 
 /// Go `copr.CopClient`.
-pub struct CopClient<S: tikv_client::PdClient> {
-    store: Arc<Store<S>>,
+pub struct CopClient<S: ?Sized> {
+    pub(crate) store: Arc<S>,
+    pub(crate) config: CopRuntimeConfig,
 }
 
-impl<S: tikv_client::PdClient> CopClient<S> {
-    /// The client of `store` (Go `Store.GetClient`).
-    pub(crate) fn new(store: Arc<Store<S>>) -> Self {
-        Self { store }
+impl<S: ?Sized> CopClient<S> {
+    /// The client of `store`, whose reads take `config`'s cache and paging
+    /// policy.
+    pub(crate) fn new(store: Arc<S>, config: CopRuntimeConfig) -> Self {
+        Self { store, config }
     }
 }
 
-impl<S: tikv_client::PdClient> fmt::Debug for CopClient<S> {
+impl<S: ?Sized> fmt::Debug for CopClient<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("CopClient").finish_non_exhaustive()
     }
 }
 
-impl<S: tikv_client::PdClient + 'static> tidb_kv::Client for CopClient<S> {
+impl<S: tikv_client::PdClient + 'static> tidb_kv::Client for CopClient<TikvStore<S>> {
     fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
         (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        let operation = QueryOperation::for_request_type(request.metadata().request_type).ok_or_else(|| {
-            format!(
-                "unsupported coprocessor request type {:?}",
-                request.metadata().request_type
-            )
-        })?;
-        // Go `CopClient.Send`: `if req.StoreType == kv.TiFlash && req.BatchCop {
-        // return c.sendBatch(ctx, req, vars, option) }`.
-        if request.metadata().store_type == tidb_kv::StoreType::TiFlash
-            && request.metadata().batch_cop
-        {
-            let bound = request
-                .bind(tidb_kv::TransportBinding::new())
-                .map_err(|error| format!("{error:?}"))?;
-            return crate::batch_coprocessor::send_batch(self.store.kv_store(), &bound);
-        }
-        let mut transport = self.store.transport();
-        let response = send_request(&mut transport, request, operation, None, None)
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(response))
-    })()
+            let metadata = request.metadata();
+            if !matches!(
+                metadata.request_type,
+                tidb_kv::RequestType::Dag | tidb_kv::RequestType::Analyze | tidb_kv::RequestType::Checksum
+            ) {
+                return Err(format!("unsupported coprocessor request type {:?}", metadata.request_type));
+            }
+            let request = request.bind(tidb_kv::TransportBinding::new()).map_err(|error| format!("{error:?}"))?;
+            if metadata.store_type == tidb_kv::StoreType::TiFlash && metadata.batch_cop {
+                return crate::batch_coprocessor::send_batch(&self.store, &request);
+            }
+            let cancellation = request.request_cancellation().map_err(|error| format!("{error:?}"))?;
+            let canceled = || cancellation.is_cancelled().then(|| "context canceled".to_owned()).map_or(Ok(()), Err);
+            canceled()?;
+            let iterator = self.build_cop_iterator(&request, metadata.clone());
+            // `ctx.Err()` goes before what a canceled build answered.
+            canceled()?;
+            Ok(Box::new(match iterator? {
+                Ok(source) => CopIterator::new(
+                    source,
+                    Some(start_concurrent::<NativeCopResponse<TikvStore<S>>>),
+                    request.cop_lite_worker(),
+                    request.session_mem_tracker(),
+                ),
+                Err(error) => CopIterator::failed(error.into()),
+            }))
+        })()
         .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
     }
 

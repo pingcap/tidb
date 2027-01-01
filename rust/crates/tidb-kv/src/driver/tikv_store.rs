@@ -685,10 +685,7 @@ impl<PdC: PdClient> TikvStore<PdC> {
                     Err(error) => {
                         tidb_logutil::bg_logger().warn(
                             "query lock wait info failed",
-                            &[tidb_log::Field::new(
-                                "error",
-                                tidb_log::Value::Str(error.to_string()),
-                            )],
+                            &[tidb_log::Field::string("error", error.to_string())],
                         );
                         continue;
                     }

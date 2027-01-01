@@ -59,10 +59,7 @@ pub use tidb_go_net::join_host_port;
 pub fn log_status_listen(host: &str, port: u16) {
     tidb_logutil::bg_logger().info(
         "for status and metrics report",
-        &[tidb_log::Field::new(
-            "listening on addr",
-            tidb_log::Value::Str(join_host_port(host, port)),
-        )],
+        &[tidb_log::Field::string("listening on addr", join_host_port(host, port))],
     );
 }
 
@@ -75,10 +72,7 @@ pub fn log_status_listen_failed(error: &std::io::Error) {
 pub fn log_mysql_listening(host: &str, port: impl std::fmt::Display) {
     tidb_logutil::bg_logger().info(
         "server is running MySQL protocol",
-        &[tidb_log::Field::new(
-            "addr",
-            tidb_log::Value::Str(join_host_port(host, port)),
-        )],
+        &[tidb_log::Field::string("addr", join_host_port(host, port))],
     );
 }
 

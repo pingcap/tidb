@@ -32,7 +32,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 
 pub use idle_watcher::IdleServer;
@@ -371,10 +371,10 @@ impl LoadKeyspaceController {
         bg_logger().info(
             "receiving exit request",
             &[
-                Field::new("graceful", Value::Bool(options.graceful)),
+                Field::bool("graceful", options.graceful),
                 Field::duration("wait", options.wait),
-                Field::new("skip_auto_id_owner", Value::Bool(options.skip_auto_id_owner)),
-                Field::new("need_mgr_free", Value::Bool(options.need_mgr_free)),
+                Field::bool("skip_auto_id_owner", options.skip_auto_id_owner),
+                Field::bool("need_mgr_free", options.need_mgr_free),
             ],
         );
         if let Some(svr) = svr {
@@ -443,11 +443,11 @@ impl LoadKeyspaceController {
         bg_logger().info(
             "standby receive activate request",
             &[
-                Field::new("keyspace-name", Value::Str(request.keyspace_name.clone())),
-                Field::new("max-idle-seconds", Value::U64(request.max_idle_seconds as u64)),
-                Field::new("run-auto-analyze", Value::Bool(request.run_auto_analyze)),
-                Field::new("tidb-enable-ddl", Value::Bool(request.tidb_enable_ddl)),
-                Field::new("metadata-count", Value::I64(request.metadata.len() as i64)),
+                Field::string("keyspace-name", request.keyspace_name.clone()),
+                Field::uint("max-idle-seconds", request.max_idle_seconds as u64),
+                Field::bool("run-auto-analyze", request.run_auto_analyze),
+                Field::bool("tidb-enable-ddl", request.tidb_enable_ddl),
+                Field::int("metadata-count", request.metadata.len()),
             ],
         );
         tidb_config::config_tree::config::update_global(|c| {
@@ -526,7 +526,7 @@ impl LoadKeyspaceController {
                     let exit_reason = format!("failed to load normal restart log: {error}");
                     bg_logger().warn(
                         "failed to load tidb normal restart log",
-                        &[Field::new("exitReason", Value::Str(exit_reason.clone()))],
+                        &[Field::string("exitReason", exit_reason.clone())],
                     );
                     exit_reason
                 }
@@ -570,7 +570,7 @@ impl LoadKeyspaceController {
             match mgr_cli.free(deadline.saturating_duration_since(Instant::now()), exit_reason) {
                 Ok(()) => {
                     if attempt > 1 {
-                        bg_logger().info("reported free after retry", &[Field::new("attempt", Value::I64(attempt as i64))]);
+                        bg_logger().info("reported free after retry", &[Field::int("attempt", attempt as i64)]);
                     }
                     return true;
                 }
@@ -578,8 +578,8 @@ impl LoadKeyspaceController {
                     bg_logger().warn(
                         "failed to report free",
                         &[
-                            Field::new("attempt", Value::I64(attempt as i64)),
-                            Field::new("maxAttempts", Value::I64(MANAGER_FREE_MAX_ATTEMPTS as i64)),
+                            Field::int("attempt", attempt as i64),
+                            Field::int("maxAttempts", MANAGER_FREE_MAX_ATTEMPTS as i64),
                             tidb_logutil::zap_error(error.clone()),
                         ],
                     );
@@ -629,14 +629,14 @@ fn checkconn(svr: Option<&dyn StandbyServer>, request: &Request<'_>) -> Response
     }
     let fields = || {
         vec![
-            Field::new("keyspace_name", Value::Str(keyspace_name.to_owned())),
-            Field::new("conn_id", Value::Str(conn_id.to_owned())),
+            Field::string("keyspace_name", keyspace_name),
+            Field::string("conn_id", conn_id),
         ]
     };
     bg_logger().info("check connection", &fields());
     let closed = |msg: String| {
         let mut fields = fields();
-        fields.push(Field::new("msg", Value::Str(msg)));
+        fields.push(Field::string("msg", msg));
         bg_logger().info("connection is normal closed", &fields);
         Response::text(200, CONN_NORMAL_CLOSED)
     };
@@ -730,8 +730,8 @@ fn load_tidb_normal_restart_info_and_remove() {
     bg_logger().info(
         "load tidb normal restart log file",
         &[
-            Field::new("preTidbNormalRestartKeyspaceName", Value::Str(keyspace_name.to_owned())),
-            Field::new("preTidbNormalRestartMsg", Value::Str(msg.to_owned())),
+            Field::string("preTidbNormalRestartKeyspaceName", keyspace_name),
+            Field::string("preTidbNormalRestartMsg", msg),
         ],
     );
     if let Err(error) = std::fs::remove_file(TIDB_NORMAL_RESTART_LOG_PATH) {

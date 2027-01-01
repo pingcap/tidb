@@ -92,15 +92,8 @@ fn calc_needed_batch_size(base: i64, n: i64, increment: i64, offset: i64, is_uns
 
 fn log_info(message: &str, fields: Vec<tidb_log::Field>) {
     let mut fields = fields;
-    fields.push(tidb_log::Field::new(
-        "category",
-        tidb_log::Value::Str("autoid service".to_owned()),
-    ));
+    fields.push(tidb_log::Field::string("category", "autoid service"));
     tidb_logutil::bg_logger().info(message, &fields);
-}
-
-fn i64_field(name: &str, value: i64) -> tidb_log::Field {
-    tidb_log::Field::new(name, tidb_log::Value::I64(value))
 }
 
 impl AutoIdValue {
@@ -153,12 +146,12 @@ impl AutoIdValue {
             log_info(
                 "alloc4Unsigned from",
                 vec![
-                    i64_field("dbID", db_id),
-                    i64_field("tblID", tbl_id),
-                    i64_field("from base", from_base),
-                    i64_field("from end", self.end),
-                    i64_field("to base", new_base),
-                    i64_field("to end", new_end),
+                    tidb_log::Field::int("dbID", db_id),
+                    tidb_log::Field::int("tblID", tbl_id),
+                    tidb_log::Field::int("from base", from_base),
+                    tidb_log::Field::int("from end", self.end),
+                    tidb_log::Field::int("to base", new_base),
+                    tidb_log::Field::int("to end", new_end),
                 ],
             );
             self.end = new_end;
@@ -219,12 +212,12 @@ impl AutoIdValue {
             log_info(
                 "alloc4Signed from",
                 vec![
-                    i64_field("dbID", db_id),
-                    i64_field("tblID", tbl_id),
-                    i64_field("from base", from_base),
-                    i64_field("from end", self.end),
-                    i64_field("to base", new_base),
-                    i64_field("to end", new_end),
+                    tidb_log::Field::int("dbID", db_id),
+                    tidb_log::Field::int("tblID", tbl_id),
+                    tidb_log::Field::int("from base", from_base),
+                    tidb_log::Field::int("from end", self.end),
+                    tidb_log::Field::int("to base", new_base),
+                    tidb_log::Field::int("to end", new_end),
                 ],
             );
             self.end = new_end;
@@ -263,10 +256,10 @@ impl AutoIdValue {
         log_info(
             "rebase4Unsigned from",
             vec![
-                i64_field("dbID", db_id),
-                i64_field("tblID", tbl_id),
-                i64_field("from", old_value),
-                tidb_log::Field::new("to", tidb_log::Value::U64(new_end)),
+                tidb_log::Field::int("dbID", db_id),
+                tidb_log::Field::int("tblID", tbl_id),
+                tidb_log::Field::int("from", old_value),
+                tidb_log::Field::uint("to", new_end),
             ],
         );
         self.base = new_base as i64;
@@ -302,10 +295,10 @@ impl AutoIdValue {
         log_info(
             "rebase4Signed from",
             vec![
-                i64_field("dbID", db_id),
-                i64_field("tblID", tbl_id),
-                i64_field("from", old_value),
-                i64_field("to", new_end),
+                tidb_log::Field::int("dbID", db_id),
+                tidb_log::Field::int("tblID", tbl_id),
+                tidb_log::Field::int("from", old_value),
+                tidb_log::Field::int("to", new_end),
             ],
         );
         self.base = new_base;
@@ -332,11 +325,11 @@ impl AutoIdValue {
         log_info(
             "forceRebase from",
             vec![
-                i64_field("dbID", db_id),
-                i64_field("tblID", tbl_id),
-                i64_field("from", old_value),
-                i64_field("to", required_base),
-                tidb_log::Field::new("isUnsigned", tidb_log::Value::Bool(is_unsigned)),
+                tidb_log::Field::int("dbID", db_id),
+                tidb_log::Field::int("tblID", tbl_id),
+                tidb_log::Field::int("from", old_value),
+                tidb_log::Field::int("to", required_base),
+                tidb_log::Field::bool("isUnsigned", is_unsigned),
             ],
         );
         self.base = required_base;
@@ -378,7 +371,7 @@ impl tidb_owner::Listener for OwnerListener {
             .clear();
         log_info(
             "leader change of autoid service, this node become owner",
-            vec![tidb_log::Field::new("addr", tidb_log::Value::Str(self.self_addr.clone()))],
+            vec![tidb_log::Field::string("addr", self.self_addr.clone())],
         );
     }
 
@@ -547,8 +540,8 @@ impl Service {
             log_info(
                 "Current service is not request keyspace leader.",
                 vec![
-                    tidb_log::Field::new("req-keyspace-id", tidb_log::Value::U64(u64::from(request_keyspace_id))),
-                    tidb_log::Field::new("service-keyspace-id", tidb_log::Value::U64(u64::from(self.keyspace_id))),
+                    tidb_log::Field::uint("req-keyspace-id", request_keyspace_id),
+                    tidb_log::Field::uint("service-keyspace-id", self.keyspace_id),
                 ],
             );
             return Err("not leader".to_owned());

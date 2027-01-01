@@ -80,14 +80,6 @@ fn auto_analyze(domain: &Arc<Domain>, sctx: &dyn AutoAnalyzeSessionContext, tabl
     .auto_analyze(sctx, 2, false, table_id, sql, &params)
 }
 
-/// Go `h.AutoAnalyze().HandleAutoAnalyze()`: one tick, to the end of the
-/// analysis it starts.
-fn handle_auto_analyze(domain: &Arc<Domain>) {
-    let refresher = domain.auto_analyze_refresher(Duration::ZERO);
-    domain.handle_auto_analyze_tick(true, Duration::ZERO);
-    refresher.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wait_auto_analyze_finished_for_test();
-}
-
 /// Go `TestAutoAnalyzeThroughDXF`. (Its placement part is
 /// `tidb-dxf-autoanalyze`'s own test.)
 #[test]
@@ -129,13 +121,13 @@ fn test_auto_analyze_through_dxf() {
     // The statement can run on another node, which does not update the cache of the stats
     // owner. The test has one node, so it drops the cache after the subtask to get that state.
     {
-        let stats = Arc::clone(&domain.stats);
-        let clear: Arc<tidb_dxf_taskexecutor::AfterRunSubtask> = Arc::new(move |_, _, _| stats.store(Default::default()));
+        let stats = Arc::clone(domain.stats_handle().cache());
+        let clear: Arc<tidb_dxf_taskexecutor::AfterRunSubtask> = Arc::new(move |_, _, _| stats.clear());
         let _cleared = tidb_failpoint::enable_call_ref_for_test(
             "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterRunSubtask",
             clear,
         );
-        handle_auto_analyze(domain);
+        domain.handle_auto_analyze(Duration::ZERO);
     }
 
     // The statement went through DXF and succeeded there, as a non-preemptible task with one slot and
@@ -329,7 +321,7 @@ fn test_kill_dispatched_auto_analyze() {
     // The statement blocks until it is killed.
     let _slow = tidb_failpoint::enable_for_test(SLOW_ANALYZE, "return");
     let ticking = Arc::clone(domain);
-    let done = std::thread::spawn(move || handle_auto_analyze(&ticking));
+    let done = std::thread::spawn(move || ticking.handle_auto_analyze(Duration::ZERO));
     let waiting_id = wait_for_statement(domain, &waiting);
     // The task has one slot, which does not limit the statement: it analyzes both partitions at once,
     // as tidb_auto_build_stats_concurrency allows.
@@ -415,7 +407,7 @@ fn a_shutdown_stops_the_auto_analyze() {
     let _min_count = NoMinCount::set();
     let _slow = tidb_failpoint::enable_for_test(SLOW_ANALYZE, "return");
     let ticking = Arc::clone(domain);
-    let done = std::thread::spawn(move || handle_auto_analyze(&ticking));
+    let done = std::thread::spawn(move || ticking.handle_auto_analyze(Duration::ZERO));
     let processes = domain.processes();
     const JOBS: &str = "select state from mysql.analyze_jobs where table_name = 't'";
     tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut tk, JOBS)) == [["running"]], SOON, Duration::from_millis(20), "the statement runs");
@@ -429,7 +421,7 @@ fn a_shutdown_stops_the_auto_analyze() {
     tidb_goruntime::testify::eventuallyf(|| displayed(rows(&mut tk, JOBS)) == [["failed"]], SOON, Duration::from_millis(20), "the job failed");
     assert!(processes.get_sys_process_list().is_empty());
     // The table is still to analyze, but no tick starts that.
-    handle_auto_analyze(domain);
+    domain.handle_auto_analyze(Duration::ZERO);
     assert_eq!(displayed(rows(&mut tk, JOBS)), [["failed"]]);
     rows(&mut tk, "set global tidb_enable_dist_task_auto_analyze = on");
 }

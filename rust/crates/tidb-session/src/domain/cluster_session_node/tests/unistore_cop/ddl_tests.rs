@@ -722,11 +722,10 @@ fn ddl_after_loaded_statistics_matches_go() {
         .read().id;
     assert!(stack
         .factory
-        .stats()
-        .load()
-        .get(&table_id)
-        .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
-        .is_some_and(|stats| !stats.hist_coll.pseudo));
+        .stats_handle()
+        .cache()
+        .with_loaded_table(table_id, |stats| !stats.hist_coll.pseudo)
+        .unwrap_or_default());
 
     let values = (0..1000)
         .map(|value| format!("({value},{})", value + 1))
@@ -739,11 +738,10 @@ fn ddl_after_loaded_statistics_matches_go() {
     rows(&mut session, "ANALYZE TABLE stats_ddl_after_load");
     assert!(stack
         .factory
-        .stats()
-        .load()
-        .get(&table_id)
-        .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
-        .is_some_and(|stats| !stats.hist_coll.pseudo));
+        .stats_handle()
+        .cache()
+        .with_loaded_table(table_id, |stats| !stats.hist_coll.pseudo)
+        .unwrap_or_default());
 
     // Go keeps Domain.StatsHandle independently of an InfoSchema refresh.
     // Demand must still reload evicted payloads after a stats-only refresh
@@ -757,16 +755,16 @@ fn ddl_after_loaded_statistics_matches_go() {
             .table_statistics_in(&peer_catalog.stats_handle(), table_id)
             .unwrap()
             .column_load_needed(1, true).1);
-        let mut snapshot = (*stack.factory.stats().load()).clone();
-        let table = snapshot.get(&table_id).unwrap().loaded().unwrap();
-        let table = table.copy_as(tidb_stats::CopyIntent::AllDataWritable);
+        let stats = stack.factory.stats_handle().cache();
+        // The key's queued admission would reject the write below.
+        stats.wait_for_async_updates();
+        let table = stats.get(table_id).unwrap().copy_as(tidb_stats::CopyIntent::AllDataWritable);
         table.hist_coll.update_columns(|column| column.drop_unnecessary_data());
         table.hist_coll.update_indices(|index| index.evict_all_stats());
-        snapshot.insert(
-            table_id,
-            tidb_stats_handle_syncload::stats_watch::TableStatsState::Loaded(Arc::new(table)),
-        );
-        stack.factory.stats().store_after_analyze(snapshot);
+        stats.update_stats_cache(tidb_stats_handle_cache::CacheUpdate {
+            updated: vec![Arc::new(table)],
+            ..Default::default()
+        });
         assert!(peer_catalog
             .lock()
             .unwrap()
@@ -782,8 +780,7 @@ fn ddl_after_loaded_statistics_matches_go() {
             tidb_stats_handle_metrics::READ_STATS_HISTOGRAM.get_sample_count() > read_count,
             "successful storage loads must record read latency"
         );
-        let snapshot = stack.factory.stats().load();
-        let table = snapshot.get(&table_id).unwrap().loaded().unwrap();
+        let table = stats.get(table_id).unwrap();
         assert!(
             table
                 .hist_coll
@@ -6379,7 +6376,7 @@ fn column_usage_dump_throttles_last_used_at_as_go() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(208)).unwrap();
     rows(&mut session, "set time_zone = '+00:00'");
-    let pool = stack.factory.advanced_sys_session_pool();
+    let pool = Arc::clone(stack.factory.stats_handle().pool());
     let dump = |used_at: &str| {
         let used_at: std::time::SystemTime = chrono::DateTime::parse_from_rfc3339(used_at)
             .expect("the instant parses")
@@ -6390,17 +6387,8 @@ fn column_usage_dump_throttles_last_used_at_as_go() {
             is_index: false,
             is_sync_load_failed: false,
         };
-        tidb_stats_handle_util::call_with_sctx(
-            pool.as_ref(),
-            |sctx| {
-                tidb_stats_handle_usage::session_stats_collect::dump_col_stats_usage_batch(
-                    sctx,
-                    &[(item, used_at)],
-                )
-            },
-            &[],
-        )
-        .expect("the usage batch upserts");
+        tidb_stats_handle_usage::dump_col_stats_usage_entries(pool.as_ref(), vec![(item, used_at)], None)
+            .expect("the usage batch upserts");
     };
     let last_used = |session: &mut Session| {
         displayed(rows(
@@ -6473,7 +6461,7 @@ fn a_sync_load_reads_an_evicted_column_on_the_domains_sessions_as_go() {
         Datum::Int(id) => id,
         ref other => panic!("table id: {other:?}"),
     };
-    let stats = &stack.factory.stats;
+    let stats = stack.factory.stats_handle().cache();
     // Go `LFU.dropMemory`: the cache keeps an evicted copy.
     let evicted = Arc::new(
         stats
@@ -6482,7 +6470,7 @@ fn a_sync_load_reads_an_evicted_column_on_the_domains_sessions_as_go() {
             .copy_as(tidb_stats::CopyIntent::AllDataWritable),
     );
     evicted.hist_coll.drop_evicted();
-    stats.publish_analyzed_table(table_id, evicted);
+    stats.update_stats_cache(tidb_stats_handle_cache::CacheUpdate { updated: vec![evicted], ..Default::default() });
     let v_column = 2;
     assert!(stats.get(table_id).unwrap().column_load_needed(v_column, true).1);
 
@@ -6534,7 +6522,7 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
         Datum::Int(id) => id,
         ref other => panic!("table id: {other:?}"),
     };
-    let stats = &stack.factory.stats;
+    let stats = stack.factory.stats_handle().cache();
     let c_column = 3;
     let item = tidb_model::StatsLoadItem {
         table_item_id: tidb_model::TableItemID { table_id, id: c_column, is_index: false, is_sync_load_failed: false },
@@ -6553,7 +6541,7 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
     ] {
         let evicted = Arc::new(stats.get(table_id).unwrap().copy_as(tidb_stats::CopyIntent::AllDataWritable));
         evicted.hist_coll.drop_evicted();
-        stats.publish_analyzed_table(table_id, evicted);
+        stats.update_stats_cache(tidb_stats_handle_cache::CacheUpdate { updated: vec![evicted], ..Default::default() });
         assert!(stats.get(table_id).unwrap().column_load_needed(c_column, true).1);
         {
             let _guard = tidb_failpoint::enable_for_test(path, terms);
@@ -7216,7 +7204,7 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
         Datum::Int(id) => id,
         ref other => panic!("table id: {other:?}"),
     };
-    let stats = &stack.factory.stats;
+    let stats = stack.factory.stats_handle().cache();
     let evict = || {
         // The cache admits a new key in the background and turns away a
         // second write of a key it has not admitted yet: ANALYZE's (or the
@@ -7224,7 +7212,7 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
         stats.wait_for_async_updates();
         let evicted = Arc::new(stats.get(table_id).unwrap().copy_as(tidb_stats::CopyIntent::AllDataWritable));
         evicted.hist_coll.drop_evicted();
-        stats.publish_analyzed_table(table_id, evicted);
+        stats.update_stats_cache(tidb_stats_handle_cache::CacheUpdate { updated: vec![evicted], ..Default::default() });
         stats.wait_for_async_updates();
         assert!(stats.get(table_id).unwrap().column_load_needed(3, true).1);
     };

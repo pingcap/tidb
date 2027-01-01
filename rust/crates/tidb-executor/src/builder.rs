@@ -955,20 +955,9 @@ impl<'a> ExecutorBuilder<'a> {
                     "a metrics_schema scan without its MetricTableExtractor",
                 ));
             };
-            let sysvar_int = |name: &str, default: i64| {
-                tidb_exprctx::Columns::sysvar(ctx, None, name)
-                    .and_then(|value| value.sql_string().ok())
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(default)
-            };
-            let metric_schema_step = sysvar_int(
-                tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_STEP,
-                tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP,
-            );
-            let metric_schema_range_duration = sysvar_int(
-                tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_RANGE_DURATION,
-                tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION,
-            );
+            let vars = ctx.stmt_vars();
+            let (metric_schema_step, metric_schema_range_duration) =
+                (vars.metric_schema_step, vars.metric_schema_range_duration);
             let table = scan.table.read().name.original().to_lowercase();
             let columns: Vec<String> = scan.columns.iter().map(|column| column.name.to_lowercase()).collect();
             let meta = meta(ctx, plan, plan_schema(plan)?);
@@ -1839,7 +1828,7 @@ impl<'a> ExecutorBuilder<'a> {
         // then let the index-partial sources overtake the table ones while
         // keeping their relative order inside each wave.
         let mut built: Vec<(bool, i64, Box<dyn PartialHandleSource>)> = Vec::new();
-        let client = crate::cop_client(crate::statement_store_ref(ctx))?;
+        let client = crate::cop_client(crate::statement_store_ref(ctx).get_client())?;
         let table_info = table.read_meta();
         // Go `v.HandleCols`.
         let handle_cols = reader

@@ -85,6 +85,17 @@ impl SessionExtendedInfoSchema {
         })
     }
 
+    /// Go `SnapshotTableInfoGetter.ParentTableID`: the table that has the
+    /// partition `physical_id`; `None` for a table's own id.
+    #[must_use]
+    pub fn parent_table_id(&self, physical_id: i64) -> Option<i64> {
+        if let Some(v2) = self.v2() {
+            return v2.table_id_by_partition_id(physical_id);
+        }
+        let table_id = self.statistics_schema(physical_id)?.info.read().id;
+        (table_id != physical_id).then_some(table_id)
+    }
+
     /// Go `GetTblInfoForUsedStatsByPhysicalID`'s name: the table's name, then
     /// ` <partition>` for a partition id or ` global` for a partitioned
     /// table's own id, and `tableID <id>` when no table owns the id.

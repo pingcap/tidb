@@ -49,7 +49,7 @@ fn trigger_predicate_columns_collection(
     }
     stack
         .factory
-        .dump_col_stats_usage_to_kv()
+        .stats_handle().usage().dump_col_stats_usage_to_kv()
         .expect("predicate-column usage dump");
 }
 
@@ -87,7 +87,7 @@ fn byte_rows(rows: Vec<Vec<Datum>>) -> Vec<Vec<u8>> {
                 match datum {
                     Datum::Bytes(bytes) => out.extend_from_slice(&bytes),
                     Datum::String(text) => out.extend_from_slice(text.bytes()),
-                    Datum::Null => out.extend_from_slice(b"<nil>"),
+                    Datum::Null => out.extend_from_slice(b"NULL"),
                     other => out.extend_from_slice(displayed(vec![vec![other]])[0][0].as_bytes()),
                 }
             }
@@ -479,7 +479,7 @@ fn test_analyze_partition_verify() {
 fn analyzed_stats_versions_agree_with_the_table_stats() {
     use tidb_stats_handle_storage::read::analyzed_stats_versions;
     use tidb_stats_handle_storage::stats_read_writer::new_analyze_storage;
-    use tidb_stats_handle_types::stats_cache::PhysicalTableStatsGetter as _;
+    use tidb_stats_handle_types::stats_cache::{AnalyzeVersionChecker as _, PhysicalTableStatsGetter as _};
     let (stack, _users, mut session) = stack_and_session(2188);
     rows(
         &mut session,
@@ -493,8 +493,11 @@ fn analyzed_stats_versions_agree_with_the_table_stats() {
     let ids: Vec<i64> = std::iter::once(table.id).chain(partitions.iter().map(|definition| definition.id)).collect();
     let last = ids[2];
     let pool = stack.factory.advanced_sys_session_pool();
-    let stats_pool = tidb_domain_core::sys_session::StatsPool { session_pool: Some(&pool) };
-    let storage = new_analyze_storage(&stats_pool, Duration::ZERO);
+    let stats_handle = stack.factory.stats_handle();
+    let storage = new_analyze_storage(
+        Arc::clone(stats_handle.pool()),
+        Arc::clone(&stats_handle.analyze_handle().lease),
+    );
     let versions = |ids: &[i64]| {
         let mut versions = HashMap::new();
         tidb_stats_handle_util::call_with_sctx(
@@ -932,12 +935,7 @@ fn test_auto_analyze_aware_global_variable_change() {
         let _count = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", "return(3)");
         let _modify =
             tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount", "return(0)");
-        let refresher = stack.factory.auto_analyze_refresher(Duration::ZERO);
-        stack.factory.handle_auto_analyze_tick(true, Duration::ZERO);
-        refresher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wait_auto_analyze_finished_for_test();
+        assert!(stack.factory.handle_auto_analyze(Duration::ZERO));
         // Check the count / modify_count changes during the analyze are not lost.
         assert_eq!(displayed(rows(&mut tk, &meta)), [["6", "3"]]);
         // Check the histogram is correct for the snapshot analyze.
@@ -975,18 +973,8 @@ fn test_auto_analyze_handles_empty_existence_map_in_cache() {
         assert!(existence.is_empty(), "{name}");
     }
     let original_min_cnt = tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
-    let refresher = stack.factory.auto_analyze_refresher(Duration::ZERO);
-    stack.factory.handle_auto_analyze_tick(true, Duration::ZERO);
-    refresher
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .wait_auto_analyze_finished_for_test();
+    assert!(stack.factory.handle_auto_analyze(Duration::ZERO));
     tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, std::sync::atomic::Ordering::SeqCst);
-    // Go `require.True(t, h.AutoAnalyze().HandleAutoAnalyze())`: one table ran.
-    assert_eq!(
-        displayed(rows(&mut tk, "select count(*) > 0 from mysql.analyze_jobs where state = 'finished'")),
-        [["1"]]
-    );
 }
 
 /// Go `pkg/executor/analyze_test.go` `TestAnalyzeBuildsRequest`: the
@@ -1092,7 +1080,7 @@ fn test_cleanup_predicate_columns() {
     rows(&mut session, "insert into t values (1, 1), (2, 2), (3, 3)");
     rows(&mut session, "select * from t where a > 1");
     rows(&mut session, "select * from t where b > 1");
-    stack.factory.dump_col_stats_usage_to_kv().expect("predicate-column usage dump");
+    stack.factory.stats_handle().usage().dump_col_stats_usage_to_kv().expect("predicate-column usage dump");
     assert_eq!(rows(&mut session, "select * from mysql.column_stats_usage").len(), 2);
     rows(&mut session, "alter table t drop column b");
     let table_info = || {
@@ -1106,13 +1094,13 @@ fn test_cleanup_predicate_columns() {
             .read()
             .clone_like_go()
     };
-    let service = crate::domain::cluster_session_node::statistics::analyze_handle(session.node().domain()).plan;
+    let service = stack.factory.stats_handle().analyze_handle();
     let stale = table_info();
     let columns = service.get_predicate_columns(&stale).expect("predicate columns");
     assert_eq!(columns.len(), 1);
     rows(&mut session, "alter table t add column c int");
     rows(&mut session, "select * from t where c > 1");
-    stack.factory.dump_col_stats_usage_to_kv().expect("predicate-column usage dump");
+    stack.factory.stats_handle().usage().dump_col_stats_usage_to_kv().expect("predicate-column usage dump");
     let first = stale.columns.iter_deref().next().expect("column a").read().id;
     assert_eq!(service.get_predicate_columns(&stale).expect("predicate columns"), [first]);
     assert_eq!(
@@ -1410,4 +1398,168 @@ fn test_analyze_with_default_resets_partition_options() {
     rows(&mut tk, "set @@session.tidb_partition_prune_mode = 'static'");
     rows(&mut tk, "analyze table t partition p0");
     assert!(p0_buckets(&mut tk) > 3);
+}
+
+/// Go `checkAnalyzeStatus`.
+fn check_analyze_status(tk: &mut Session, job_info: &str, status: &str, fail_reason: &str, comment: &str) {
+    let query = "show analyze status where table_schema = 'test' and table_name = 't' and partition_name = ''";
+    let jobs = displayed(rows(tk, query));
+    assert_eq!(jobs.len(), 1, "{comment}");
+    assert_eq!([&jobs[0][3], &jobs[0][7], &jobs[0][8]], [job_info, status, fail_reason], "{comment}");
+}
+
+/// The shared body of Go `testKillAutoAnalyze` and
+/// `TestKillAutoAnalyzeIndex`: `change` makes the analyzed table need another
+/// analyze, whose job is `job_info`, and the analyze is killed while its job
+/// is pending, runs or has finished.
+fn kill_auto_analyze(connection: u64, change: &[&str], job_info: &str) {
+    let (mut stack, _users, mut tk) = stack_and_session(connection);
+    start_dist_task_loop(&mut stack);
+    let original_min_cnt = tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    rows(&mut tk, "set @@tidb_analyze_version = 2");
+    rows(&mut tk, "create table t (a int, b int)");
+    drain_stats_ddl_events(&stack.factory, &mut tk);
+    rows(&mut tk, "insert into t values (1,2), (3,4)");
+    trigger_predicate_columns_collection(&stack, &mut tk, "t", &["a", "b"]);
+    rows(&mut tk, "flush stats_delta *.*");
+    rows(&mut tk, "analyze table t");
+    for statement in change {
+        rows(&mut tk, statement);
+    }
+    drain_stats_ddl_events(&stack.factory, &mut tk);
+    tk.update_stats_cache().expect("statsHandle.Update");
+    let tid = table_id_of(&mut tk, "t");
+    let version = |tk: &mut Session| tk.stats_table_for_test(tid).expect("the table is in the stats cache").version;
+    let last_version = version(&mut tk);
+    rows(&mut tk, "set global tidb_auto_analyze_start_time='00:00 +0000'");
+    rows(&mut tk, "set global tidb_auto_analyze_end_time='23:59 +0000'");
+    // kill auto analyze when it is pending/running/finished
+    for (status, failpoint) in [
+        ("pending", "mockKillPendingAnalyzeJob"),
+        ("running", "mockKillRunningV2AnalyzeJob"),
+        ("finished", "mockKillFinishedAnalyzeJob"),
+    ] {
+        let comment = format!("kill {status} analyze job");
+        rows(&mut tk, "delete from mysql.analyze_jobs");
+        let _kill = tidb_failpoint::enable_for_test(&format!("github.com/pingcap/tidb/pkg/executor/{failpoint}"), "return");
+        let _slow =
+            (status != "finished").then(|| tidb_failpoint::enable_for_test(MOCK_SLOW_ANALYZE, "return"));
+        assert!(stack.factory.handle_auto_analyze(Duration::ZERO), "{comment}");
+        tk.update_stats_cache().expect("statsHandle.Update");
+        let current_version = version(&mut tk);
+        if status == "finished" {
+            // If we kill a finished job, after kill command the status is still finished and the table stats are updated.
+            check_analyze_status(&mut tk, job_info, "finished", "NULL", &comment);
+            assert!(current_version > last_version, "{comment}");
+        } else {
+            // The start_time may or may not be recorded before the job is killed.
+            check_analyze_status(
+                &mut tk,
+                job_info,
+                "failed",
+                "[executor:1317]Query execution was interrupted",
+                &comment,
+            );
+            assert_eq!(current_version, last_version, "{comment}");
+        }
+    }
+    tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Go `TestKillAutoAnalyze`.
+#[test]
+fn test_kill_auto_analyze() {
+    kill_auto_analyze(
+        2306,
+        &["insert into t values (5,6), (7,8), (9, 10)", "flush stats_delta *.*"],
+        "auto analyze table all columns with 256 buckets, 100 topn, 1 samplerate",
+    );
+}
+
+/// Go `TestKillAutoAnalyzeIndex`.
+#[test]
+fn test_kill_auto_analyze_index() {
+    kill_auto_analyze(
+        2307,
+        &["alter table t add index idx(b)"],
+        // V2 analyze collects full stats even when only indexes are specified.
+        "auto analyze table all indexes, all columns with 256 buckets, 100 topn, 1 samplerate",
+    );
+}
+
+/// Go `collectStatsDeltaFlushObjectsForAnalyze` flushes the whole table --
+/// itself and every partition -- before the analyze of one partition, which
+/// keeps them flushed even when it fails.
+#[test]
+fn analyzing_a_partition_flushes_the_whole_table_first() {
+    let (stack, _users, mut tk) = stack_and_session(2308);
+    rows(
+        &mut tk,
+        "create table t (a int) partition by range (a) \
+         (partition p0 values less than (10), partition p1 values less than (20))",
+    );
+    drain_stats_ddl_events(&stack.factory, &mut tk);
+    rows(&mut tk, "insert into t values (1), (2), (11)");
+    let snapshot_ts = tk.node_conn().node.fresh_timestamp_for_test().expect("a timestamp");
+    let stmt = tidb_parser::parse("analyze table t partition p0").expect("the statement parses");
+    let conn = tk.node_conn();
+    let compiled = conn.session.compile_statement(&stmt).expect("the statement plans");
+    let Some(tidb_planner::common_plans::Plan::Analyze(plan)) = compiled.as_ref().and_then(|compiled| compiled.plan())
+    else {
+        panic!("the statement plans an Analyze")
+    };
+    let sctx = conn.session.analyze_session(snapshot_ts);
+    conn.session.routed_statement_memory().sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+    tidb_executor::analyze::exec::AnalyzeExec::run_analyze_statements(&mut *conn.session, plan, None, &sctx)
+        .expect_err("the analyze is killed");
+    conn.session.routed_statement_memory().sql_killer().reset();
+    drop(conn);
+    let ids = [vec![table_id_of(&mut tk, "t")], partition_ids(&mut tk, "t")].concat();
+    for (id, count) in ids.into_iter().zip(["3", "2", "1"]) {
+        assert_eq!(
+            displayed(rows(&mut tk, &format!("select count, modify_count from mysql.stats_meta where table_id = {id}"))),
+            [[count, count]]
+        );
+    }
+}
+
+/// Go `TestKillAnalyzeBeforeResultIsConsumed` kills an analyze whose worker has
+/// already sent its result, before the result handler reads it. The handler
+/// stops on the kill without reading, and the job must still end as failed
+/// instead of running.
+#[test]
+fn test_kill_analyze_before_result_is_consumed() {
+    let (stack, _users, mut tk) = stack_and_session(2309);
+    rows(&mut tk, "create table t_kill_unconsumed (a int, b int)");
+    rows(&mut tk, "insert into t_kill_unconsumed values (1,2), (3,4)");
+
+    let paused = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic",
+        "pause",
+    );
+    let (sent, result_sent) = tidb_goruntime::chan::bounded(1);
+    let _sent = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/executor/analyzeResultSent",
+        move |_| {
+            let _ = sent.try_send(());
+        },
+    );
+    let mut tk_analyze = stack.factory.open_session(session_context(2310)).expect("session opens");
+    rows(&mut tk_analyze, "use test");
+    let killer = Arc::clone(tk_analyze.session_memory.sql_killer());
+    let done = std::thread::spawn(move || {
+        tk_analyze.node_conn().execute_write("analyze table t_kill_unconsumed").map(drop)
+    });
+
+    // Kill once the worker's result is buffered and the handler is still paused.
+    result_sent.recv_timeout(Duration::from_secs(10)).expect("analyze worker did not send its result");
+    killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+    drop(paused);
+
+    let error = done.join().unwrap().expect_err("the analyze was killed");
+    assert!(error.message.contains("Query execution was interrupted"), "{error:?}");
+    assert_eq!(
+        displayed(rows(&mut tk, "select state, fail_reason from mysql.analyze_jobs where table_name = 't_kill_unconsumed'")),
+        [["failed", "[executor:1317]Query execution was interrupted"]]
+    );
 }

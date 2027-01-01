@@ -155,7 +155,7 @@ fn finish_stats_handler(
         tidb_stats_handle_logutil::stats_err_verbose_sample_logger().warn(
             "Failed to handle DDL event",
             &[
-                tidb_log::Field::new("event", tidb_log::Value::Str(event.to_string())),
+                tidb_log::Field::string("event", event.to_string()),
                 tidb_logutil::zap_error(error),
             ],
         );

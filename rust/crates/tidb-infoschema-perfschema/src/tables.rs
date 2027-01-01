@@ -95,14 +95,14 @@ pub trait PerfSchemaContext {
 /// Go `logTiDBProfileRequest`.
 fn log_tidb_profile_request(sctx: &dyn PerfSchemaContext, table_name: &str) {
     let mut fields = vec![
-        tidb_log::Field::new("table", tidb_log::Value::Str(format!("performance_schema.{table_name}"))),
-        tidb_log::Field::new("conn", tidb_log::Value::U64(sctx.connection_id())),
+        tidb_log::Field::string("table", format!("performance_schema.{table_name}")),
+        tidb_log::Field::uint("conn", sctx.connection_id()),
     ];
     if let Some(user) = sctx.login_string() {
-        fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(user)));
+        fields.push(tidb_log::Field::string("user", user));
     }
     if let Some(client_ip) = sctx.client_ip() {
-        fields.push(tidb_log::Field::new("client-ip", tidb_log::Value::Str(client_ip)));
+        fields.push(tidb_log::Field::string("client-ip", client_ip));
     }
     tidb_logutil::bg_logger().info("profiling request received", &fields);
 }

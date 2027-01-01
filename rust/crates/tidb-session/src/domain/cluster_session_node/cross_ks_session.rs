@@ -23,9 +23,6 @@ pub struct CrossKsSessionResources {
     /// Go `Domain.GetKSGlobalVarAccessor`: the target keyspace's global
     /// variables.
     pub global_vars: Arc<tidb_domain_crossks::GlobalVarCache<dyn tidb_dxf_storage::SessionContext>>,
-    /// The analyzer of the target store's tables with a statistics lease.
-    pub new_analyzer:
-        Box<dyn Fn(std::time::Duration) -> Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> + Send + Sync>,
 }
 
 /// Go `getCrossKSSessionFactory`'s `createCrossKSSession`: target sessions do
@@ -82,15 +79,12 @@ pub(crate) fn create_cross_ks_session_over(
             loaded.schema_meta_version(),
             loaded.skipped_tables().to_vec(),
         ),
-        commit_hooks: std::sync::Arc::new({
-            let shared = Arc::new(super::NodeCommitShared {
-                schema_validator: Some(validator.clone()),
-                schema_pins: target.schema_pins.clone(),
-                connection_id,
-                catalog: std::sync::OnceLock::new(),
-                pin_slot: std::sync::OnceLock::new(),
-            });
-            move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
+        commit_hooks: Arc::new(crate::txn_manager::NodeCommitShared {
+            schema_validator: Some(validator.clone()),
+            schema_pins: target.schema_pins.clone(),
+            connection_id,
+            catalog: std::sync::OnceLock::new(),
+            pin_slot: std::sync::OnceLock::new(),
         }),
         connection_id,
         parked_local_infile: None,

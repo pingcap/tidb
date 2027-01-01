@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::query_transport::{QueryOperation, QueryTransport};
+use crate::cop_client::CopClient;
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 use tidb_kv::CancelHandle;
@@ -53,7 +53,7 @@ use tidb_kv::lock::SnapshotLockSet;
 use super::cop_request::{adjust_closest_replica_read, build_cop_iterator_request, validate_request};
 use super::cop_iterator::DeliverError;
 use super::cop_worker::{build_cop_tasks, BuildCopTaskOpt, CopResponse};
-use super::{CopRuntimeConfig, ReadEngineGeneration};
+use super::ReadEngineGeneration;
 
 /// Why a read stopped, as the statement reports it.
 #[derive(Debug)]
@@ -169,28 +169,10 @@ pub(super) fn region_topology(region: &tikv_client::RegionWithLeader) -> RegionT
     }
 }
 
-/// Go `copr.CopClient` over the node's client-rust store.
-pub struct NativeCopTransport<S: ?Sized> {
-    store: Arc<S>,
-    config: CopRuntimeConfig,
-    event_callback: Option<tidb_trxevents::EventCallback>,
-}
-
-impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
-    /// A transport over `store` with `config`'s cache and paging
-    /// policy.
-    #[must_use]
-    pub fn new(store: Arc<S>, config: CopRuntimeConfig) -> Self {
-        Self {
-            store,
-            config,
-            event_callback: None,
-        }
-    }
-
+impl<S: NativeCopStore + ?Sized> CopClient<S> {
     /// Go `CopClient.BuildCopIterator`: the read's tasks and what its workers
     /// share. The inner error is the read's own, which its response reports.
-    pub(super) fn build_cop_iterator(
+    pub(crate) fn build_cop_iterator(
         &self,
         request: &TransportRequest,
         mut metadata: tidb_kv::KvRequestMetadata,
@@ -281,7 +263,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
             store: Arc::clone(&self.store),
             cluster_id: self.store.cluster_id(),
             trace_parent,
-            event_callback: self.event_callback.clone(),
+            event_callback: request.event_callback(),
             cancellation,
             call,
             rpc_interceptor: request.rpc_interceptor(),
@@ -306,45 +288,6 @@ impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
             unconsumed_stats: Default::default(),
         });
         Ok(Ok(NativeCopResponse::new(shared, tasks.into())))
-    }
-}
-
-impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
-    type Response = super::CopIterator<NativeCopResponse<S>>;
-
-    fn set_event_callback(&mut self, callback: Option<tidb_trxevents::EventCallback>) {
-        self.event_callback = callback;
-    }
-
-    fn send(
-        &mut self,
-        request: &TransportRequest,
-        operation: QueryOperation,
-    ) -> Result<Option<Self::Response>, String> {
-        let metadata = request.metadata_for_send().map_err(|e| format!("{e:?}"))?;
-        let supported = match operation {
-            QueryOperation::Select | QueryOperation::SelectWithRuntimeStats => {
-                metadata.request_type == tidb_kv::RequestType::Dag
-            }
-            QueryOperation::Analyze => metadata.request_type == tidb_kv::RequestType::Analyze,
-            QueryOperation::Checksum => metadata.request_type == tidb_kv::RequestType::Checksum,
-        };
-        if !supported {
-            return Err(format!(
-                "unsupported coprocessor operation {:?}",
-                operation
-            ));
-        }
-        let source = match self.build_cop_iterator(request, metadata.clone())? {
-            Ok(source) => source,
-            Err(error) => return Ok(Some(super::CopIterator::failed(error.into()))),
-        };
-        Ok(Some(super::CopIterator::new(
-            source,
-            Some(super::cop_iterator::start_concurrent::<NativeCopResponse<S>>),
-            request.cop_lite_worker(),
-            request.session_mem_tracker(),
-        )))
     }
 }
 
@@ -589,7 +532,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         if signal != 0 {
             tidb_logutil::bg_logger().info(
                 "a killed signal is received in copIteratorWorker",
-                &[super::log_fields::uint("signal", u64::from(signal))],
+                &[tidb_log::Field::uint("signal", u64::from(signal))],
             );
             return Err(killed_error(signal));
         }

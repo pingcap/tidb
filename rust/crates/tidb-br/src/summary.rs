@@ -254,27 +254,18 @@ impl LogCollector for LogCollectorImpl {
         let mut state = self.state.lock().expect("summary collector");
 
         let mut log_fields = Vec::with_capacity(state.durations.len() + state.ints.len() + 3);
-        log_fields.push(Field::new(
-            "total-ranges",
-            Value::I64(state.failure_unit_count + state.success_unit_count),
-        ));
-        log_fields.push(Field::new(
-            "ranges-succeed",
-            Value::I64(state.success_unit_count),
-        ));
-        log_fields.push(Field::new(
-            "ranges-failed",
-            Value::I64(state.failure_unit_count),
-        ));
+        log_fields.push(Field::int("total-ranges", state.failure_unit_count + state.success_unit_count));
+        log_fields.push(Field::int("ranges-succeed", state.success_unit_count));
+        log_fields.push(Field::int("ranges-failed", state.failure_unit_count));
 
         for (key, value) in &state.durations {
             log_fields.push(Field::duration(log_key_for(key), *value));
         }
         for (key, value) in &state.ints {
-            log_fields.push(Field::new(log_key_for(key), Value::I64(*value)));
+            log_fields.push(Field::int(log_key_for(key), *value));
         }
         for (key, value) in &state.uints {
-            log_fields.push(Field::new(log_key_for(key), Value::U64(*value)));
+            log_fields.push(Field::uint(log_key_for(key), *value));
         }
 
         let failed = !state.failure_reasons.is_empty() || !state.success_status;
@@ -284,7 +275,7 @@ impl LogCollector for LogCollectorImpl {
                 match reason {
                     FailureReason::Canceled => canceled_units += 1,
                     FailureReason::Error(message) => {
-                        log_fields.push(Field::new("unit-name", Value::Str(unit_name.clone())));
+                        log_fields.push(Field::string("unit-name", unit_name.clone()));
                         log_fields.push(Field::new(
                             "error",
                             Value::Error {
@@ -298,7 +289,7 @@ impl LogCollector for LogCollectorImpl {
             // Only the total number of canceled units is printed.
             tidb_log::info(
                 "units canceled",
-                &[Field::new("cancel-unit", Value::I64(canceled_units))],
+                &[Field::int("cancel-unit", canceled_units)],
             );
             (self.log)(&format!("{name} failed summary"), &log_fields);
         } else {
@@ -313,20 +304,17 @@ impl LogCollector for LogCollectorImpl {
             for (data_name, data) in &state.success_data {
                 let data_float = *data as f64;
                 if data_name == TOTAL_BYTES {
-                    log_fields.push(Field::new(
-                        "total-kv-size",
-                        Value::Str(tidb_config_configtypes::human_size(data_float)),
-                    ));
-                    log_fields.push(Field::new(
+                    log_fields.push(Field::string("total-kv-size", tidb_config_configtypes::human_size(data_float)));
+                    log_fields.push(Field::string(
                         "average-speed",
-                        Value::Str(format!("{}/s", tidb_config_configtypes::human_size(data_float / total_seconds))),
+                        format!("{}/s", tidb_config_configtypes::human_size(data_float / total_seconds)),
                     ));
                     continue;
                 }
                 if data_name == SKIPPED_BYTES_BY_CHECKPOINT {
-                    log_fields.push(Field::new(
+                    log_fields.push(Field::string(
                         "skipped-kv-size-by-checkpoint",
-                        Value::Str(tidb_config_configtypes::human_size(data_float)),
+                        tidb_config_configtypes::human_size(data_float),
                     ));
                     continue;
                 }
@@ -338,16 +326,16 @@ impl LogCollector for LogCollectorImpl {
                         "Nothing to restore"
                     };
                     if unit_total == 0 && !success_status {
-                        log_fields.push(Field::new("Result", Value::Str(verb.to_owned())));
+                        log_fields.push(Field::string("Result", verb));
                     } else {
-                        log_fields.push(Field::new(
+                        log_fields.push(Field::string(
                             log_key_for(data_name),
-                            Value::Str(tidb_config_configtypes::human_size(data_float)),
+                            tidb_config_configtypes::human_size(data_float),
                         ));
                     }
                     continue;
                 }
-                log_fields.push(Field::new(log_key_for(data_name), Value::U64(*data)));
+                log_fields.push(Field::uint(log_key_for(data_name), *data));
             }
 
             (self.log)(&format!("{name} success summary"), &log_fields);
@@ -711,7 +699,7 @@ mod tests {
             "{after:?} should be ~30s past {before:?}"
         );
 
-        col.log("hello", &[Field::new("k", Value::I64(1))]);
+        col.log("hello", &[Field::int("k", 1)]);
         assert_eq!(recorder.messages(), vec!["hello".to_owned()]);
     }
 

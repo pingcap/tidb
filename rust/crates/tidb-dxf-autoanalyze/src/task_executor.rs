@@ -131,7 +131,7 @@ impl StepExecutor for StepExecutorImpl {
             Field::string("taskKeyspace", &self.keyspace),
             Field::string("sql", &meta.sql),
             Field::new("params", Value::Array(meta.params.iter().cloned().map(Value::Str).collect())),
-            Field::new("crossKeyspace", Value::Bool(cross_keyspace)),
+            Field::bool("crossKeyspace", cross_keyspace),
             Field::duration("cost", start.elapsed()),
         ];
         fields.extend(result.as_ref().err().map(tidb_logutil::zap_error));

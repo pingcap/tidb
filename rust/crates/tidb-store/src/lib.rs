@@ -23,7 +23,7 @@ use tidb_jemalloc as _;
 use std::time::Duration;
 
 use tidb_kv::driver::tikv_store::{cluster_security, TikvStore};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use tidb_util::misc::{run_with_retry_context, RETRY_INTERVAL};
 
@@ -94,7 +94,7 @@ fn new_store_with_retry<S>(
     max_retries: usize,
     open: impl Fn() -> Result<S, String>,
 ) -> Result<S, String> {
-    let path = || Field::new("path", Value::Str(path.to_owned()));
+    let path = || Field::string("path", path);
     let sam_logger = tidb_logutil::sample_logger_factory(Duration::from_secs(30), 1, vec![path()])();
     let mut store = None;
     let result = run_with_retry_context(ctx, max_retries, RETRY_INTERVAL, || {
@@ -105,7 +105,7 @@ fn new_store_with_retry<S>(
                 (false, Ok(()))
             }
             Err(error) => {
-                sam_logger.info("open store failed, retrying", &[Field::new("error", Value::Str(error.clone()))]);
+                sam_logger.info("open store failed, retrying", &[Field::string("error", error.clone())]);
                 (is_new_store_retryable_error(&error), Err(error))
             }
         }
@@ -113,7 +113,7 @@ fn new_store_with_retry<S>(
     match &result {
         Ok(()) => tidb_logutil::bg_logger().info("new store with retry success", &[]),
         Err(error) => tidb_logutil::bg_logger()
-            .warn("new store with retry failed", &[Field::new("error", Value::Str(error.clone()))]),
+            .warn("new store with retry failed", &[Field::string("error", error.clone())]),
     }
     result.map(|()| store.expect("an open that succeeded left its store"))
 }

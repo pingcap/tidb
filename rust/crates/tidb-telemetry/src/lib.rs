@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_datatype::Datum;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 mod data;
 mod data_feature_usage;
@@ -118,7 +118,7 @@ pub fn report_usage_data(ctx: &mut dyn Session) -> Result<(), String> {
     let data = data::generate_telemetry_data(ctx);
     data::post_report_telemetry_data();
     let raw_json = serde_json::to_string(&data).map_err(|error| error.to_string())?;
-    logger().info("", &[Field::new("telemetry data", Value::Str(raw_json))]);
+    logger().info("", &[Field::string("telemetry data", raw_json)]);
     Ok(())
 }
 
@@ -133,7 +133,7 @@ pub fn initial_run(ctx: &mut dyn Session) -> Result<(), String> {
         "Telemetry configuration",
         &[
             Field::duration("report_interval", REPORT_INTERVAL),
-            Field::new("enabled", Value::Bool(enabled)),
+            Field::bool("enabled", enabled),
         ],
     );
     report_usage_data(ctx)
@@ -142,10 +142,7 @@ pub fn initial_run(ctx: &mut dyn Session) -> Result<(), String> {
 /// Go `Logger`: the background logger with category `telemetry`.
 #[must_use]
 pub fn logger() -> tidb_logutil::Logger {
-    tidb_logutil::bg_logger().with_fields(&[Field::new(
-        tidb_logutil::LOG_FIELD_CATEGORY,
-        Value::Str("telemetry".to_owned()),
-    )])
+    tidb_logutil::bg_logger().with_fields(&[Field::string(tidb_logutil::LOG_FIELD_CATEGORY, "telemetry")])
 }
 
 /// Go `PostReportTelemetryDataForTest`.

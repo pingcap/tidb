@@ -26,7 +26,7 @@ use std::time::Instant;
 use chrono::{DateTime, FixedOffset};
 use prometheus::{CounterVec, Opts};
 use tidb_datatype::Datum;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_resolve::ResultFieldRef;
 use tidb_sqlexec::{
     get_analyze_snapshot_option, exec_option_analyze_ver2, exec_option_use_cur_session,
@@ -124,7 +124,7 @@ fn warn_analyze_version_rewrite(sql: &str, params: &[SqlArg<'_>]) {
     // No need to fail the analyze task if the SQL escaping fails, just log the original SQL.
     tidb_stats_handle_logutil::stats_logger().warn(
         "auto analyze rewrites legacy statistics version 1 to version 2",
-        &[Field::new("sql", Value::Str(escaped.unwrap_or_else(|| sql.to_owned())))],
+        &[Field::string("sql", escaped.unwrap_or_else(|| sql.to_owned()))],
     );
 }
 
@@ -329,9 +329,9 @@ impl Runner<'_> {
         tidb_stats_handle_logutil::stats_err_verbose_sample_logger().error(
             "auto analyze failed",
             &[
-                Field::new("sql", Value::Str(escape_sql(sql, params).unwrap_or_default())),
+                Field::string("sql", escape_sql(sql, params).unwrap_or_default()),
                 Field::duration("cost_time", elapsed),
-                Field::new("error", Value::Str(error.to_string())),
+                Field::string("error", error.to_string()),
             ],
         );
         AUTO_ANALYZE_COUNTER.with_label_values(&["failed"]).inc();

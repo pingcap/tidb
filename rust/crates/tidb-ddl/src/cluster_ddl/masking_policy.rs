@@ -1062,11 +1062,11 @@ fn reschedule_masking_policy_job_for_target(job: &mut tidb_model::Job, policy: &
         tidb_ddl_logutil::ddl_logger().info(
             "masking policy target was renamed, reschedule the job on the new name",
             &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                tidb_log::Field::new("oldDB", tidb_log::Value::Str(old_db)),
-                tidb_log::Field::new("oldTable", tidb_log::Value::Str(old_table)),
-                tidb_log::Field::new("newDB", tidb_log::Value::Str(policy.db_name.lowercase().to_owned())),
-                tidb_log::Field::new("newTable", tidb_log::Value::Str(policy.table_name.lowercase().to_owned())),
+                tidb_log::Field::int("jobID", job.id),
+                tidb_log::Field::string("oldDB", old_db),
+                tidb_log::Field::string("oldTable", old_table),
+                tidb_log::Field::string("newDB", policy.db_name.lowercase()),
+                tidb_log::Field::string("newTable", policy.table_name.lowercase()),
             ],
         );
         return true;
@@ -1099,7 +1099,7 @@ fn rebind_masking_policy_job(
         // Do not log the query text: it can carry literals.
         Err(_) => tidb_ddl_logutil::ddl_logger().warn(
             "failed to rewrite masking policy job query",
-            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))],
+            &[tidb_log::Field::int("jobID", job.id)],
         ),
     }
 }

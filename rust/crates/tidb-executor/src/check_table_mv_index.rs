@@ -780,7 +780,7 @@ impl MvIndexChecker<'_> {
                     &[
                         tidb_log::Field::string("table", self.exec.table.read().name.original()),
                         tidb_log::Field::string("index", self.idx_info.read().name.original()),
-                        tidb_log::Field::new("times", tidb_log::Value::I64(MAX_TIMES)),
+                        tidb_log::Field::int("times", MAX_TIMES),
                     ],
                 );
                 break;
@@ -1264,8 +1264,9 @@ mod tests {
         assert_eq!(tracker.bytes_consumed(), 0);
 
         let panic_on_exceed = || {
-            let killer = Arc::new(tidb_sqlkiller::SqlKiller::default());
-            tracker.set_action_on_exceed(Some(Arc::new(tidb_memory::PanicOnExceed::new(killer))));
+            tracker.killer.reset();
+            let killer = Arc::clone(&tracker.killer);
+            tracker.set_action_on_exceed(Some(Arc::new(tidb_memory::PanicOnExceed::new(killer, 1, None))));
         };
         // Only the growth during processing should exceed the first quota.
         for quota in [grown_usage - 1, 1] {
@@ -1287,8 +1288,7 @@ mod tests {
 
         tracker.reset_max_consumed();
         let key = vec![0; MV_ROW_SEEN_KEYS_MEM_BATCH as usize];
-        let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| keys.add(&key)));
-        assert!(!matches!(added, Ok(Ok(_))), "the quota holds");
+        assert!(keys.add(&key).is_err(), "the quota holds");
         assert!(tracker.max_consumed() >= MV_ROW_SEEN_KEYS_MEM_BATCH);
         assert_eq!(tracker.bytes_consumed(), MV_ROW_SEEN_KEYS_MEM_BATCH);
         keys.reset();

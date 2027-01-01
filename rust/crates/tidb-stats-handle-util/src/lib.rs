@@ -27,8 +27,9 @@ pub use auto_analyze_proc_id_generator::{
     AutoAnalyzeProcIdGenerator, AutoAnalyzeProcessList, AutoAnalyzeTracker, Generator,
     GLOBAL_AUTO_ANALYZE_PROCESS_LIST,
 };
-pub use lease_getter::{LeaseGetter, StatsLease, LEASE_OFFSET};
+pub use lease_getter::{LeaseHolder, LEASE_OFFSET};
 pub use pool::{Pool, StatsPool, StatsWorkerPool};
+pub use util::with_snapshot_info_schema;
 pub use util::{
     call_with_sctx, duration_to_ts, exec, exec_rows, exec_rows_with_ctx, exec_with_ctx,
     exec_with_opts, exec_with_opts_with_ctx, get_current_prune_mode, get_start_ts,

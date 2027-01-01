@@ -31,7 +31,7 @@ use tidb_util_regionsplit::{
 };
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_hack::GoCaseCompare;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 /// Go `checkScatterRegionFinishBackOff`: the backoff a region still gets
 /// once the split's time budget is spent.
@@ -104,10 +104,10 @@ pub fn split_region(
     };
     let log_failure = |message: &str, region_id: Option<u64>, error: String| {
         let mut fields = Vec::with_capacity(4);
-        fields.extend(region_id.map(|id| Field::new("regionID", Value::U64(id))));
-        fields.push(Field::new("table", Value::Str(meta.name.lowercase().to_owned())));
-        fields.extend(index.map(|index| Field::new("index", Value::Str(tidb_hack::go_to_lower(index).to_string()))));
-        fields.push(Field::new("error", Value::Str(error)));
+        fields.extend(region_id.map(|id| Field::uint("regionID", id)));
+        fields.push(Field::string("table", meta.name.lowercase()));
+        fields.extend(index.map(|index| Field::string("index", tidb_hack::go_to_lower(index).to_string())));
+        fields.push(Field::string("error", error));
         tidb_logutil::bg_logger().warn(message, &fields);
     };
     let (region_ids, error) = store.split_regions(&call, keys, true, Some(table.table_id()));

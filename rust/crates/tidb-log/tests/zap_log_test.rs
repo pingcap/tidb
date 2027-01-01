@@ -57,7 +57,7 @@ fn test_log() {
         "failed to fetch URL",
         &[
             Field::new("url", Value::Str("http://example.com".into())),
-            Field::new("attempt", Value::I64(3)),
+            Field::int("attempt", 3),
             Field::new("backoff", Value::Duration(1_000_000_000)),
         ],
     );
@@ -68,12 +68,9 @@ fn test_log() {
     sugar.debugw(
         "Slow query",
         &[
-            Field::new(
-                "sql",
-                Value::Str("SELECT * FROM TABLE\n\tWHERE ID=\"abc\"".into()),
-            ),
+            Field::string("sql", "SELECT * FROM TABLE\n\tWHERE ID=\"abc\""),
             Field::new("duration", Value::Duration(1_300_000_000)),
-            Field::new("process keys", Value::I64(1500)),
+            Field::int("process keys", 1500),
         ],
     );
     sugar.info("Welcome");
@@ -83,21 +80,21 @@ fn test_log() {
     sugar.warnw(
         "Type",
         &[
-            Field::new("Counter", Value::F64(f64::NAN)),
-            Field::new("Score", Value::F64(f64::INFINITY)),
+            Field::float64("Counter", f64::NAN),
+            Field::float64("Score", f64::INFINITY),
         ],
     );
     logger
         .with_fields(&[
-            Field::new("connID", Value::Str("1".into())),
-            Field::new("traceID", Value::Str("dse1121".into())),
+            Field::string("connID", "1"),
+            Field::string("traceID", "dse1121"),
         ])
         .info("new connection", &[]);
     logger.info(
         "Testing typs",
         &[
-            Field::new("filed1", Value::Str("noquote".into())),
-            Field::new("filed2", Value::Str("in quote".into())),
+            Field::string("filed1", "noquote"),
+            Field::string("filed2", "in quote"),
             Field::new(
                 "urls",
                 Value::Array(vec![
@@ -115,20 +112,20 @@ fn test_log() {
             ),
             Field::new(
                 "object",
-                Value::Object(vec![Field::new("username", Value::Str("user1".into()))]),
+                Value::Object(vec![Field::string("username", "user1")]),
             ),
             Field::new(
                 "object2",
-                Value::Object(vec![Field::new("username", Value::Str("user 2".into()))]),
+                Value::Object(vec![Field::string("username", "user 2")]),
             ),
             Field::new("binary", Value::Binary(b"ab123".to_vec())),
-            Field::new("is processed", Value::Bool(true)),
+            Field::bool("is processed", true),
             Field::new("bytestring", Value::ByteString(b"noquote".to_vec())),
             Field::new("bytestring", Value::ByteString(b"in quote".to_vec())),
-            Field::new("int8", Value::I64(1)),
-            Field::new("ptr", Value::U64(0xa)),
+            Field::int("int8", 1),
+            Field::uint("ptr", 0xa),
             Field::new("reflect", Value::Reflect("[1,2]".into())),
-            Field::new("stringer", Value::Str("127.0.0.1".into())),
+            Field::string("stringer", "127.0.0.1"),
             Field::new("array bools", Value::Array(vec![Value::Bool(true)])),
             Field::new(
                 "array bools",
@@ -255,7 +252,7 @@ fn test_buffered_log() {
     for _ in 0..20 {
         logger.info(
             "big message",
-            &[Field::new("msg", Value::Str(long.clone()))],
+            &[Field::string("msg", long.clone())],
         );
     }
     tidb_goruntime::testify::eventually(|| {
@@ -278,7 +275,7 @@ fn test_buffered_log_with_rotate() {
     for _ in 0..10 {
         logger.info(
             "rotating message",
-            &[Field::new("msg", Value::Str(large.clone()))],
+            &[Field::string("msg", large.clone())],
         );
     }
     tidb_goruntime::testify::eventually(|| {
@@ -357,7 +354,7 @@ fn test_log_json() {
         "failed to fetch URL",
         &[
             Field::new("url", Value::Str("http://example.com".into())),
-            Field::new("attempt", Value::I64(3)),
+            Field::int("attempt", 3),
             Field::new("backoff", Value::Duration(1_000_000_000)),
         ],
     );
@@ -462,8 +459,8 @@ fn test_rotate_backup_name_uses_timestamp_format() {
     // The first write seeds the active file; the second crosses the limit
     // and rotates it.
     let long = "x".repeat(600 * 1024);
-    logger.info("seed", &[Field::new("msg", Value::Str(long.clone()))]);
-    logger.info("rotate me", &[Field::new("msg", Value::Str(long))]);
+    logger.info("seed", &[Field::string("msg", long.clone())]);
+    logger.info("rotate me", &[Field::string("msg", long)]);
     tidb_goruntime::testify::eventually(|| {
         let names: Vec<String> = fs::read_dir(&dir)
             .map(|entries| {

@@ -61,15 +61,17 @@ pub struct PlannerCatalog {
     mdl_policy_schemas: Vec<(i64, Arc<crate::masking_policy::MaskingPolicyCache>)>,
 }
 
-/// [`crate::table_source::PrivilegeVerifier`] over the
-/// session's privilege closures.
+/// Go `privilege.Manager.RequestVerificationWithUser`, which the planner asks
+/// while it expands a `SQL SECURITY DEFINER` view, over the session's
+/// privilege closures.
 pub struct DefinerVerifier {
     definer: ViewDefinerPrivilegeCheck,
     session: Option<SessionPrivilegeCheck>,
 }
 
-impl crate::table_source::PrivilegeVerifier for DefinerVerifier {
-    fn request_verification_with_user(
+impl DefinerVerifier {
+    /// Whether `user` holds `privilege` on `column` of `database`.`table`.
+    pub fn request_verification_with_user(
         &self,
         database: &str,
         table: &str,
@@ -80,7 +82,10 @@ impl crate::table_source::PrivilegeVerifier for DefinerVerifier {
         (self.definer)(database, table, column, privilege, user)
     }
 
-    fn request_verification(
+    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)`: whether
+    /// the session's own account, with its active roles, holds `privilege`
+    /// on `database`.`table`.
+    pub fn request_verification(
         &self,
         database: &str,
         table: &str,
@@ -761,10 +766,8 @@ impl crate::table_source::TableSource for PlannerCatalog {
 
     fn privilege_verifier(
         &self,
-    ) -> Option<&dyn crate::table_source::PrivilegeVerifier> {
-        self.privilege_verifier
-            .as_ref()
-            .map(|verifier| verifier as &dyn crate::table_source::PrivilegeVerifier)
+    ) -> Option<&crate::planner_view::DefinerVerifier> {
+        self.privilege_verifier.as_ref()
     }
 
     fn record_related_table_for_mdl(&self, table_id: i64) {

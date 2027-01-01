@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_lightning_log::{short_error, Logger};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::{ColumnInfo, GoShared, TableInfo};
 
 /// Go `retryTimeout`: the pause before another attempt.
@@ -22,7 +22,7 @@ pub fn retry<T, E: Error + Send + Sync + 'static>(
 ) -> Result<T, tidb_terror::WithMessage> {
     let mut attempt = 0;
     let error = loop {
-        let logger = parent_logger.with(&[Field::new("retryCnt", Value::I64(attempt))]);
+        let logger = parent_logger.with(&[Field::int("retryCnt", attempt)]);
         if attempt > 0 {
             logger.warn(&format!("{purpose} retry start"), &[]);
             tidb_goruntime::proc::sleep(RETRY_TIMEOUT);

@@ -97,8 +97,8 @@ fn check_kernel_type(pd_http_client: Option<tikv_client::pd_http::Client>) -> Re
     tidb_log::error(
         "kernel type mismatch",
         &[
-            tidb_log::Field::new("pd", tidb_log::Value::Str(pd)),
-            tidb_log::Field::new("tidb", tidb_log::Value::Str(tidb_config_kerneltype::name().to_owned())),
+            tidb_log::Field::string("pd", pd),
+            tidb_log::Field::string("tidb", tidb_config_kerneltype::name()),
         ],
     );
     Err(refused("kernel type mismatch".to_owned()))
@@ -269,7 +269,6 @@ fn domain_options<'a>(
         users,
         opener: authority.transaction_opener(),
         txn_timeout: TRANSACTION_RPC_TIMEOUT,
-        read_timeout: COPROCESSOR_QUERY_TIMEOUT,
         etcd,
         unprefixed_etcd,
         auto_id_service: Arc::new(
@@ -344,7 +343,7 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
     } else {
         tidb_logutil::bg_logger().info(
             "cluster already bootstrapped",
-            &[tidb_log::Field::new("version", tidb_log::Value::I64(ver))],
+            &[tidb_log::Field::int("version", ver)],
         );
     }
     // The temporary upgrade domain can enable persisted MDL during the legacy
@@ -421,7 +420,7 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
 
     fn with_domain_session(
         &self,
-        f: &mut dyn FnMut(&mut dyn tidb_session::bootstrap::UpgradeSession) -> Result<(), String>,
+        f: &mut dyn FnMut(&mut tidb_session::bootstrap::BootstrapSession<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         let domain = new_cluster_domain(self.process, tidb_ddl::StartMode::Normal).map_err(|error| error.to_string())?;
         let state_syncer = domain
@@ -518,7 +517,7 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
     tidb_logutil::bg_logger().info(
         "bootstrap cluster finished",
         &[
-            tidb_log::Field::new("bootMode", tidb_log::Value::Str(start_mode.as_str().into())),
+            tidb_log::Field::string("bootMode", start_mode.as_str()),
             tidb_log::Field::duration("cost", start_time.elapsed()),
         ],
     );
@@ -617,7 +616,7 @@ fn bootstrap(
             ) {
                 tidb_logutil::bg_logger().fatal(
                     "disable legacy ECDSA session tokens during bootstrap failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[tidb_log::Field::string("error", error)],
                 );
             }
             tidb_session::bootstrap_publish::do_ddl_works(&domain.factory).map_err(engine_error)?;

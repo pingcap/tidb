@@ -57,7 +57,7 @@ use crate::timer::{new_ttl_timer_runtime, within_ttl_job_schedule_window, TtlJob
 use crate::timer_sync::{new_ttl_timer_syncer, TtlTimersSyncer};
 use crate::worker::{BaseWorker, Worker as _, WorkerStatus};
 use crate::{
-    go_time_to_mysql, int_field, session_now, uint_field, wrap_execute_sql, Result,
+    go_time_to_mysql, session_now, wrap_execute_sql, Result,
     Session, Store, SysSessionContext,
 };
 
@@ -354,7 +354,7 @@ impl JobManager {
                 if let Err(error) = manager.campaign_owner(&[5]) {
                     bg_logger().error(
                         "failed to campaign ttl job manager owner",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                        &[tidb_log::Field::string("error", error)],
                     );
                 }
                 let leading = Arc::clone(&manager);
@@ -985,9 +985,9 @@ impl JobManagerState {
                 "job has finished",
                 &[
                     tidb_log::Field::string("summary", summary.summary_text.clone()),
-                    uint_field("totalRows", summary.total_rows),
-                    uint_field("successRows", summary.success_rows),
-                    uint_field("errorRows", summary.error_rows),
+                    tidb_log::Field::uint("totalRows", summary.total_rows),
+                    tidb_log::Field::uint("successRows", summary.success_rows),
+                    tidb_log::Field::uint("errorRows", summary.error_rows),
                     tidb_log::Field::string("scanTaskError", summary.scan_task_err.clone()),
                 ],
             );
@@ -1007,7 +1007,7 @@ impl JobManagerState {
             if let Err(err) = manager.recycle_ttl_task(max_job_create_time) {
                 self.logger.warn(
                     "failed to recycle TTL task from external workload controller",
-                    &[uint_field("completedJobCreateTime", max_job_create_time), tidb_log::Field::string("error", err.to_string())],
+                    &[tidb_log::Field::uint("completedJobCreateTime", max_job_create_time), tidb_log::Field::string("error", err.to_string())],
                 );
             }
         }
@@ -1042,7 +1042,7 @@ impl JobManagerState {
         // TODO: also consider to resume tables, but it's fine to left them there, as other nodes will take this job
         // when the heart beat is not sent
         for table in job_tables {
-            let logger = self.logger.with_fields(&[int_field("tableID", table.table_id)]);
+            let logger = self.logger.with_fields(&[tidb_log::Field::int("tableID", table.table_id)]);
             logger.info("try lock new job", &[]);
             if let Err(err) = self.lock_hb_timeout_job(se, table.table_id, table.parent_table_id, now) {
                 logger.warn("failed to lock heartbeat timeout job", &[tidb_log::Field::string("error", err)]);
@@ -1156,7 +1156,7 @@ impl JobManagerState {
             Err(err) => {
                 self.logger.warn(
                     "illegal job interval",
-                    &[tidb_log::Field::string("error", err), int_field("tableID", table.id), tidb_log::Field::string("table", table.full_name())],
+                    &[tidb_log::Field::string("error", err), tidb_log::Field::int("tableID", table.id), tidb_log::Field::string("table", table.full_name())],
                 );
                 false
             }
@@ -1191,7 +1191,7 @@ impl JobManagerState {
                 "job heartbeat has stopped",
                 &[
                     tidb_log::Field::string("jobID", table_status.current_job_id.clone()),
-                    int_field("tableID", table_status.table_id),
+                    tidb_log::Field::int("tableID", table_status.table_id),
                     tidb_log::Field::string("hbTime", hb_time.format_date_time()),
                     tidb_log::Field::string("now", now.format_date_time()),
                 ],
@@ -1385,7 +1385,7 @@ impl JobManagerState {
         self.update_info_schema_cache(se)?;
         self.update_table_status_cache(se)?;
 
-        let logger = self.logger.with_fields(&[tidb_log::Field::string("jobID", id), int_field("tableID", table_id)]);
+        let logger = self.logger.with_fields(&[tidb_log::Field::string("jobID", id), tidb_log::Field::int("tableID", table_id)]);
 
         // job is created, notify every scan managers to fetch new tasks
         if let Err(err) = self.notification_cli.notify(&self.ctx, SCAN_TASK_NOTIFICATION_TYPE, id) {
@@ -1513,7 +1513,7 @@ impl JobManagerState {
             .map_or_else(|| "unknown".to_owned(), PhysicalTable::full_name);
         self.logger.with_fields(&[
             tidb_log::Field::string("jobID", job.id.clone()),
-            int_field("tableID", job.table_id),
+            tidb_log::Field::int("tableID", job.table_id),
             tidb_log::Field::string("tableName", table_name),
         ])
     }
@@ -1677,7 +1677,7 @@ impl ManagerJobAdapter {
 
         let select_tasks_cnt_sql = "select LOW_PRIORITY COUNT(1) FROM mysql.tidb_ttl_task WHERE status IN ('waiting', 'running')";
         let fields = |extra: Vec<tidb_log::Field>| {
-            let mut fields = vec![int_field("physicalID", physical_id), int_field("tableID", table_id)];
+            let mut fields = vec![tidb_log::Field::int("physicalID", physical_id), tidb_log::Field::int("tableID", table_id)];
             fields.extend(extra);
             fields.push(tidb_log::Field::string("SQL", select_tasks_cnt_sql));
             fields
@@ -1702,10 +1702,10 @@ impl ManagerJobAdapter {
             bg_logger().warn(
                 "current TTL tasks count exceeds limit, delay create new job temporarily",
                 &[
-                    int_field("physicalID", physical_id),
-                    int_field("tableID", table_id),
-                    int_field("count", cnt),
-                    int_field("limit", tasks_limit),
+                    tidb_log::Field::int("physicalID", physical_id),
+                    tidb_log::Field::int("tableID", table_id),
+                    tidb_log::Field::int("count", cnt),
+                    tidb_log::Field::int("limit", tasks_limit),
                 ],
             );
             return Ok(false);

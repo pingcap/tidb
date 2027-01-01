@@ -41,7 +41,7 @@ tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-memory = { path = "../tidb-memory", features = ["failpoints", "intest"] }

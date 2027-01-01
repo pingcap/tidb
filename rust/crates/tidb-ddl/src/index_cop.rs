@@ -172,7 +172,7 @@ pub(crate) fn build_table_scan(
     let cop_plan_ids: Arc<[isize]> =
         (0..dag.executors.len()).map(|offset| TABLE_SCAN_COP_ID as isize + offset as isize).collect();
     let root_plan_id = *cop_plan_ids.last().expect("a table scan");
-    let result = tidb_distsql::select_with_runtime_stats_over_client(
+    let result = tidb_distsql::select_with_runtime_stats(
         dist_sql_ctx.client.as_ref(),
         &request,
         SelectInput { in_restricted_sql: request_context.in_restricted_sql, ..SelectInput::default() },
@@ -180,8 +180,7 @@ pub(crate) fn build_table_scan(
             .with_time_zone(base.expr_context.eval_ctx().session_zone().clone()),
         cop_plan_ids,
         root_plan_id,
-    )
-    .map_err(|error| MysqlError::unknown(error.to_string()))?;
+    );
     let stats = DistSqlStats {
         resource_group_name: request_context.resource_group_name.as_str().into(),
         ..DistSqlStats::new(Arc::clone(&dist_sql_ctx.runtime_stats_coll))
@@ -291,12 +290,10 @@ pub fn try_push_down_selection(
     let expr_ctx = &base.expr_context;
     let subject = || {
         [
-            tidb_log::Field::new("table", tidb_log::Value::Str(base.table_info.read().name.original().to_owned())),
-            tidb_log::Field::new(
+            tidb_log::Field::string("table", base.table_info.read().name.original()),
+            tidb_log::Field::string(
                 "expr",
-                tidb_log::Value::Str(
-                    tidb_expr::scalar_function::string_with_ctx(expr, expr_ctx.eval_ctx()).unwrap_or_default(),
-                ),
+                tidb_expr::scalar_function::string_with_ctx(expr, expr_ctx.eval_ctx()).unwrap_or_default(),
             ),
         ]
     };
@@ -311,8 +308,8 @@ pub fn try_push_down_selection(
             &[
                 table,
                 text,
-                tidb_log::Field::new("useNewCollate", tidb_log::Value::Bool(use_new_collate)),
-                tidb_log::Field::new("globalUseNewCollate", tidb_log::Value::Bool(global_mode)),
+                tidb_log::Field::bool("useNewCollate", use_new_collate),
+                tidb_log::Field::bool("globalUseNewCollate", global_mode),
             ],
         );
         return false;

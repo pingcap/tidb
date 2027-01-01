@@ -183,15 +183,9 @@ impl RegionIter<'_> {
                     tidb_log::warn(
                         "failed with trying to scan regions",
                         &[
-                            tidb_log::Field::new("error", tidb_log::Value::Str(err.to_string())),
-                            tidb_log::Field::new(
-                                "start",
-                                tidb_log::Value::Str(key_owned(&self.current_start_key)),
-                            ),
-                            tidb_log::Field::new(
-                                "end",
-                                tidb_log::Value::Str(key_owned(&self.end_key)),
-                            ),
+                            tidb_log::Field::string("error", err.to_string()),
+                            tidb_log::Field::string("start", key_owned(&self.current_start_key)),
+                            tidb_log::Field::string("end", key_owned(&self.end_key)),
                         ],
                     );
                 }

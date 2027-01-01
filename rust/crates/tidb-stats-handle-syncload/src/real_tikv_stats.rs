@@ -12,193 +12,206 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The production statistics load: one real transaction, one PD timestamp, one
-//! consistent view of a table's `mysql.stats_*` rows.
-//!
-//! `mysql.stats_meta`, `mysql.stats_histograms`, `mysql.stats_buckets`, and
-//! `mysql.stats_top_n` are four separate tables that one `ANALYZE` writes in
-//! one transaction. Reading them at four timestamps could therefore assemble a
-//! histogram whose buckets came from one `ANALYZE` and whose TopN came from
-//! the next — a combination that never existed and whose row counts would not
-//! add up. Everything below is read at a single `start_ts`.
-
-use tidb_datatype::DatumRow as _;
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Duration;
+//! The histogram loads of `mysql.stats_histograms`, `stats_buckets` and
+//! `stats_top_n` a statement asked for: Go `storage.LoadNeededHistograms`,
+//! which drains the asynchronous demand, and the storage reads it shares with
+//! `statsSyncLoad`.
 
 use tidb_datatype::FieldType;
-use tidb_model::table_info::TableInfo;
+use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_log::Field;
+use tidb_model::TableItemID;
+use tidb_sqlexec::SqlExecError;
 use tidb_stats::CopyIntent;
-use tidb_stats_handle_cache::{StatsMetaRow, StatsRefreshSource, UpdateError};
-
+use tidb_stats_handle_cache::Cache;
+use tidb_stats_handle_logutil::{stats_logger, stats_sample_logger};
 use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
-use tidb_syssession::mysql_system_tables::SystemTableError;
-use crate::stats_watch::{SharedStats, TableStatsState};
+use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
+use tidb_stats_handle_util::StatsSessionContext;
+use tidb_terror::MysqlError;
 
-/// One cache-refresh target: the complete schema object Go passes through
-/// `TableStatsFromStorage`, plus the derived bound-decoding map.
-#[derive(Clone, Debug)]
-pub struct StatsTarget {
-    /// Logical table ID or physical partition ID whose statistics are read.
-    pub physical_id: i64,
-    /// The current parent-table schema metadata Go resolves for this physical ID.
-    pub table: TableInfo,
-    /// Declared column types used to decode stored histogram bounds.
-    pub column_types: BTreeMap<i64, FieldType>,
-}
-
-impl StatsTarget {
-    /// Expands one logical table into the IDs Go's statistics cache tracks:
-    /// the logical/global ID and every physical partition ID.
-    #[must_use]
-    pub fn for_table(table: &TableInfo) -> Vec<Self> {
-        let column_types = tidb_stats_handle_storage::cluster_stats_load::column_types_of(table);
-        let mut targets = Vec::with_capacity(
-            1 + table
-                .partition
-                .as_ref()
-                .map_or(0, |partition| partition.read().definitions.len()),
-        );
-        targets.push(Self {
-            physical_id: table.id,
-            table: table.clone(),
-            column_types: column_types.clone(),
-        });
-        if let Some(partition) = &table.partition {
-            for definition in partition.read().definitions.snapshot() {
-                targets.push(Self {
-                    physical_id: definition.id,
-                    table: table.clone(),
-                    column_types: column_types.clone(),
-                });
-            }
-        }
-        targets
-    }
-}
-
-
-/// Go `storage.LoadNeededHistograms`: drain the process-wide asynchronous
-/// statistics demand against the latest schema and shared statistics cache.
-/// Every item is removed after its one attempt, including storage failures.
+/// Go `storage.LoadNeededHistograms`: loads the columns and indexes the
+/// planner asked for asynchronously into `cache`, over the tables of `is`.
+/// Every item leaves the queue after its one attempt, failed or not.
+///
+/// # Errors
+///
+/// The first item whose storage reads failed.
 pub fn load_needed_histograms(
-    pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    tables: &[StatsTarget],
-    shared: &SharedStats,
-) -> Result<(), SystemTableError> {
+    pool: &dyn StatsSessionPool,
+    is: &SessionExtendedInfoSchema,
+    cache: &Cache,
+) -> Result<(), MysqlError> {
     // Go `statsReadWriter.LoadNeededHistograms`: one session, one wrapped
     // transaction, for the whole pass.
     pool.call_with_sctx(
-        &mut |sctx| load_needed_histograms_on(sctx, tables, shared),
-        &[tidb_stats_handle_util::FLAG_WRAP_TXN],
-    )
-    .map_err(|error| SystemTableError::Snapshot(error.message))
-}
-
-fn load_needed_histograms_on(
-    sctx: &dyn tidb_stats_handle_util::StatsSessionContext,
-    tables: &[StatsTarget],
-    shared: &SharedStats,
-) -> Result<(), tidb_sqlexec::SqlExecError> {
-    let needed = &tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS;
-    for requested in needed.all_items() {
-        let item = requested.table_item_id;
-        let result: Result<(), tidb_sqlexec::SqlExecError> = (|| {
-            if skips_internal_column(&item) {
-                return Ok(());
-            }
-            let current = shared.load();
-            let Some(current) = current
-                .get(&item.table_id)
-                .and_then(TableStatsState::loaded)
-            else {
-                return Ok(());
-            };
-            let Some(target) = tables
-                .iter()
-                .find(|target| target.physical_id == item.table_id)
-            else {
-                return Ok(());
-            };
-            if item.is_index {
-                // Go `loadNeededIndexHistograms`: an index is always fully
-                // loaded.
-                if !current.index_load_needed(item.id).1
-                    || !target
-                        .table
-                        .indices
-                        .iter_deref()
-                        .any(|index| index.read().id == item.id)
-                {
-                    return Ok(());
-                }
-                if let Some(loaded) = read_item_from_storage(sctx, item.table_id, true, item.id, None, true)? {
-                    let Some(index) = loaded.to_index(item.table_id, &target.table) else {
-                        return Ok(());
-                    };
-                    shared.update_table(item.table_id, CopyIntent::IndexMapWritable, |table| {
-                        if index.is_analyzed() {
-                            table.hist_coll.stats_version = i32::try_from(index.stats_version).unwrap_or(i32::MAX);
-                            table.last_analyze_version =
-                                table.last_analyze_version.max(index.histogram.last_update_version);
-                        }
-                        table.hist_coll.set_index(item.id, index);
-                        Ok(())
-                    });
-                }
-                return Ok(());
-            }
-            let Some(column_type) = target.column_types.get(&item.id) else {
-                return Ok(());
-            };
-            let (_, load_needed, analyzed) = current.column_load_needed(item.id, true);
-            if !load_needed {
-                return Ok(());
-            }
-            if !analyzed {
-                let Some(info) = target.table.find_column_by_id(item.id) else {
-                    return Ok(());
+        &mut |sctx| {
+            for item in tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.all_items() {
+                let id = item.table_item_id;
+                let loaded = if id.is_index {
+                    load_needed_index_histograms(sctx, is, cache, id)
+                } else {
+                    load_needed_column_histograms(sctx, is, cache, id, item.full_load)
                 };
-                let empty = tidb_stats::empty_column(item.table_id, target.table.pk_is_handle, info);
-                shared.update_table(item.table_id, CopyIntent::ColumnMapWritable, |table| {
-                    table.hist_coll.set_column(item.id, empty);
-                    Ok(())
-                });
-                return Ok(());
-            }
-            if let Some(loaded) = read_item_from_storage(
-                sctx,
-                item.table_id,
-                false,
-                item.id,
-                Some(column_type),
-                requested.full_load,
-            )? {
-                let Some(column) = loaded.to_column(item.table_id, &target.table) else {
-                    return Ok(());
-                };
-                shared.update_table(item.table_id, CopyIntent::ColumnMapWritable, |table| {
-                    if column.is_analyzed() {
-                        table.last_analyze_version =
-                            table.last_analyze_version.max(column.histogram.last_update_version);
-                        table.hist_coll.stats_version = i32::try_from(column.stats_version).unwrap_or(i32::MAX);
-                    }
-                    table.hist_coll.set_column(item.id, column);
-                    Ok(())
-                });
+                tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.delete(id);
+                loaded.inspect_err(|error| {
+                    stats_sample_logger().error(
+                        "load needed histogram failed",
+                        &[
+                            tidb_logutil::zap_error(error),
+                            tidb_log::Field::int("tableID", id.table_id),
+                            tidb_log::Field::int("histID", id.id),
+                            Field::bool("isIndex", id.is_index),
+                            Field::bool("IsSyncLoadFailed", id.is_sync_load_failed),
+                            Field::bool("fullLoad", item.full_load),
+                        ],
+                    );
+                })?;
             }
             Ok(())
-        })();
-        // Go: the item leaves the queue whether or not its load succeeded.
-        needed.delete(item);
-        result?;
+        },
+        &[tidb_stats_handle_util::FLAG_WRAP_TXN],
+    )
+}
+
+/// The fields every line about one item carries: Go's `tableID`, and
+/// `columnID` or `indexID`.
+fn item_fields(item: TableItemID) -> [Field; 2] {
+    [tidb_log::Field::int("tableID", item.table_id), tidb_log::Field::int(if item.is_index { "indexID" } else { "columnID" }, item.id)]
+}
+
+/// Go's line for a table dropped after its load was asked for.
+fn table_statistics_missing(item: TableItemID) {
+    stats_sample_logger()
+        .info("Table statistics item not found, possibly due to table being dropped", &item_fields(item));
+}
+
+/// Go `loadNeededColumnHistograms`.
+fn load_needed_column_histograms(
+    sctx: &dyn StatsSessionContext,
+    is: &SessionExtendedInfoSchema,
+    cache: &Cache,
+    item: TableItemID,
+    full_load: bool,
+) -> Result<(), SqlExecError> {
+    // The internal columns have no statistics.
+    if item.id <= 0 {
+        return Ok(());
+    }
+    let Some(statistics) = cache.get(item.table_id) else {
+        table_statistics_missing(item);
+        return Ok(());
+    };
+    let Some(table) = is.physical_table_info_by_id(item.table_id) else {
+        stats_sample_logger()
+            .info("Table information not found, possibly due to table being dropped", &item_fields(item));
+        return Ok(());
+    };
+    // A copy, so that no schema lock is held over the statements.
+    let table = table.read().clone();
+    let Some(column_info) = table.find_column_by_id(item.id) else {
+        stats_sample_logger()
+            .info("Column information not found, possibly due to column being dropped", &item_fields(item));
+        return Ok(());
+    };
+    let (_, load_needed, analyzed) = statistics.column_load_needed(item.id, true);
+    if !load_needed {
+        return Ok(());
+    }
+    if !analyzed {
+        // A fake column, or the load is asked for again and again though the
+        // column was never analyzed.
+        let empty = tidb_stats::empty_column(item.table_id, table.pk_is_handle, column_info);
+        cache.update_table(item.table_id, CopyIntent::ColumnMapWritable, |statistics| {
+            statistics.hist_coll.set_column(item.id, empty);
+            Ok(())
+        });
+        return Ok(());
+    }
+    let (field_type, name) = {
+        let column = column_info.read();
+        (column.field_type.clone(), column.name.original().to_owned())
+    };
+    let Some(loaded) = read_item_from_storage(sctx, item.table_id, false, item.id, Some(&field_type), full_load)?
+    else {
+        stats_sample_logger().warn(HISTOGRAM_NOT_FOUND, &item_fields(item));
+        return Ok(());
+    };
+    let Some(column) = loaded.to_column(item.table_id, &table) else {
+        return Ok(());
+    };
+    // Read again: the statistics may have changed over the statements.
+    let updated = cache.update_table(item.table_id, CopyIntent::ColumnMapWritable, |statistics| {
+        if column.is_analyzed() {
+            statistics.last_analyze_version = statistics.last_analyze_version.max(column.histogram.last_update_version);
+            statistics.hist_coll.stats_version = i32::try_from(column.stats_version).unwrap_or(i32::MAX);
+        }
+        statistics.hist_coll.set_column(item.id, column);
+        Ok(())
+    });
+    if !updated {
+        table_statistics_missing(item);
+    } else if item.is_sync_load_failed {
+        let [table_id, column_id] = item_fields(item);
+        stats_logger().warn(
+            "Column histogram loaded asynchronously after sync load failure",
+            &[table_id, column_id, Field::string("columnName", name)],
+        );
     }
     Ok(())
 }
 
-fn skips_internal_column(item: &tidb_model::TableItemID) -> bool {
-    !item.is_index && item.id <= 0
+/// Go's line for a column or index with no `mysql.stats_histograms` row.
+const HISTOGRAM_NOT_FOUND: &str =
+    "Histogram not found, possibly due to DDL event is not handled, please consider analyze the table";
+
+/// Go `loadNeededIndexHistograms`: an index is always fully loaded.
+fn load_needed_index_histograms(
+    sctx: &dyn StatsSessionContext,
+    is: &SessionExtendedInfoSchema,
+    cache: &Cache,
+    item: TableItemID,
+) -> Result<(), SqlExecError> {
+    let Some(statistics) = cache.get(item.table_id) else {
+        table_statistics_missing(item);
+        return Ok(());
+    };
+    if !statistics.index_load_needed(item.id).1 {
+        return Ok(());
+    }
+    let Some(loaded) = read_item_from_storage(sctx, item.table_id, true, item.id, None, true)? else {
+        stats_logger().warn(HISTOGRAM_NOT_FOUND, &item_fields(item));
+        return Ok(());
+    };
+    let Some(table) = is.physical_table_info_by_id(item.table_id) else {
+        stats_sample_logger()
+            .info("Table information not found, possibly due to table being dropped", &item_fields(item));
+        return Ok(());
+    };
+    let Some(index) = loaded.to_index(item.table_id, &table.read()) else {
+        stats_sample_logger()
+            .info("Index information not found, possibly due to index being dropped", &item_fields(item));
+        return Ok(());
+    };
+    let name = index.info.as_ref().map(|info| info.read().name.original().to_owned()).unwrap_or_default();
+    let updated = cache.update_table(item.table_id, CopyIntent::IndexMapWritable, |statistics| {
+        if index.is_analyzed() {
+            statistics.hist_coll.stats_version = i32::try_from(index.stats_version).unwrap_or(i32::MAX);
+            statistics.last_analyze_version = statistics.last_analyze_version.max(index.histogram.last_update_version);
+        }
+        statistics.hist_coll.set_index(item.id, index);
+        Ok(())
+    });
+    if !updated {
+        table_statistics_missing(item);
+    } else if item.is_sync_load_failed {
+        let [table_id, index_id] = item_fields(item);
+        stats_logger().warn(
+            "Index histogram loaded asynchronously after sync load failure",
+            &[table_id, index_id, Field::string("indexName", name)],
+        );
+    }
+    Ok(())
 }
 
 /// Go `statsSyncLoad.readStatsForOneItem` on a statistics session: the
@@ -209,14 +222,14 @@ fn skips_internal_column(item: &tidb_model::TableItemID) -> bool {
 /// # Errors
 ///
 /// A read that failed.
-pub fn read_stats_for_one_item<C: tidb_stats_handle_util::StatsSessionContext + ?Sized>(
+pub fn read_stats_for_one_item<C: StatsSessionContext + ?Sized>(
     sctx: &C,
     table_id: i64,
     is_index: bool,
     id: i64,
     column_type: Option<&FieldType>,
     full_load: bool,
-) -> Result<Option<ClusterStatsItem>, tidb_sqlexec::SqlExecError> {
+) -> Result<Option<ClusterStatsItem>, SqlExecError> {
     tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOnePanic");
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail")
         .is_some_and(|value| value.bool())
@@ -228,14 +241,14 @@ pub fn read_stats_for_one_item<C: tidb_stats_handle_util::StatsSessionContext + 
 
 /// The storage reads of [`read_stats_for_one_item`], which the async load
 /// (Go `storage.LoadNeededHistograms`) shares without syncload's failpoints.
-fn read_item_from_storage<C: tidb_stats_handle_util::StatsSessionContext + ?Sized>(
+fn read_item_from_storage<C: StatsSessionContext + ?Sized>(
     sctx: &C,
     table_id: i64,
     is_index: bool,
     id: i64,
     column_type: Option<&FieldType>,
     full_load: bool,
-) -> Result<Option<ClusterStatsItem>, tidb_sqlexec::SqlExecError> {
+) -> Result<Option<ClusterStatsItem>, SqlExecError> {
     use tidb_stats_handle_storage::read;
     let Some((mut histogram, stats_ver)) =
         read::hist_meta_from_storage_with_high_priority(sctx, table_id, is_index, id, column_type)?
@@ -285,226 +298,4 @@ fn read_item_from_storage<C: tidb_stats_handle_util::StatsSessionContext + ?Size
         cms,
         fm_sketch: None,
     }))
-}
-
-/// Go `StatsCacheImpl.Update`'s storage reads on the statistics handle's
-/// session pool (`util.CallWithSCtx(s.statsHandle.SPool(), ...)`): the
-/// ordered `mysql.stats_meta` SELECT, and `statsReadWriter.TableStatsFromStorage`
-/// over `storage/read.rs`.
-struct SessionStatsRefreshSource<'a> {
-    pool: &'a dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    targets: BTreeMap<i64, &'a StatsTarget>,
-    shared: &'a SharedStats,
-    lease: Duration,
-}
-
-impl StatsRefreshSource for SessionStatsRefreshSource<'_> {
-    type Error = SystemTableError;
-
-    fn lease(&self) -> Duration {
-        self.lease
-    }
-
-    fn stats_meta_rows(
-        &self,
-        after_version: u64,
-        physical_ids: &[i64],
-    ) -> Result<Vec<StatsMetaRow>, Self::Error> {
-        let mut query = stats_meta_query_head(!physical_ids.is_empty());
-        // Go converts the table IDs to strings: the SQL executor only accepts
-        // string arrays for IN clauses.
-        let ids: Vec<String> = physical_ids.iter().map(i64::to_string).collect();
-        let id_bytes: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes()).collect();
-        let mut args = vec![tidb_sqlescape::SqlArg::Unsigned(after_version)];
-        if !physical_ids.is_empty() {
-            query.push_str("and table_id in (%?) ");
-            args.push(tidb_sqlescape::SqlArg::Strings(&id_bytes));
-        }
-        query.push_str("order by version");
-        let mut rows = Vec::new();
-        self.pool
-            .call_with_sctx(
-                &mut |sctx| {
-                    (rows, _) = tidb_stats_handle_util::exec_rows(sctx, &query, &args)?;
-                    Ok(())
-                },
-                &[],
-            )
-            .map_err(|error| SystemTableError::Snapshot(error.message))?;
-        Ok(rows
-            .iter()
-            .map(|row| StatsMetaRow {
-                version: row.get_uint64(0),
-                physical_id: row.get_int64(1),
-                modify_count: row.get_int64(2),
-                count: row.get_int64(3),
-                snapshot: row.get_uint64(4),
-                latest_histogram_version: row.get_uint64(5),
-            })
-            .collect())
-    }
-
-    fn table_info_update_ts(&self, physical_id: i64) -> Option<u64> {
-        let target = self.targets.get(&physical_id);
-        if target.is_none() {
-            tidb_stats_handle_logutil::stats_logger().debug(
-                "unknown physical ID in stats meta table, maybe it has been dropped",
-                &[tidb_log::Field::new("ID", tidb_log::Value::I64(physical_id))],
-            );
-        }
-        target.map(|target| target.table.update_ts)
-    }
-
-    fn table_stats_from_storage(
-        &self,
-        physical_id: i64,
-    ) -> Result<Option<Arc<tidb_stats::Table>>, Self::Error> {
-        let Some(target) = self.targets.get(&physical_id) else {
-            return Ok(None);
-        };
-        // Go `statsReadWriter.TableStatsFromStorage`: the cached table
-        // (`statsHandler.Get`), a cached `PseudoTable` included, under the
-        // handle's lease, in one wrapped transaction.
-        let cached = self.shared.get(physical_id);
-        let mut loaded = None;
-        self.pool
-            .call_with_sctx(
-                &mut |sctx| {
-                    loaded = tidb_stats_handle_storage::read::table_stats_from_storage(
-                        sctx,
-                        0,
-                        &target.table,
-                        physical_id,
-                        false,
-                        self.lease,
-                        cached.as_deref(),
-                    )?;
-                    Ok(())
-                },
-                &[tidb_stats_handle_util::FLAG_WRAP_TXN],
-            )
-            .map_err(|error| {
-                // Go's `Update` goes on with the next table: a DDL may have
-                // changed this one.
-                tidb_stats_handle_logutil::stats_logger().warn(
-                    "error occurred when read table stats",
-                    &[
-                        tidb_log::Field::new("table", tidb_log::Value::Str(target.table.name.original().to_owned())),
-                        tidb_logutil::zap_error(&error.message),
-                    ],
-                );
-                SystemTableError::Snapshot(error.message)
-            })?;
-        Ok(loaded.map(Arc::new))
-    }
-}
-
-/// Go `StatsCacheImpl.Update` on the statistics handle's session pool. The
-/// cache's five-lease watermark, ordered rows, per-table version/schema skip,
-/// metadata-only reuse, and monotonic maximum all come from the shared
-/// `tidb-stats-handle-cache` implementation.
-pub fn update_stats_cache(
-    pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    tables: &[StatsTarget],
-    shared: &SharedStats,
-    lease: Duration,
-    physical_ids: Vec<i64>,
-) -> Result<bool, SystemTableError> {
-    let targets = tables
-        .iter()
-        .map(|target| (target.physical_id, target))
-        .collect();
-    let tracked_ids = tables
-        .iter()
-        .map(|target| target.physical_id)
-        .collect::<Vec<_>>();
-    let source = SessionStatsRefreshSource {
-        pool,
-        targets,
-        shared,
-        lease,
-    };
-    shared
-        .update_from_source(&source, physical_ids, &tracked_ids, || false)
-        .map_err(|error| match error {
-            UpdateError::Source(error) => error,
-            UpdateError::Cancelled => {
-                SystemTableError::Snapshot("statistics update was cancelled".to_owned())
-            }
-            UpdateError::Panicked => SystemTableError::Snapshot("panic in StatsCacheImpl.Update".to_owned()),
-        })
-}
-
-/// Go `StatsCacheImpl.Update`'s query head (cd642588cdc): a reload of
-/// specific tables reads `stats_meta` through `tbl`, a full one through
-/// `idx_ver`. (Go's schema has no `tbl` index, so that hint only warns on the
-/// internal session; it is kept as Go writes it.)
-fn stats_meta_query_head(only_for_analyzed_tables: bool) -> String {
-    let mut query = "SELECT".to_owned();
-    if only_for_analyzed_tables {
-        query.push_str(" /*+ use_index(mysql.stats_meta, tbl) */");
-    } else {
-        query.push_str(" /*+ use_index(mysql.stats_meta, idx_ver) */");
-    }
-    query.push_str(" version, table_id, modify_count, count, snapshot, last_stats_histograms_version from mysql.stats_meta where version > %? ");
-    query
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn stats_meta_query_hints_its_index_like_go() {
-        assert_eq!(
-            stats_meta_query_head(false),
-            "SELECT /*+ use_index(mysql.stats_meta, idx_ver) */ version, table_id, modify_count, count, snapshot, last_stats_histograms_version from mysql.stats_meta where version > %? "
-        );
-        assert_eq!(
-            stats_meta_query_head(true),
-            "SELECT /*+ use_index(mysql.stats_meta, tbl) */ version, table_id, modify_count, count, snapshot, last_stats_histograms_version from mysql.stats_meta where version > %? "
-        );
-    }
-
-    use tidb_model::go_runtime::GoShared;
-    use tidb_model::partition::{PartitionDefinition, PartitionInfo};
-
-    use super::*;
-
-    #[test]
-    fn partition_stats_target_keeps_parent_table_info_like_go() {
-        let table = TableInfo {
-            id: 10,
-            update_ts: 99,
-            partition: Some(GoShared::new(PartitionInfo {
-                definitions: vec![PartitionDefinition {
-                    id: 11,
-                    ..PartitionDefinition::default()
-                }]
-                .into(),
-                ..PartitionInfo::default()
-            })),
-            ..TableInfo::default()
-        };
-
-        let targets = StatsTarget::for_table(&table);
-        assert_eq!(targets.len(), 2);
-        assert_eq!(targets[0].physical_id, 10);
-        assert_eq!(targets[0].table.id, 10);
-        assert_eq!(targets[1].physical_id, 11);
-        assert_eq!(targets[1].table.id, 10);
-        assert_eq!(targets[1].table.update_ts, 99);
-    }
-
-    #[test]
-    fn needed_histogram_loading_skips_only_internal_columns() {
-        let item = |id, is_index| tidb_model::TableItemID {
-            table_id: 10,
-            id,
-            is_index,
-            is_sync_load_failed: false,
-        };
-        assert!(skips_internal_column(&item(-1, false)));
-        assert!(skips_internal_column(&item(0, false)));
-        assert!(!skips_internal_column(&item(1, false)));
-        assert!(!skips_internal_column(&item(-1, true)));
-    }
 }

@@ -55,7 +55,7 @@ tidb-failpoint = { path = "../../crates/tidb-failpoint", features = ["failpoints
 tidb-goruntime = { path = "../../crates/tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-infoschema-issyncer = { path = "../../crates/tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../../crates/tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../../crates/tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../../crates/tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../../crates/tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../../crates/tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../../crates/tidb-mathutil", features = ["intest"] }

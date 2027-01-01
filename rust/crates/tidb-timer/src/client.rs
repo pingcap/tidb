@@ -260,10 +260,7 @@ impl TimerClient for DefaultTimerClient {
                 if matches!(result, Err(TimerError::VersionNotMatch)) {
                     bg_logger().warn(
                         "failed to update timer for version not match, retry",
-                        &[Field::new(
-                            "timerID",
-                            tidb_log::Value::Str(timer_id.to_string()),
-                        )],
+                        &[Field::string("timerID", timer_id.to_string())],
                     );
                     return (true, result);
                 }

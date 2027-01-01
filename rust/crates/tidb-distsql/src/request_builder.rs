@@ -1078,13 +1078,9 @@ mod tests {
 
         let bound = request.bind(tidb_kv::TransportBinding::new()).unwrap();
         let analyze = request
-            .bind_with_request_source(
-                tidb_kv::TransportBinding::new(),
-                RequestSource {
-                    source_type: "stats".into(),
-                    ..Default::default()
-                },
-            )
+            .clone()
+            .with_request_source(RequestSource { source_type: "stats".into(), ..Default::default() })
+            .bind(tidb_kv::TransportBinding::new())
             .unwrap();
         for bound in [&bound, &analyze] {
             assert_eq!(

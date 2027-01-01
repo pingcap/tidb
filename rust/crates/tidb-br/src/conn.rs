@@ -24,7 +24,7 @@
 use std::sync::Arc;
 
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::metapb;
 
 use crate::config::KvConfig;
@@ -168,7 +168,7 @@ pub fn get_current_ts_from_pd_with_retry(ctx: &Context, pd_client: &dyn PdClient
                 Err(err) => {
                     tidb_log::warn(
                         "failed to get current TS from PD, retry it",
-                        &[Field::new("retry time", Value::U64(retry)), Field::new("error", Value::Str(err.to_string()))],
+                        &[Field::uint("retry time", retry), Field::string("error", err.to_string())],
                     );
                     Err(err)
                 }
@@ -177,7 +177,7 @@ pub fn get_current_ts_from_pd_with_retry(ctx: &Context, pd_client: &dyn PdClient
         &mut new_aggressive_pd_backoff_strategy(),
     );
     if let Err(err) = &res {
-        tidb_log::error("failed to get current TS from PD", &[Field::new("error", Value::Str(err.to_string()))]);
+        tidb_log::error("failed to get current TS from PD", &[Field::string("error", err.to_string())]);
     }
     res.map(|()| ts)
 }
@@ -211,9 +211,9 @@ pub fn handle_tikv_address(store: &metapb::Store, http_prefix: &str) -> Result<S
         tidb_log::warn(
             "store address and status address mismatch the host, we will use the store address as hostname",
             &[
-                Field::new("store", Value::U64(store.id)),
-                Field::new("status address", Value::Str(status_addr)),
-                Field::new("node address", Value::Str(node_addr)),
+                Field::uint("store", store.id),
+                Field::string("status address", status_addr),
+                Field::string("node address", node_addr),
             ],
         );
     }
@@ -297,12 +297,12 @@ fn go_http_status(s: tidb_go_http::StatusCode) -> String {
 /// Go `checkStoresAlive`: logs how many stores are up.
 fn check_stores_alive(ctx: &Context, pd_client: &dyn PdClient, behavior: StoreBehavior) -> Result<()> {
     let stores = get_all_tikv_stores(ctx, pd_client, behavior).inspect_err(|err| {
-        tidb_log::error("failed to get store", &[Field::new("error", Value::Str(err.to_string()))]);
+        tidb_log::error("failed to get store", &[Field::string("error", err.to_string())]);
     })?;
     let live = stores.iter().filter(|s| s.state == metapb::StoreState::Up as i32).count();
     tidb_log::info(
         "checked alive KV stores",
-        &[Field::new("aliveStores", Value::I64(live as i64)), Field::new("totalStores", Value::I64(stores.len() as i64))],
+        &[Field::int("aliveStores", live as i64), Field::int("totalStores", stores.len())],
     );
     Ok(())
 }
@@ -347,7 +347,7 @@ impl Mgr {
     /// # Errors
     /// The storage, PD, version, store or domain error.
     pub fn new(ctx: &Context, g: &dyn Glue, opts: MgrOptions<'_>) -> Result<Self> {
-        tidb_log::info("new mgr", &[Field::new("pdAddrs", Value::Str(format!("{:?}", opts.pd_addrs)))]);
+        tidb_log::info("new mgr", &[Field::string("pdAddrs", format!("{:?}", opts.pd_addrs))]);
         let storage = g.open()?;
         // Go `tikvStorage, ok := storage.(tikv.Storage)`.
         let tikv_store = storage
@@ -360,7 +360,7 @@ impl Mgr {
         let pd_http = tikv_store.pd_http_client().ok_or_else(|| errors::new(&errors::ERR_KV_NOT_TIKV))?;
         let runtime = Arc::clone(tikv_store.runtime());
         let controller = PdController::new(Arc::clone(&pd_client), pd_http, Arc::clone(&runtime)).inspect_err(|err| {
-            tidb_log::error("failed to create pd controller", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::error("failed to create pd controller", &[Field::string("error", err.to_string())]);
         })?;
         if opts.check_requirements {
             let res = match opts.version_checker {
@@ -492,7 +492,7 @@ impl Mgr {
             let bytes = resp.bytes().map_err(|e| errors::errorf(e.to_string()))?;
             if !merge_size.modified || !merge_keys.modified {
                 let (size, keys) = crate::config::parse_merge_region_size_from_config(&bytes).map_err(|e| {
-                    tidb_log::warn("Failed to parse region split size and keys from config", &[Field::new("error", Value::Str(e.clone()))]);
+                    tidb_log::warn("Failed to parse region split size and keys from config", &[Field::string("error", e.clone())]);
                     errors::errorf(e)
                 })?;
                 if merge_keys.value == DEFAULT_MERGE_REGION_KEY_COUNT || keys < merge_keys.value {
@@ -502,7 +502,7 @@ impl Mgr {
             }
             if !import.modified {
                 let threads = crate::config::parse_import_threads_from_config(&bytes).map_err(|e| {
-                    tidb_log::warn("Failed to parse import num-threads from config", &[Field::new("error", Value::Str(e.clone()))]);
+                    tidb_log::warn("Failed to parse import num-threads from config", &[Field::string("error", e.clone())]);
                     errors::errorf(e)
                 })?;
                 if threads > 0 {
@@ -515,7 +515,7 @@ impl Mgr {
             Ok(())
         });
         if let Err(err) = res {
-            tidb_log::warn("Failed to get config from TiKV; using default", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::warn("Failed to get config from TiKV; using default", &[Field::string("error", err.to_string())]);
         }
     }
 
@@ -528,7 +528,7 @@ impl Mgr {
         self.get_config_from_tikv(ctx, client, &mut |resp| {
             let bytes = resp.bytes().map_err(|e| errors::errorf(e.to_string()))?;
             let enable = crate::config::parse_log_backup_enable_from_config(&bytes).map_err(|e| {
-                tidb_log::warn("Failed to parse log-backup enable from config", &[Field::new("error", Value::Str(e.clone()))]);
+                tidb_log::warn("Failed to parse log-backup enable from config", &[Field::string("error", e.clone())]);
                 errors::errorf(e)
             })?;
             enabled = enabled && enable;

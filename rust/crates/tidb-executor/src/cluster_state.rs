@@ -1004,15 +1004,19 @@ fn required_columns(
 }
 
 /// This node's memory tables as a coprocessor plan reads them.
-struct ViewerMemTableSource<'a> {
+pub(crate) struct ViewerMemTableSource<'a> {
     viewer: &'a ViewerState,
     ctx: &'a crate::StmtContext,
     catalog: &'a SessionExtendedInfoSchema,
     registry: Option<&'a tidb_sessmgr::ProcessRegistry>,
 }
 
-impl crate::coprocessor::PbMemTableSource for ViewerMemTableSource<'_> {
-    fn mem_table_rows(
+impl ViewerMemTableSource<'_> {
+    /// Go `MemTableReaderExec`'s retriever for `table`.
+    ///
+    /// # Errors
+    /// The table's reader fails.
+    pub(crate) fn mem_table_rows(
         &self,
         table: &crate::coprocessor::PbMemTable,
     ) -> Result<Vec<Vec<Datum>>, String> {

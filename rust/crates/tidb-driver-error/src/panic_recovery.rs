@@ -139,7 +139,7 @@ pub fn panic_fields(name: &'static str, payload: &(dyn Any + Send)) -> [tidb_log
         ExecError::Internal(message) => message.into_owned(),
         error => crate::exec::to_mysql_error(error).error_string(),
     };
-    [tidb_log::Field::new(name, tidb_log::Value::Str(text)), tidb_logutil::zap_stack()]
+    [tidb_log::Field::string(name, text), tidb_logutil::zap_stack()]
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ use crate::sequence::{
 };
 use tidb_tablecodec::table_key::encode_meta_key;
 use tidb_kv::kv_storage::Storage;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_meta::key;
 use tidb_metrics::meta::{observe_operation, AUTOID_OPERATION_DURATION, GLOBAL_AUTO_ID, TABLE_AUTO_ID_ALLOC, TABLE_AUTO_ID_REBASE};
 
@@ -159,10 +159,10 @@ impl SequenceCounter for ClusterSequenceCounter {
         tidb_logutil::bg_logger().debug(
             "alloc sequence value",
             &[
-                Field::new(" from value", Value::U64(new_base as u64)),
-                Field::new("to value", Value::U64(new_end as u64)),
-                Field::new("table ID", Value::I64(self.table_id)),
-                Field::new("database ID", Value::I64(self.db_id)),
+                Field::uint(" from value", new_base as u64),
+                Field::uint("to value", new_end as u64),
+                Field::int("table ID", self.table_id),
+                Field::int("database ID", self.db_id),
             ],
         );
         Ok((new_base, new_end, round))

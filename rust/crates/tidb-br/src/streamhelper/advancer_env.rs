@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::logbackup;
 use tonic::transport::Channel;
 
@@ -455,7 +455,7 @@ pub fn get_log_backup_flush_interval_from_tikv_config(
         let interval = parse_log_backup_flush_interval_from_config(&resp).inspect_err(|err| {
             tidb_log::warn(
                 "failed to parse log-backup.max-flush-interval from TiKV config",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
         })?;
         if store_count == 0 || interval < min {
@@ -472,9 +472,9 @@ pub fn get_log_backup_flush_interval_from_tikv_config(
         tidb_log::warn(
             "TiKV log-backup.max-flush-interval is not consistent; use the max value for resolve lock",
             &[
-                Field::new("stores", Value::I64(store_count)),
-                Field::new("min-flush-interval", Value::Str(format!("{min:?}"))),
-                Field::new("max-flush-interval", Value::Str(format!("{max:?}"))),
+                Field::int("stores", store_count),
+                Field::string("min-flush-interval", format!("{min:?}")),
+                Field::string("max-flush-interval", format!("{max:?}")),
             ],
         );
     }

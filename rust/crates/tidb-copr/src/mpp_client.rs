@@ -998,10 +998,10 @@ pub(crate) async fn mpp_backoff(
 #[must_use]
 pub fn mpp_error_fields(meta: &TaskMeta, error: String) -> [tidb_log::Field; 4] {
     [
-        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-        tidb_log::Field::new("timestamp", tidb_log::Value::U64(meta.start_ts)),
-        tidb_log::Field::new("task", tidb_log::Value::I64(meta.task_id)),
-        tidb_log::Field::new("mpp-version", tidb_log::Value::I64(meta.mpp_version)),
+        tidb_log::Field::string("error", error),
+        tidb_log::Field::uint("timestamp", meta.start_ts),
+        tidb_log::Field::int("task", meta.task_id),
+        tidb_log::Field::int("mpp-version", meta.mpp_version),
     ]
 }
 
@@ -1020,7 +1020,7 @@ pub(crate) async fn invalidate_mpp_retry_regions<S: tikv_client::PdClient>(
             if index < logged || all_logged {
                 tidb_logutil::bg_logger().info(
                     "invalid region because tiflash detected stale region",
-                    &[tidb_log::Field::new("region id", tidb_log::Value::Str(id.to_string()))],
+                    &[tidb_log::Field::string("region id", id.to_string())],
                 );
             }
             pd.invalidate_cached_region_with_reason(
@@ -1374,10 +1374,10 @@ async fn cancel_mpp_task<S: tikv_client::PdClient>(target: &MppTarget<S>, meta: 
         tidb_logutil::bg_logger().warn(
             "cancel task error",
             &[
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                tidb_log::Field::new("query id", tidb_log::Value::U64(start_ts)),
-                tidb_log::Field::new("on addr", tidb_log::Value::Str(target.address.clone())),
-                tidb_log::Field::new("mpp-version", tidb_log::Value::I64(mpp_version)),
+                tidb_log::Field::string("error", error.to_string()),
+                tidb_log::Field::uint("query id", start_ts),
+                tidb_log::Field::string("on addr", target.address.clone()),
+                tidb_log::Field::int("mpp-version", mpp_version),
             ],
         );
     }

@@ -66,7 +66,7 @@ use crate::AutoIdCall;
 use crate::{advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::CtxError;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_meta::key;
 use tidb_metrics::meta::{observe_operation, AUTOID_OPERATION_DURATION, GLOBAL_AUTO_ID, TABLE_AUTO_ID_ALLOC, TABLE_AUTO_ID_REBASE};
 use tidb_metrics::session::AUTO_ID_REQ_DURATION;
@@ -238,12 +238,12 @@ impl RpcRetryLogState {
     /// The fields every line of the request starts with.
     fn fields(&self) -> Vec<Field> {
         vec![
-            Field::new("category", Value::Str("autoid client".to_owned())),
-            Field::new("autoid-request-id", Value::U64(self.request_id)),
-            Field::new("operation", Value::Str(self.operation.to_owned())),
-            Field::new("keyspace-id", Value::U64(u64::from(self.keyspace_id))),
-            Field::new("db-id", Value::I64(self.db_id)),
-            Field::new("table-id", Value::I64(self.table_id)),
+            Field::string("category", "autoid client"),
+            Field::uint("autoid-request-id", self.request_id),
+            Field::string("operation", self.operation),
+            Field::uint("keyspace-id", self.keyspace_id),
+            Field::int("db-id", self.db_id),
+            Field::int("table-id", self.table_id),
             Field::duration("request-elapsed", self.request_started.elapsed()),
         ]
     }
@@ -256,7 +256,7 @@ impl RpcRetryLogState {
         self.active = true;
         self.request_id = RPC_RETRY_REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
         let mut fields = self.fields();
-        fields.push(Field::new("rpc-error-count", Value::I64(self.rpc_error_count as i64)));
+        fields.push(Field::int("rpc-error-count", self.rpc_error_count as i64));
         tidb_logutil::bg_logger().info("autoid request entered RPC retry", &fields);
     }
 
@@ -270,8 +270,8 @@ impl RpcRetryLogState {
             Err(_) => "failed",
         };
         let mut fields = self.fields();
-        fields.push(Field::new("rpc-error-count", Value::I64(self.rpc_error_count as i64)));
-        fields.push(Field::new("outcome", Value::Str(outcome.to_owned())));
+        fields.push(Field::int("rpc-error-count", self.rpc_error_count as i64));
+        fields.push(Field::string("outcome", outcome));
         if let Err(error) = result {
             fields.push(tidb_logutil::zap_error(error));
         }
@@ -283,9 +283,9 @@ impl RpcRetryLogState {
         let mut fields = self.fields();
         fields.extend([
             Field::duration("rpc-retry-elapsed", elapsed),
-            Field::new("rpc-error-count", Value::I64(error_count as i64)),
-            Field::new("outcome", Value::Str("fast-failed".to_owned())),
-            Field::new("action", Value::Str(RPC_RETRY_ACTION.to_owned())),
+            Field::int("rpc-error-count", error_count as i64),
+            Field::string("outcome", "fast-failed"),
+            Field::string("action", RPC_RETRY_ACTION),
             tidb_logutil::zap_error(error),
         ]);
         tidb_logutil::bg_logger().warn("autoid request stopped after reaching RPC retry limit", &fields);
@@ -312,7 +312,7 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
         }
     }
 
-    /// Go `singlePointAlloc.Alloc`: retry an RPC generation, but let caller
+    /// Go `singlePointAlloc.Alloc`, where `n` 0 asks for the next ID: retry an RPC generation, but let caller
     /// cancellation/deadline win before connection reset or backoff.
     pub fn alloc(
         &self,
@@ -336,7 +336,7 @@ impl<C: AutoIdServiceRpc + ?Sized> SinglePointAlloc<C> {
     ) -> Result<(i64, i64), AutoIdServiceError> {
         // Go `singlePointAlloc.alloc`'s region.
         let _region = tidb_tracing::start_thread_region_ex("autoid.Alloc");
-        tidb_logutil::bg_logger().info("alloc autoid", &[Field::new("dbID", Value::I64(db_id))]);
+        tidb_logutil::bg_logger().info("alloc autoid", &[Field::int("dbID", db_id)]);
         if !(1..=65_535).contains(&increment) || !(1..=65_535).contains(&offset) {
             return Err(AutoIdServiceError::InvalidIncrementAndOffset { increment, offset });
         }
@@ -591,31 +591,6 @@ impl<C: AutoIdServiceRpc + ?Sized> std::fmt::Debug for SinglePointAlloc<C> {
         f.debug_struct("SinglePointAlloc")
             .field("binding", &self.binding)
             .finish_non_exhaustive()
-    }
-}
-impl<C: AutoIdServiceRpc + ?Sized> crate::AutoIdService for SinglePointAlloc<C> {
-    fn alloc(
-        &self,
-        call: &AutoIdCall,
-        n: u64,
-        increment: u64,
-        offset: u64,
-    ) -> Result<(u64, u64), AutoIdStoreError> {
-        self.alloc(call, n, increment as i64, offset as i64)
-            .map(|(min, max)| (min as u64, max as u64))
-            .map_err(Into::into)
-    }
-    fn rebase(
-        &self,
-        call: &AutoIdCall,
-        base: u64,
-        force: bool,
-    ) -> Result<(), AutoIdStoreError> {
-        self.rebase(call, base as i64, force)
-            .map_err(Into::into)
-    }
-    fn base(&self) -> u64 {
-        self.last_allocated() as u64
     }
 }
 

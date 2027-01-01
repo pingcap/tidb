@@ -706,7 +706,7 @@ fn test_materialized_view_refresh_fast_updates_stats_modify_count() {
     ]);
     let id = latest_table(&stack, "mv_fast_stats").id;
     // Go `dom.StatsHandle().DumpStatsDeltaToKV(true)`.
-    let dump = |stack: &UnistoreClusterStack| stack.factory.dump_stats_delta_to_kv(true, &[]).expect("the delta flush succeeds");
+    let dump = |stack: &UnistoreClusterStack| stack.factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[]).expect("the delta flush succeeds");
     dump(&stack);
     must_exec_all(&mut tk, &["analyze table mv_fast_stats"]);
     let meta = format!("select modify_count, count from mysql.stats_meta where table_id = {id}");

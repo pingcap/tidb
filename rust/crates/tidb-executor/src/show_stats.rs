@@ -478,23 +478,21 @@ pub(crate) fn fetch_show_histograms_in_flight<S: ShowExec + ?Sized>(session: &mu
 /// under the table's ID in static pruning too, so a partitioned table always
 /// has its "global" rows.
 pub(crate) fn fetch_show_column_stats_usage<S: ShowExec + ?Sized>(session: &mut S) -> Result<Rows, DriverError> {
-    let Some(provider) = session.column_stats_usage_provider() else {
+    let Some(stats_usage) = session.stats_usage() else {
         return Ok(Vec::new());
     };
-    let col_stats_map = provider
-        .load_column_stats_usage(&session.session_time_zone())
-        .map_err(DriverError::unsupported)?;
+    let col_stats_map = stats_usage.load_column_stats_usage(&session.session_time_zone())?;
     session.with_catalog_mut(|catalog| {
         let mut rows = Vec::new();
         for_each_physical_table(catalog, true, |name, table_id, table| {
             for column in table.read().columns.iter_deref() {
                 let column = column.read();
                 let item = TableItemID { table_id, id: column.id, is_index: false, is_sync_load_failed: false };
-                if let Some((last_used_at, last_analyzed_at)) = col_stats_map.get(&item) {
+                if let Some(usage) = col_stats_map.get(&item) {
                     rows.push(name.row([
                         text(column.name.original()),
-                        last_used_at.map_or(Datum::Null, Datum::Time),
-                        last_analyzed_at.map_or(Datum::Null, Datum::Time),
+                        usage.last_used_at.map_or(Datum::Null, Datum::Time),
+                        usage.last_analyzed_at.map_or(Datum::Null, Datum::Time),
                     ]));
                 }
             }

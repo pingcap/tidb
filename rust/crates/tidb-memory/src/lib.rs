@@ -38,7 +38,7 @@ pub use global_analyze::{
     GLOBAL_PANIC_STORAGE_EXCEED, LABEL_FOR_ANALYZE_MEMORY, LABEL_FOR_GLOBAL_MEMORY,
 };
 pub use action::{
-    mem_exceed_error, ActionOnExceed, ActionWithPriority, ArcAction, BaseOomAction, LogOnExceed,
+    mem_exceed_error, ActionOnExceed, ActionWithPriority, ArcAction, BaseOomAction, LogHook, LogOnExceed,
     PanicOnExceed,
     DEF_CURSOR_FETCH_SPILL_PRIORITY, DEF_LOG_PRIORITY, DEF_PANIC_PRIORITY, DEF_RATE_LIMIT_PRIORITY,
     DEF_SPILL_PRIORITY,
@@ -75,7 +75,7 @@ pub use process::{
     SERVER_MEMORY_LIMIT_SESS_MIN_SIZE,
 };
 pub use tracker::{
-    bytes_to_string, format_bytes, KillSignalTransport, Tracker, DEF_MEM_QUOTA_QUERY,
+    bytes_to_string, format_bytes, Tracker, DEF_MEM_QUOTA_QUERY,
     LABEL_FOR_CHUNK_DATA_IN_DISK_BY_CHUNKS, LABEL_FOR_CHUNK_DATA_IN_DISK_BY_ROWS,
     LABEL_FOR_INDEX_JOIN_INNER_WORKER, LABEL_FOR_INDEX_WORKER,
     LABEL_FOR_APPLY_CACHE, LABEL_FOR_CHUNK_LIST, LABEL_FOR_CTE_STORAGE, LABEL_FOR_CURSOR_FETCH, LABEL_FOR_INNER_LIST, LABEL_FOR_INNER_TABLE, LABEL_FOR_OUTER_LIST, LABEL_FOR_OUTER_TABLE,

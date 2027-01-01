@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tidb_datatype::{from_go_time, Datum, Time, TimeType};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use tidb_logutil::bg_logger;
 use tidb_memory::Tracker;
@@ -141,19 +141,14 @@ fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn Manager) {
                                 "global memory controller failed to kill the top-consumer in {seconds}s"
                             ),
                             &[
-                                Field::new("conn", Value::U64(info.id)),
-                                Field::new("sql digest", Value::Str(info.digest.clone())),
-                                Field::new(
-                                    "sql text",
-                                    Value::Str(truncate_chars(&info.info, 100).to_owned()),
-                                ),
-                                Field::new(
+                                Field::uint("conn", info.id),
+                                Field::string("sql digest", info.digest.clone()),
+                                Field::string("sql text", truncate_chars(&info.info, 100)),
+                                Field::int(
                                     "sql memory usage",
-                                    Value::I64(
-                                        info.mem_tracker
+                                    info.mem_tracker
                                             .as_ref()
                                             .map_or(0, |t| t.bytes_consumed()),
-                                    ),
                                 ),
                             ],
                         );
@@ -237,18 +232,12 @@ fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn Manager) {
                 bg_logger().warn(
                     "global memory controller tries to kill the top1 memory consumer",
                     &[
-                        Field::new("conn", Value::U64(info.id)),
-                        Field::new("sql digest", Value::Str(info.digest.clone())),
-                        Field::new(
-                            "sql text",
-                            Value::Str(truncate_chars(&info.info, 100).to_owned()),
-                        ),
-                        Field::new("tidb_server_memory_limit", Value::U64(bt)),
-                        Field::new("heap inuse", Value::U64(heap_inuse)),
-                        Field::new(
-                            "sql memory usage",
-                            Value::I64(info.mem_tracker.as_ref().map_or(0, |t| t.bytes_consumed())),
-                        ),
+                        Field::uint("conn", info.id),
+                        Field::string("sql digest", info.digest.clone()),
+                        Field::string("sql text", truncate_chars(&info.info, 100)),
+                        Field::uint("tidb_server_memory_limit", bt),
+                        Field::uint("heap inuse", heap_inuse),
+                        Field::int("sql memory usage", info.mem_tracker.as_ref().map_or(0, |t| t.bytes_consumed())),
                     ],
                 );
                 s.session_id = session_id;
@@ -279,10 +268,7 @@ fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn Manager) {
             }
             bg_logger().warn(
                 "global memory controller tries to kill the top1 memory consumer, but no one larger than tidb_server_memory_limit_sess_min_size is found",
-                &[Field::new(
-                    "tidb_server_memory_limit_sess_min_size",
-                    Value::U64(limit_sess_min_size),
-                )],
+                &[Field::uint("tidb_server_memory_limit_sess_min_size", limit_sess_min_size)],
             );
             s.last_log_time = Some(now);
         }

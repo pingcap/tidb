@@ -59,13 +59,13 @@ pub trait DomainSysSession:
         tables: Vec<tidb_infoschema::cluster_catalog::TableWithDB>,
     ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, String>;
 
-    /// Go `GetSessionVars().SnapshotInfoschema = schema` while `SnapshotTS`
-    /// is 0: the statements plan with `schema` and read the current data.
-    fn set_snapshot_info_schema(&self, schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>);
-
     /// Go `BindAnalyzeStatsHandle`: supplies a handle for one ANALYZE
-    /// statement on a session without a domain; `None` ends the binding.
-    fn bind_analyze_stats_handle(&self, handle: Option<AnalyzeHandleWithoutCache>);
+    /// statement on a session without a domain. The answer is the handle
+    /// bound before, which Go's restore function binds again.
+    fn bind_analyze_stats_handle(
+        &self,
+        handle: Option<Arc<tidb_stats_handle_analyze::Handle>>,
+    ) -> Option<Arc<tidb_stats_handle_analyze::Handle>>;
 
     /// Go `ddlHandlerImpl.HandleDDLEvent`'s statistics writes for one schema
     /// change, in this session's transaction.
@@ -112,47 +112,20 @@ pub fn exec_sql<S: tidb_syssession::SessionContext + ?Sized>(
         .map_err(|error| error.to_string())
 }
 
-/// What Go's `analyze.NewHandleWithoutCache` is made from, and the process
-/// its analyze jobs name: a statistics handle whose session has no domain.
-#[derive(Clone)]
-pub struct AnalyzeHandleWithoutCache {
-    /// Go `Handle.SessionPool`.
-    pub pool: Arc<DomainSysSessionPool>,
-    /// Go `leaseGetter.Lease()`.
-    pub stats_lease: std::time::Duration,
-    /// Go `dispatcherJobRecorder.procID`.
-    pub process_id: u64,
-}
-
-/// Go `vars.SnapshotInfoschema = is` with its deferred `= nil`: the binding
-/// ends when the answer drops.
-#[must_use]
-pub fn with_snapshot_info_schema<'a>(
-    sctx: &'a dyn DomainSysSession,
-    schema: &tidb_infoschema::SessionExtendedInfoSchema,
-) -> impl Drop + 'a {
-    struct Clear<'a>(&'a dyn DomainSysSession);
-    impl Drop for Clear<'_> {
-        fn drop(&mut self) {
-            self.0.set_snapshot_info_schema(None);
-        }
-    }
-    sctx.set_snapshot_info_schema(Some(schema));
-    Clear(sctx)
-}
-
 /// Go `domain.BindAnalyzeStatsHandle(sctx, handle)` with its deferred
 /// `restore()`: the binding ends when the answer drops.
 #[must_use]
-pub fn with_analyze_stats_handle(sctx: &dyn DomainSysSession, handle: AnalyzeHandleWithoutCache) -> impl Drop + '_ {
-    struct Restore<'a>(&'a dyn DomainSysSession);
+pub fn with_analyze_stats_handle(
+    sctx: &dyn DomainSysSession,
+    handle: Arc<tidb_stats_handle_analyze::Handle>,
+) -> impl Drop + '_ {
+    struct Restore<'a>(&'a dyn DomainSysSession, Option<Arc<tidb_stats_handle_analyze::Handle>>);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            self.0.bind_analyze_stats_handle(None);
+            self.0.bind_analyze_stats_handle(self.1.take());
         }
     }
-    sctx.bind_analyze_stats_handle(Some(handle));
-    Restore(sctx)
+    Restore(sctx, sctx.bind_analyze_stats_handle(Some(handle)))
 }
 
 /// Go `Domain.AdvancedSysSessionPool()`.
@@ -164,6 +137,7 @@ pub type DxfSessionPool = tidb_syssession::AdvancedSessionPool<dyn tidb_dxf_stor
 
 /// [`StatsPool`] owning its pool, for work that outlives a borrow of the
 /// domain (the init-stats range workers' threads).
+#[derive(Clone)]
 pub struct OwnedStatsPool(pub std::sync::Arc<DomainSysSessionPool>);
 
 impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for OwnedStatsPool {
@@ -176,6 +150,21 @@ impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for OwnedSta
             session_pool: Some(&self.0),
         }
         .call_with_sctx(f, flags)
+    }
+}
+
+/// Go `statsHandle.SPool()`, the pool [`tidb_stats_handle::Handle`] is made
+/// with: the domain owns the handle, so it holds the domain weakly.
+pub struct DomainStatsPool(pub Arc<std::sync::OnceLock<std::sync::Weak<crate::domain::Domain>>>);
+
+impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for DomainStatsPool {
+    fn call_with_sctx(
+        &self,
+        f: &mut dyn FnMut(&dyn tidb_stats_handle_util::StatsSessionContext) -> Result<(), tidb_sqlexec::SqlExecError>,
+        flags: &[i32],
+    ) -> Result<(), tidb_terror::MysqlError> {
+        let pool = self.0.get().and_then(std::sync::Weak::upgrade).map(|domain| domain.advanced_sys_session_pool());
+        StatsPool { session_pool: pool.as_ref() }.call_with_sctx(f, flags)
     }
 }
 

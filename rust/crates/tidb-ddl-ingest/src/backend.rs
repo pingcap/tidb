@@ -131,7 +131,7 @@ impl LitBackendCtx {
                 Err(e) => {
                     bg_logger().warn(
                         "build ingest engine failed",
-                        &[self.log_job_id(), Field::new("index ID", Value::I64(*id)), zap_error(&e)],
+                        &[self.log_job_id(), Field::int("index ID", *id), zap_error(&e)],
                     );
                     for e in opened {
                         let _ = e.close(true);
@@ -158,14 +158,14 @@ impl LitBackendCtx {
             &[
                 self.log_job_id(),
                 index_ids_field(index_ids),
-                Field::new("current memory usage", Value::I64(self.mem_root.current_usage())),
-                Field::new("memory limitation", Value::I64(self.mem_root.max_memory_quota())),
+                Field::int("current memory usage", self.mem_root.current_usage()),
+                Field::int("memory limitation", self.mem_root.max_memory_quota()),
             ],
         );
         Ok(opened)
     }
     fn log_job_id(&self) -> Field {
-        Field::new("job ID", Value::I64(self.job_id))
+        Field::int("job ID", self.job_id)
     }
     /// Go `litBackendCtx.IngestIfQuotaExceeded`.
     pub fn ingest_if_quota_exceeded(
@@ -268,14 +268,14 @@ impl LitBackendCtx {
     /// Go `litBackendCtx.unsafeImportAndReset`.
     fn unsafe_import_and_reset(&self, ctx: &Context, e: &EngineInfo) -> Result<()> {
         let logger = bg_logger().with_fields(&[Field::string("engineUUID", uuid::Uuid::from_bytes(e.uuid).to_string())]);
-        let index_id = || Field::new("index ID", Value::I64(e.index_id));
+        let index_id = || Field::int("index ID", e.index_id);
         let usage_info = || Field::string("usage info", self.disk_root.usage_info());
         logger.info("do a partial import data into the storage", &[index_id(), usage_info()]);
         let generation = e.flushed_generation();
         let ingest_ts = self.get_import_ts();
         logger.info(
             "set ingest ts before import",
-            &[Field::new("jobID", Value::I64(self.job_id)), Field::new("ts", Value::U64(ingest_ts))],
+            &[Field::int("jobID", self.job_id), Field::uint("ts", ingest_ts)],
         );
         self.backend
             .set_ts_before_import_engine(e.uuid, ingest_ts)
@@ -331,7 +331,7 @@ impl LitBackendCtx {
         // Go `handleErrorAfterCollectRemoteDuplicateRows`.
         let handle_error = |error: tidb_ingestor_ingestctrl::Error| {
             let [table_name, index_id] =
-                [Field::string("table", table.name.original()), Field::new("index ID", Value::I64(index_id))];
+                [Field::string("table", table.name.original()), Field::int("index ID", index_id)];
             match crate::util::try_convert_to_key_exists_err(error.into(), &index.read(), table) {
                 duplicate @ Error::Database(_) => {
                     bg_logger().error("remote duplicate index key exist", &[table_name, index_id]);
@@ -411,9 +411,9 @@ impl LitBackendCtx {
         bg_logger().info(
             "close one backend for DDL job",
             &[
-                Field::new("jobID", Value::I64(self.job_id)),
-                Field::new("current memory usage", Value::I64(self.mem_root.current_usage())),
-                Field::new("max memory quota", Value::I64(self.mem_root.max_memory_quota())),
+                Field::int("jobID", self.job_id),
+                Field::int("current memory usage", self.mem_root.current_usage()),
+                Field::int("max memory quota", self.mem_root.max_memory_quota()),
             ],
         );
         self.disk_root.remove(self.job_id);

@@ -741,11 +741,11 @@ fn test_purge_materialized_view_log_updates_stats_meta_row_count() {
     let mlog_id = mlog_table_id(&stack, "$mlog$t_purge_stats_meta");
     must_exec_all(&mut tk, &["insert into t_purge_stats_meta values (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)"]);
     let stats_meta = format!("select modify_count, count from mysql.stats_meta where table_id = {mlog_id}");
-    stack.factory.dump_stats_delta_to_kv(true, &[]).unwrap();
+    stack.factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[]).unwrap();
     assert_eq!(super::refresh::go_check(&mut tk, &stats_meta), vec!["5 5"]);
     must_exec_all(&mut tk, &["purge materialized view log on t_purge_stats_meta"]);
     assert_eq!(single_value(&mut tk, "select count(*) from `$mlog$t_purge_stats_meta`"), "0");
-    stack.factory.dump_stats_delta_to_kv(true, &[]).unwrap();
+    stack.factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[]).unwrap();
     assert_eq!(super::refresh::go_check(&mut tk, &stats_meta), vec!["10 0"]);
 }
 

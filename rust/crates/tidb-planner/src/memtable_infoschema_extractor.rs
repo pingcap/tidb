@@ -351,7 +351,7 @@ impl InfoSchemaBaseExtractor {
                         tidb_logutil::bg_logger().warn(
                             "compile regexp failed in infoSchema extractor",
                             &[
-                                tidb_log::Field::new("pattern", tidb_log::Value::Str(pattern.clone())),
+                                tidb_log::Field::string("pattern", pattern.clone()),
                                 tidb_logutil::zap_error(error.to_string()),
                             ],
                         );
@@ -533,8 +533,8 @@ impl InfoSchemaBaseExtractor {
                 tidb_logutil::bg_logger().warn(
                     "schema not found for table info",
                     &[
-                        tidb_log::Field::new("tableID", tidb_log::Value::I64(id)),
-                        tidb_log::Field::new("dbID", tidb_log::Value::I64(db_id)),
+                        tidb_log::Field::int("tableID", id),
+                        tidb_log::Field::int("dbID", db_id),
                     ],
                 );
                 continue;

@@ -476,23 +476,17 @@ pub fn replace_logger(cfg: &LogConfig, core_fields: &[Field]) -> Result<(), Stri
 
 /// Go `WithConnID`: a logger carrying `conn`.
 pub fn with_conn_id(base: &Logger, conn_id: u64) -> Logger {
-    base.with_fields(&[Field::new(LOG_FIELD_CONN, tidb_log::Value::U64(conn_id))])
+    base.with_fields(&[Field::uint(LOG_FIELD_CONN, conn_id)])
 }
 
 /// Go `WithSessionAlias`.
 pub fn with_session_alias(base: &Logger, alias: &str) -> Logger {
-    base.with_fields(&[Field::new(
-        LOG_FIELD_SESSION_ALIAS,
-        tidb_log::Value::Str(alias.to_string()),
-    )])
+    base.with_fields(&[Field::string(LOG_FIELD_SESSION_ALIAS, alias.to_string())])
 }
 
 /// Go `WithCategory`.
 pub fn with_category(base: &Logger, category: &str) -> Logger {
-    base.with_fields(&[Field::new(
-        LOG_FIELD_CATEGORY,
-        tidb_log::Value::Str(category.to_string()),
-    )])
+    base.with_fields(&[Field::string(LOG_FIELD_CATEGORY, category.to_string())])
 }
 
 /// Trace info attached to logs. Go's `logutil` imports this straight from
@@ -504,16 +498,10 @@ pub fn fields_from_trace_info(info: Option<&TraceInfo>) -> Vec<Field> {
     let Some(info) = info else { return Vec::new() };
     let mut fields = Vec::with_capacity(2);
     if info.connection_id != 0 {
-        fields.push(Field::new(
-            LOG_FIELD_CONN,
-            tidb_log::Value::U64(info.connection_id),
-        ));
+        fields.push(Field::uint(LOG_FIELD_CONN, info.connection_id));
     }
     if !info.session_alias.is_empty() {
-        fields.push(Field::new(
-            LOG_FIELD_SESSION_ALIAS,
-            tidb_log::Value::Str(info.session_alias.clone()),
-        ));
+        fields.push(Field::string(LOG_FIELD_SESSION_ALIAS, info.session_alias.clone()));
     }
     fields
 }
@@ -533,11 +521,8 @@ pub fn with_trace_fields(base: &Logger, info: Option<&TraceInfo>) -> Logger {
     match info {
         None => base.clone(),
         Some(info) => base.with_fields(&[
-            Field::new(LOG_FIELD_CONN, tidb_log::Value::U64(info.connection_id)),
-            Field::new(
-                LOG_FIELD_SESSION_ALIAS,
-                tidb_log::Value::Str(info.session_alias.clone()),
-            ),
+            Field::uint(LOG_FIELD_CONN, info.connection_id),
+            Field::string(LOG_FIELD_SESSION_ALIAS, info.session_alias.clone()),
         ]),
     }
 }
@@ -590,7 +575,7 @@ pub fn log_env_variables() {
     if !fields.is_empty() {
         let rendered: Vec<Field> = fields
             .iter()
-            .map(|f| Field::new(f.key, tidb_log::Value::Str(f.value.clone())))
+            .map(|f| Field::string(f.key, f.value.clone()))
             .collect();
         bg_logger().info("using proxy config", &rendered);
     }
@@ -693,7 +678,7 @@ impl From<Logger> for SampledLogger {
 
 fn sampled(base: Logger, tick: Duration, first: u64, fields: &[Field]) -> SampledLogger {
     let mut with = fields.to_vec();
-    with.push(Field::new("sampled", tidb_log::Value::Str(String::new())));
+    with.push(Field::string("sampled", String::new()));
     SampledLogger {
         inner: base.with_fields(&with),
         tick,
@@ -735,7 +720,6 @@ pub fn sample_err_verbose_logger_factory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_log::Value;
 
     // The Go test binary runs these sequentially; the global-logger state
     // demands the same here. The guard is crate-wide because any test that
@@ -756,19 +740,19 @@ mod tests {
     fn test_logger_output(logger: &Logger, file: &str, pattern: &str) {
         logger.debug(
             "debug msg",
-            &[Field::new("test with key", Value::Str("true".into()))],
+            &[Field::string("test with key", "true")],
         );
         logger.info(
             "info msg",
-            &[Field::new("test with key", Value::Str("true".into()))],
+            &[Field::string("test with key", "true")],
         );
         logger.warn(
             "warn msg",
-            &[Field::new("test with key", Value::Str("true".into()))],
+            &[Field::string("test with key", "true")],
         );
         logger.error(
             "error msg",
-            &[Field::new("test with key", Value::Str("true".into()))],
+            &[Field::string("test with key", "true")],
         );
 
         let content = std::fs::read_to_string(file).unwrap();
@@ -812,8 +796,8 @@ mod tests {
 
         init_logger(&conf).unwrap();
         let logger = bg_logger().with_fields(&[
-            Field::new("conn", Value::I64(123)),
-            Field::new("session_alias", Value::Str("alias456".into())),
+            Field::int("conn", 123),
+            Field::string("session_alias", "alias456"),
         ]);
         test_logger_output(&logger, &filename, &with_trace_pattern);
 
@@ -845,7 +829,7 @@ mod tests {
 
         init_logger(&conf).unwrap();
         let logger =
-            bg_logger().with_fields(&[Field::new("ctxKey", Value::Str("ctxValue".into()))]);
+            bg_logger().with_fields(&[Field::string("ctxKey", "ctxValue")]);
         test_logger_output(&logger, &filename, &key_val_pattern);
     }
 
@@ -862,7 +846,7 @@ mod tests {
         let conf = new_log_config("info", DEFAULT_LOG_FORMAT, "", "", file_cfg, false);
         init_logger_with_core_fields(
             &conf,
-            &[Field::new("coreKey", Value::Str("coreValue".into()))],
+            &[Field::string("coreKey", "coreValue")],
         )
         .unwrap();
 
@@ -981,7 +965,7 @@ mod tests {
         );
         init_logger(&conf).unwrap();
         slow_query_logger().info("123", &[]);
-        general_logger().info("GENERAL LOG", &[Field::new("test", Value::I64(123))]);
+        general_logger().info("GENERAL LOG", &[Field::int("test", 123)]);
 
         let content = std::fs::read_to_string(&filename).unwrap();
         assert!(content.contains("# Time"), "content: {content}");
@@ -1043,7 +1027,7 @@ mod tests {
         init_logger(&conf).unwrap();
         let sql = tidb_hack::raw_bytes::bytes_to_str(b"select 'caf\xe9'");
         slow_query_logger().info(&sql, &[]);
-        bg_logger().info("raw", &[Field::new("sql", Value::Str(sql.to_string())), Field::new("word", Value::Str(sql[8..].to_owned()))]);
+        bg_logger().info("raw", &[Field::string("sql", sql.to_string()), Field::string("word", &sql[8..])]);
         let written = std::fs::read(&slow).unwrap();
         assert!(written.ends_with(b"select 'caf\xe9'\n"), "{written:?}");
         let written = String::from_utf8(std::fs::read(&general).unwrap()).unwrap();
@@ -1064,7 +1048,7 @@ mod tests {
         init_logger(&conf).unwrap();
 
         slow_query_logger()
-            .with_fields(&[Field::new("conn", Value::U64(1))])
+            .with_fields(&[Field::uint("conn", 1)])
             .info("slow fields", &[]);
         let content = std::fs::read_to_string(&filename).unwrap();
         assert!(content.starts_with("# Time:"), "content: {content}");
@@ -1198,7 +1182,7 @@ mod tests {
         let fac = sample_logger_factory(
             Duration::from_secs(60),
             3,
-            vec![Field::new(LOG_FIELD_CATEGORY, Value::Str("ddl".into()))],
+            vec![Field::string(LOG_FIELD_CATEGORY, "ddl")],
         );
         for _ in 0..100 {
             fac().info("sample log test", &[]);
@@ -1450,10 +1434,10 @@ mod tests {
         bg_logger().info(
             "server is running MySQL protocol",
             &[
-                Field::new("addr", Value::Str("0.0.0.0:4000".into())),
-                Field::new("listening on addr", Value::Str("a b".into())),
-                Field::new("quote", Value::Str("x\"y".into())),
-                Field::new("conn", Value::U64(7)),
+                Field::string("addr", "0.0.0.0:4000"),
+                Field::string("listening on addr", "a b"),
+                Field::string("quote", "x\"y"),
+                Field::uint("conn", 7),
             ],
         );
         bg_logger().info("acquireServerID", &[]);
@@ -1605,7 +1589,7 @@ mod tests {
 /// zap `zap.Error(err)` under TiDB's default `disable-error-stack`: an
 /// `error` field carrying the error text.
 pub fn zap_error(error: impl std::fmt::Display) -> tidb_log::Field {
-    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))
+    tidb_log::Field::string("error", error.to_string())
 }
 
 /// Go `terror.Log`: an error nobody else reports.
@@ -1616,10 +1600,7 @@ pub fn terror_log(error: impl std::fmt::Display) {
 
 /// zap `zap.Stack("stack")`: the current stack trace.
 pub fn zap_stack() -> tidb_log::Field {
-    tidb_log::Field::new(
-        "stack",
-        tidb_log::Value::Str(std::backtrace::Backtrace::force_capture().to_string()),
-    )
+    tidb_log::Field::string("stack", std::backtrace::Backtrace::force_capture().to_string())
 }
 
 /// The text a panic was raised with (Go's recovered value printed).
@@ -1630,7 +1611,7 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 /// zap `zap.Any(name, r)` of a recovered panic value, `name` being the key
 /// each of Go's sites gives it.
 pub fn panic_field(name: &'static str, payload: &(dyn std::any::Any + Send)) -> tidb_log::Field {
-    tidb_log::Field::new(name, tidb_log::Value::Str(panic_text(payload)))
+    tidb_log::Field::string(name, panic_text(payload))
 }
 
 /// Serializes tests that touch the process-wide logger: `logutil`'s tests
@@ -1680,6 +1661,6 @@ pub fn log_with_recovery(panic: &(dyn std::any::Any + Send)) {
 pub fn log_wait_group_panic(panic: &(dyn std::any::Any + Send)) {
     bg_logger().error(
         "panic in the wait group",
-        &[Field::new("recover", tidb_log::Value::Str(panic_text(panic))), zap_stack()],
+        &[Field::string("recover", panic_text(panic)), zap_stack()],
     );
 }

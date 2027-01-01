@@ -481,7 +481,7 @@ impl OwnerInner {
     fn watch_owner(&self, ctx: &Context, etcd_session: &Session, key: &str, curr_rev: i64) -> Result<(), String> {
         let logger = self
             .logger
-            .with_fields(&[tidb_log::Field::string("ownerKey", key), Field::new("currRev", Value::I64(curr_rev))]);
+            .with_fields(&[tidb_log::Field::string("ownerKey", key), Field::int("currRev", curr_rev)]);
         let count = |result: &str| WATCH_OWNER_TOTAL.with_label_values(&[&self.prompt, result]).inc();
         logger.info("watching owner key", &[]);
         let watch = watch_key(&self.etcd_cli, key.as_bytes(), curr_rev + 1)?;
@@ -543,7 +543,7 @@ impl Manager for OwnerManager {
         if curr_op == op {
             m.logger.info(
                 "set owner op is the same as the original, so do nothing.",
-                &[Field::new("op", Value::Str(op.to_string()))],
+                &[Field::string("op", op.to_string())],
             );
             return Ok(());
         }
@@ -565,10 +565,10 @@ impl Manager for OwnerManager {
                 succeeded.then_some(()).ok_or_else(|| "put owner key failed, cmp is false".to_owned())
             });
         let mut fields = vec![
-            Field::new("owner key", Value::Str(String::from_utf8_lossy(&owner.key).into_owned())),
+            Field::string("owner key", String::from_utf8_lossy(&owner.key).into_owned()),
             Field::new("ownerID", Value::ByteString(owner_id.to_vec())),
-            Field::new("old Op", Value::Str(curr_op.to_string())),
-            Field::new("op", Value::Str(op.to_string())),
+            Field::string("old Op", curr_op.to_string()),
+            Field::string("op", op.to_string()),
         ];
         fields.extend(error_field(&put));
         m.logger.info("set owner op value", &fields);
@@ -595,7 +595,7 @@ impl Manager for OwnerManager {
             }
             Some(session) => m.logger.info(
                 "start campaign owner with existing session",
-                &[Field::new("lease", Value::Str(tidb_util::etcd::format_lease_id(session.lease())))],
+                &[Field::string("lease", tidb_util::etcd::format_lease_id(session.lease()))],
             ),
         }
         let (campaign_context, campaign_cancel) = Context::with_cancel(&m.ctx);
@@ -611,7 +611,7 @@ impl Manager for OwnerManager {
                         "recover panic",
                         &[
                             tidb_log::Field::string("prompt", &manager.prompt),
-                            Field::new("error", Value::Str(tidb_logutil::panic_text(panic.as_ref()))),
+                            Field::string("error", tidb_logutil::panic_text(panic.as_ref())),
                             Field { key: "buffer".to_owned(), ..tidb_logutil::zap_stack() },
                         ],
                     );
@@ -746,7 +746,7 @@ fn get_owner_info(
         }
         logger.info(
             "etcd-cli get owner info failed",
-            &[Field::new("retryCnt", Value::I64(i)), zap_error(&last_error)],
+            &[Field::int("retryCnt", i), zap_error(&last_error)],
         );
         tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
     }
@@ -769,7 +769,7 @@ pub fn get_owner_op_value(
         "get owner op value",
         &[
             tidb_log::Field::string("key", owner_path),
-            Field::new("owner op", Value::Str(op.as_ref().copied().unwrap_or_default().to_string())),
+            Field::string("owner op", op.as_ref().copied().unwrap_or_default().to_string()),
         ],
     );
     op

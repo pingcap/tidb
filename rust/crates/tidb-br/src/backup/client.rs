@@ -275,7 +275,7 @@ impl Client {
         if let Some(meta) = &self.checkpoint_meta {
             tidb_log::info(
                 "reuse checkpoint BackupTS",
-                &[Field::new("backup-ts", Value::U64(meta.backup_ts))],
+                &[Field::uint("backup-ts", meta.backup_ts)],
             );
             return Ok(meta.backup_ts);
         }
@@ -321,7 +321,7 @@ impl Client {
         gc::check_gc_safe_point(ctx, self.mgr.get_gc_manager().as_ref(), backup_ts)?;
         tidb_log::info(
             "backup encode timestamp",
-            &[Field::new("BackupTS", Value::U64(backup_ts))],
+            &[Field::uint("BackupTS", backup_ts)],
         );
         Ok(backup_ts)
     }
@@ -346,10 +346,7 @@ impl Client {
         if let Some(meta) = &self.checkpoint_meta {
             tidb_log::info(
                 "reuse the checkpoint gc-safepoint service id",
-                &[Field::new(
-                    "service-id",
-                    Value::Str(meta.gc_service_id.clone()),
-                )],
+                &[Field::string("service-id", meta.gc_service_id.clone())],
             );
             return meta.gc_service_id.clone();
         }
@@ -646,7 +643,7 @@ impl Client {
             )?;
             tidb_log::info(
                 "past cost time",
-                &[Field::new("cost", Value::Duration(past.as_nanos() as i64))],
+                &[Field::duration("cost", past)],
             );
             crate::summary::adjust_start_time_to_earlier_time(past);
         }
@@ -672,7 +669,7 @@ impl Client {
     ) -> Result<BTreeMap<i64, metautil::ChecksumStats>> {
         tidb_log::info(
             "Backup Ranges Started",
-            &[Field::new("ranges", Value::I64(ranges.len() as i64))],
+            &[Field::int("ranges", ranges.len())],
         );
         let init = Instant::now();
         let tree =
@@ -702,17 +699,14 @@ impl Client {
         let res = self.run_loop(ctx, &mut main_loop);
         tidb_log::info(
             "Backup Ranges Completed",
-            &[Field::new(
-                "take",
-                Value::Duration(init.elapsed().as_nanos() as i64),
-            )],
+            &[Field::duration("take", init.elapsed())],
         );
         res?;
         let tree = main_loop.global_progress_tree.into_inner().unwrap();
         if !tree.is_empty() {
             tidb_log::error(
                 "backup ranges done but some ranges are in complete",
-                &[Field::new("count", Value::I64(tree.len() as i64))],
+                &[Field::int("count", tree.len())],
             );
             return Err(errors::errorf(
                 "backup ranges done but some ranges are in complete",
@@ -768,7 +762,7 @@ impl Client {
             tidb_goruntime::proc::sleep(Duration::from_millis(200));
             tidb_log::info(
                 "This round of backup starts...",
-                &[Field::new("round", Value::U64(round))],
+                &[Field::uint("round", round)],
             );
             let err_context = ErrorContext::new("MainBackupLoop", 10);
             let (main_ctx, main_cancel) = Context::with_cancel(ctx);
@@ -790,7 +784,7 @@ impl Client {
             if l.backup_req.sub_ranges.is_empty() {
                 tidb_log::info(
                     "This round finished all backup ranges",
-                    &[Field::new("round", Value::U64(round))],
+                    &[Field::uint("round", round)],
                 );
                 main_cancel.cancel();
                 return Ok(());
@@ -798,12 +792,9 @@ impl Client {
             tidb_log::info(
                 "backup ranges",
                 &[
-                    Field::new("round", Value::U64(round)),
-                    Field::new(
-                        "incomplete-ranges",
-                        Value::I64(l.backup_req.sub_ranges.len() as i64),
-                    ),
-                    Field::new("cost", Value::Duration(start.elapsed().as_nanos() as i64)),
+                    Field::uint("round", round),
+                    Field::int("incomplete-ranges", l.backup_req.sub_ranges.len()),
+                    Field::duration("cost", start.elapsed()),
                 ],
             );
             let all_stores = match self.get_backup_stores(&main_ctx, &l.replica_read_label) {
@@ -812,8 +803,8 @@ impl Client {
                     tidb_log::error(
                         "failed to get backup stores",
                         &[
-                            Field::new("round", Value::U64(round)),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::uint("round", round),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     main_cancel.cancel();
@@ -828,8 +819,8 @@ impl Client {
                     tidb_log::warn(
                         "store not alive, skip backup it in this round",
                         &[
-                            Field::new("round", Value::U64(round)),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::uint("round", round),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     continue;
@@ -840,9 +831,9 @@ impl Client {
                         tidb_log::error(
                             "failed to reset backup client",
                             &[
-                                Field::new("round", Value::U64(round)),
-                                Field::new("storeID", Value::U64(store.id)),
-                                Field::new("error", Value::Str(err.to_string())),
+                                Field::uint("round", round),
+                                Field::uint("storeID", store.id),
+                                Field::string("error", err.to_string()),
                             ],
                         );
                         main_cancel.cancel();
@@ -866,7 +857,7 @@ impl Client {
             drop(global_tx);
             tidb_log::info(
                 "start wait store backups",
-                &[Field::new("remainingProducers", Value::I64(store_count))],
+                &[Field::int("remainingProducers", store_count)],
             );
             let mut ticker = tidb_goruntime::chan::after(INCOMPLETE_RANGES_UPDATE_INTERVAL);
             let mut global_rx = global_rx;
@@ -885,39 +876,39 @@ impl Client {
                         let elapsed = start_update.elapsed();
                         tidb_log::debug(
                             "update the incomplete ranges",
-                            &[Field::new("incomplete-ranges", Value::I64(l.backup_req.sub_ranges.len() as i64)), Field::new("take", Value::Duration(elapsed.as_nanos() as i64))],
+                            &[Field::int("incomplete-ranges", l.backup_req.sub_ranges.len()), Field::duration("take", elapsed)],
                         );
                         ticker = tidb_goruntime::chan::after((elapsed * 5).max(INCOMPLETE_RANGES_UPDATE_INTERVAL));
                     }
                     recv(l.state_notifier.1) -> info => {
                         let Ok(info) = info else { continue };
                         if info.all {
-                            tidb_log::info("cluster state changed. restart store backups", &[Field::new("round", Value::U64(round))]);
+                            tidb_log::info("cluster state changed. restart store backups", &[Field::uint("round", round)]);
                             main_cancel.cancel();
                             reset = true;
                             continue 'main;
                         }
                         if info.one != 0 {
                             let store_id = info.one;
-                            tidb_log::info("receive notifaction and retry backup on this store", &[Field::new("storeID", Value::U64(store_id)), Field::new("round", Value::U64(round))]);
+                            tidb_log::info("receive notifaction and retry backup on this store", &[Field::uint("storeID", store_id), Field::uint("round", round)]);
                             let store = match self.mgr.get_pd_client().get_store(&main_ctx, store_id) {
                                 Ok(s) => s,
                                 Err(err) => {
-                                    tidb_log::info("cannot get store from pd", &[Field::new("round", Value::U64(round)), Field::new("error", Value::Str(err.to_string()))]);
+                                    tidb_log::info("cannot get store from pd", &[Field::uint("round", round), Field::string("error", err.to_string())]);
                                     main_cancel.cancel();
                                     reset = true;
                                     continue 'main;
                                 }
                             };
                             if let Err(err) = check_store_liveness(&store) {
-                                tidb_log::warn("store not alive, skip backup it in this round", &[Field::new("round", Value::U64(round)), Field::new("error", Value::Str(err.to_string()))]);
+                                tidb_log::warn("store not alive, skip backup it in this round", &[Field::uint("round", round), Field::string("error", err.to_string())]);
                                 reset = true;
                                 continue 'main;
                             }
                             let cli = match (l.get_backup_client_call_back)(&main_ctx, store_id, reset) {
                                 Ok(c) => c,
                                 Err(err) => {
-                                    tidb_log::error("failed to reset backup client", &[Field::new("round", Value::U64(round)), Field::new("storeID", Value::U64(store_id)), Field::new("error", Value::Str(err.to_string()))]);
+                                    tidb_log::error("failed to reset backup client", &[Field::uint("round", round), Field::uint("storeID", store_id), Field::string("error", err.to_string())]);
                                     main_cancel.cancel();
                                     reset = true;
                                     continue 'main;
@@ -935,12 +926,12 @@ impl Client {
                     }
                     recv(global_rx) -> r => match r {
                         Err(_) => {
-                            tidb_log::info("all store backup goroutines exited", &[Field::new("round", Value::U64(round)), Field::new("store-count", Value::I64(store_count))]);
+                            tidb_log::info("all store backup goroutines exited", &[Field::uint("round", round), Field::int("store-count", store_count)]);
                             if !all_txn_locks.is_empty() {
                                 match self.mgr.resolve_locks_for_read(&main_ctx, l.backup_req.end_version, std::mem::take(&mut all_txn_locks)) {
                                     Err(err) => tidb_log::warn(
                                         "failed to resolve locks, ignore and wait for next round to resolve",
-                                        &[Field::new("round", Value::U64(round)), Field::new("error", Value::Str(err.to_string()))],
+                                        &[Field::uint("round", round), Field::string("error", err.to_string())],
                                     ),
                                     Ok((ignore, access)) => {
                                         // The context is nil in raw and txn backup.
@@ -997,15 +988,12 @@ impl Client {
                     .find_contained(&resp.start_key, &resp.end_key);
                 tidb_log::debug(
                     "find the range tree contains response ranges",
-                    &[Field::new(
-                        "take",
-                        Value::Duration(start.elapsed().as_nanos() as i64),
-                    )],
+                    &[Field::duration("take", start.elapsed())],
                 );
                 let pr = pr.map_err(|e| {
                     tidb_log::error(
                         "failed to update the backup response",
-                        &[Field::new("error", Value::Str(e.to_string()))],
+                        &[Field::string("error", e.to_string())],
                     );
                     errors::errorf(e.to_string())
                 })?;
@@ -1021,7 +1009,7 @@ impl Client {
                         .inspect_err(|e| {
                             tidb_log::error(
                                 "failed to flush checkpoint",
-                                &[Field::new("error", Value::Str(e.to_string()))],
+                                &[Field::string("error", e.to_string())],
                             );
                         })?;
                         if let Some(v) = tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/backup/backup-response-error-after-checkpoint") {
@@ -1049,7 +1037,7 @@ impl Client {
                 if res.strategy == ErrorHandlingStrategy::GiveUp {
                     tidb_log::error(
                         "TiKV encountered an error, interrupting the backup.",
-                        &[Field::new("error message", Value::Str(err.msg.clone()))],
+                        &[Field::string("error message", err.msg.clone())],
                     );
                     return Err(errors::annotatef(
                         &ERR_KV_STORAGE,
@@ -1198,7 +1186,7 @@ pub fn build_backup_range_and_init_schema(
         if !has_table {
             tidb_log::info(
                 "backup empty database",
-                &[Field::new("db", Value::Str(db.name.original().to_owned()))],
+                &[Field::string("db", db.name.original())],
             );
             schemas_num += 1;
         }
@@ -1301,7 +1289,7 @@ pub fn build_backup_schemas(
                         }
                         tidb_log::warn(
                             "get rowid error",
-                            &[Field::new("error", Value::Str(e.to_string()))],
+                            &[Field::string("error", e.to_string())],
                         );
                     }
                 }
@@ -1320,18 +1308,18 @@ pub fn build_backup_schemas(
                 tidb_log::debug(
                     "change table AutoRandID",
                     &[
-                        Field::new("db", Value::Str(db.name.original().into())),
-                        Field::new("table", Value::Str(t.name.original().into())),
-                        Field::new("AutoRandID", Value::I64(rand)),
+                        Field::string("db", db.name.original()),
+                        Field::string("table", t.name.original()),
+                        Field::int("AutoRandID", rand),
                     ],
                 );
             }
             tidb_log::debug(
                 "change table AutoIncID",
                 &[
-                    Field::new("db", Value::Str(db.name.original().into())),
-                    Field::new("table", Value::Str(t.name.original().into())),
-                    Field::new("AutoIncID", Value::I64(global_auto_id)),
+                    Field::string("db", db.name.original()),
+                    Field::string("table", t.name.original()),
+                    Field::int("AutoIncID", global_auto_id),
                 ],
             );
             let public: Vec<_> = t
@@ -1447,7 +1435,7 @@ pub fn write_backup_ddl_jobs(
         all_jobs = se.get_all_ddl_jobs(&Context::background())?;
         tidb_log::debug(
             "get all jobs",
-            &[Field::new("jobs", Value::I64(all_jobs.len() as i64))],
+            &[Field::int("jobs", all_jobs.len())],
         );
         Ok(())
     })?;
@@ -1476,7 +1464,7 @@ pub fn write_backup_ddl_jobs(
     }
     tidb_log::debug(
         "get complete jobs",
-        &[Field::new("jobs", Value::I64(count as i64))],
+        &[Field::int("jobs", count as i64)],
     );
     all_jobs.sort_by_key(|j| j.id);
     for job in &all_jobs {

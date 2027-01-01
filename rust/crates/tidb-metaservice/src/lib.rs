@@ -20,7 +20,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tikv_client::proto::keyspacepb::KeyspaceMeta;
 
 /// Go `GlobalGroupID`: the global meta service group id; it stores some
@@ -184,7 +184,7 @@ pub fn filter_empty_addrs(addrs: &[String]) -> Vec<String> {
 }
 
 fn log_info(message: &str, key: &'static str, value: String) {
-    tidb_logutil::bg_logger().info(message, &[Field::new(key, Value::Str(value))]);
+    tidb_logutil::bg_logger().info(message, &[Field::string(key, value)]);
 }
 
 #[cfg(test)]

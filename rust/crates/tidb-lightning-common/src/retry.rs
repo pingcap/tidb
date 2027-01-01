@@ -32,8 +32,8 @@ pub fn is_retryable_error(error: &(dyn Error + 'static)) -> bool {
         tidb_log::info(
             "meet un-retryable error",
             &[
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                tidb_log::Field::new("info", tidb_log::Value::Str(format!("value: {error:?}"))),
+                tidb_log::Field::string("error", error.to_string()),
+                tidb_log::Field::string("info", format!("value: {error:?}")),
             ],
         );
     }

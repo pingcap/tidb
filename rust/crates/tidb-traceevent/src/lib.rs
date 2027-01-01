@@ -292,16 +292,10 @@ impl Sink for LogSink {
 /// appended after the event's own fields.
 pub fn log_event(ctx: Option<&TraceContext>, event: &Event) {
     let mut fields = event.fields.clone();
-    fields.push(Field::new("category", Value::Str(event.category.name())));
-    fields.push(Field::new(
-        "event_ts",
-        Value::I64(unix_micro(event.timestamp)),
-    ));
+    fields.push(Field::string("category", event.category.name()));
+    fields.push(Field::int("event_ts", unix_micro(event.timestamp)));
     if !event.trace_id.is_empty() {
-        fields.push(Field::new(
-            "trace_id",
-            Value::Str(tidb_goruntime::go_hex::encode_to_string(&event.trace_id)),
-        ));
+        fields.push(Field::string("trace_id", tidb_goruntime::go_hex::encode_to_string(&event.trace_id)));
     }
 
     let logger = logutil::logger_with_trace_info(
@@ -432,8 +426,8 @@ pub fn dump_flight_recorder_to_logger(reason: &str) {
         logger.info(
             "flight recorder dump suppressed (cooling off)",
             &[
-                Field::new("reason", Value::Str(reason.to_owned())),
-                Field::new("event_count", Value::I64(event_count(&events))),
+                Field::string("reason", reason),
+                Field::int("event_count", event_count(&events)),
                 Field::new(
                     "elapsed_since_last_dump",
                     Value::Duration(elapsed.saturating_mul(1_000_000_000)),
@@ -448,23 +442,17 @@ pub fn dump_flight_recorder_to_logger(reason: &str) {
     logger.info(
         "dump flight recorder",
         &[
-            Field::new("reason", Value::Str(reason.to_owned())),
-            Field::new("event_count", Value::I64(event_count(&events))),
+            Field::string("reason", reason),
+            Field::int("event_count", event_count(&events)),
         ],
     );
     for event in &events {
         let mut fields = Vec::with_capacity(event.fields.len() + 5);
-        fields.push(Field::new("event_name", Value::Str(event.name.clone())));
-        fields.push(Field::new("category", Value::Str(event.category.name())));
-        fields.push(Field::new(
-            "event_ts",
-            Value::I64(unix_micro(event.timestamp)),
-        ));
+        fields.push(Field::string("event_name", event.name.clone()));
+        fields.push(Field::string("category", event.category.name()));
+        fields.push(Field::int("event_ts", unix_micro(event.timestamp)));
         if !event.trace_id.is_empty() {
-            fields.push(Field::new(
-                "trace_id",
-                Value::Str(tidb_goruntime::go_hex::encode_to_string(&event.trace_id)),
-            ));
+            fields.push(Field::string("trace_id", tidb_goruntime::go_hex::encode_to_string(&event.trace_id)));
         }
         fields.extend(event.fields.iter().cloned());
         logger.info("[trace-event-flight]", &fields);
@@ -543,8 +531,8 @@ pub fn convert_events_for_rendering(events: &[Event]) -> Vec<RenderEvent> {
                 logutil::bg_logger().info(
                     "wrong traceid",
                     &[
-                        Field::new("expect", Value::U64(u64::from(tid))),
-                        Field::new("get", Value::U64(u64::from(value))),
+                        Field::uint("expect", tid),
+                        Field::uint("get", value),
                     ],
                 );
             }
@@ -552,20 +540,14 @@ pub fn convert_events_for_rendering(events: &[Event]) -> Vec<RenderEvent> {
         if !event.trace_id.is_empty() && event.trace_id.len() != 20 {
             logutil::bg_logger().info(
                 "wrong traceid format",
-                &[Field::new(
-                    "trace_id",
-                    Value::Str(String::from_utf8_lossy(&event.trace_id).into_owned()),
-                )],
+                &[Field::string("trace_id", String::from_utf8_lossy(&event.trace_id).into_owned())],
             );
         }
 
         if !event.fields.is_empty() {
             let mut fields = event.fields.clone();
             if !event.trace_id.is_empty() {
-                fields.push(Field::new(
-                    "trace_id",
-                    Value::Str(tidb_goruntime::go_hex::encode_to_string(&event.trace_id)),
-                ));
+                fields.push(Field::string("trace_id", tidb_goruntime::go_hex::encode_to_string(&event.trace_id)));
             }
             rendered.args = Some(fields_to_json(&fields));
         }

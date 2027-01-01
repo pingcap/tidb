@@ -50,7 +50,7 @@ use tidb_chunk::column::Column;
 use tidb_datatype::{Collator, EvalType, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
 use tidb_expr::expression::Expression;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 
 use crate::exec::{Exec, Mapping, MergeWorkerData};
@@ -457,9 +457,9 @@ impl AggMerger for MinMaxMerger {
                         bg_logger().error(
                             &format!("invalid min/max {} fast-path state ({what})", kind.name()),
                             &[
-                                Field::new("is_max", Value::Bool(self.is_max)),
-                                Field::new("added_cnt", Value::I64(added_cnt)),
-                                Field::new("removed_cnt", Value::I64(removed_cnt)),
+                                Field::bool("is_max", self.is_max),
+                                Field::int("added_cnt", added_cnt),
+                                Field::int("removed_cnt", removed_cnt),
                             ],
                         );
                         err(format!("invalid min/max {} fast-path state ({what}) at row {row_idx}", kind.name()))

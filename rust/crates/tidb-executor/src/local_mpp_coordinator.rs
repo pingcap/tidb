@@ -900,10 +900,10 @@ impl LocalMppCoordinator {
                     RECEIVE_REPORT_TIMEOUT.as_millis()
                 ),
                 &[
-                    tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(self.start_ts)),
-                    tidb_log::Field::new("gatherID", tidb_log::Value::U64(self.gather_id)),
-                    tidb_log::Field::new("expectCount", tidb_log::Value::U64(self.reports.lock().req_map.len() as u64)),
-                    tidb_log::Field::new("actualCount", tidb_log::Value::U64(received as u64)),
+                    tidb_log::Field::uint("txnStartTS", self.start_ts),
+                    tidb_log::Field::uint("gatherID", self.gather_id),
+                    tidb_log::Field::uint("expectCount", self.reports.lock().req_map.len()),
+                    tidb_log::Field::uint("actualCount", received as u64),
                 ],
             );
         }
@@ -1213,11 +1213,11 @@ fn mpp_stream_error(reports: &CoordinatorReports, msg: &str, req_meta: &TaskMeta
     tidb_logutil::bg_logger().warn(
         "other error",
         &[
-            tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(req_meta.start_ts)),
-            tidb_log::Field::new("storeAddr", tidb_log::Value::Str(req_meta.address.clone())),
-            tidb_log::Field::new("mpp-version", tidb_log::Value::I64(req_meta.mpp_version)),
-            tidb_log::Field::new("task-id", tidb_log::Value::I64(req_meta.task_id)),
-            tidb_log::Field::new("error", tidb_log::Value::Str(err.clone())),
+            tidb_log::Field::uint("txnStartTS", req_meta.start_ts),
+            tidb_log::Field::string("storeAddr", req_meta.address.clone()),
+            tidb_log::Field::int("mpp-version", req_meta.mpp_version),
+            tidb_log::Field::int("task-id", req_meta.task_id),
+            tidb_log::Field::string("error", err.clone()),
         ],
     );
     QueryResponseError::Source(err)

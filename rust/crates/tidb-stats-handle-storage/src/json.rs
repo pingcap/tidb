@@ -28,9 +28,7 @@
 //! * `pkg/statistics/handle/storage/stats_read_writer.go`
 //!   (`LoadStatsFromJSONNoUpdate`) resolves WHICH physical tables the dump
 //!   feeds -- the table itself, or its partitions by name plus the `global`
-//!   entry. That routing needs the cluster catalog, so it lives beside the
-//!   durable statistics writer in `crate::cluster_load_stats`, exactly as
-//!   Go keeps it outside `json.go`.
+//!   entry (`crate::stats_read_writer`).
 //!
 //! # What the bytes in the dump are
 //!

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::import_sstpb::{self, import_sst_client::ImportSstClient};
 
 use crate::conn::{get_all_tikv_stores, Mgr, StoreBehavior};
@@ -125,7 +125,7 @@ impl ImportModeSwitcher {
         if let Err(err) = self.switch_tikv_mode(&ctx, import_sstpb::SwitchMode::Import) {
             tidb_log::warn(
                 "switch to import mode failed",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
             // Go keeps the cancel func set after a failed first switch.
             *state = Some((cancel, tidb_goruntime::go::spawn_os_thread(|| {})));
@@ -144,7 +144,7 @@ impl ImportModeSwitcher {
                     recv(tick) -> _ => {
                         tidb_log::info("switch to import mode", &[]);
                         if let Err(err) = this.switch_tikv_mode(&loop_ctx, import_sstpb::SwitchMode::Import) {
-                            tidb_log::warn("switch to import mode failed", &[Field::new("error", Value::Str(err.to_string()))]);
+                            tidb_log::warn("switch to import mode failed", &[Field::string("error", err.to_string())]);
                         }
                     }
                 }
@@ -232,14 +232,14 @@ pub fn restore_post_work(
         if let Err(err) = switcher.switch_to_normal_mode(&ctx) {
             tidb_log::warn(
                 "fail to switch to normal mode",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
         }
     }
     if let Err(err) = restore_schedulers(&ctx) {
         tidb_log::warn(
             "failed to restore PD schedulers",
-            &[Field::new("error", Value::Str(err.to_string()))],
+            &[Field::string("error", err.to_string())],
         );
     }
 }

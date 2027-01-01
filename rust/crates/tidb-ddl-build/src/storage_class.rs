@@ -458,7 +458,7 @@ fn set_storage_class_for_table(info: &mut TableInfo, tier: &str, transitions: &[
     tidb_logutil::bg_logger().info(
         "storage class: set table storage class",
         &[
-            tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
+            tidb_log::Field::int("tableID", info.id),
             tidb_log::Field::string("tier", tier),
             json_field("transitions", &(!transitions.is_empty()).then_some(transitions)),
         ],
@@ -521,7 +521,7 @@ fn set_storage_class_tier_for_partition(
     tidb_logutil::bg_logger().info(
         "storage class: set partition storage class",
         &[
-            tidb_log::Field::new("tableID", tidb_log::Value::I64(tb_info.id)),
+            tidb_log::Field::int("tableID", tb_info.id),
             tidb_log::Field::string("partitionName", partition.name.lowercase()),
             tidb_log::Field::string("tier", tier),
             json_field("transitions", &(!transitions.is_empty()).then_some(transitions)),

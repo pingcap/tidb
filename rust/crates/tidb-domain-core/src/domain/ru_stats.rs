@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 use chrono::{DateTime, Duration, FixedOffset, NaiveTime, TimeZone};
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_kv::kv_storage::Storage;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_meta::transaction::{new_reader, Consumption, DailyRuStats, GroupRuStats, KvTransaction, Mutator, RuStats};
 use tidb_sqlescape::SqlArg;
 use tikv_client::pd_resource_group::controller::ResourceGroupProvider;
@@ -84,7 +84,7 @@ impl RuStatsWriter {
         if self.is_latest_data_inserted(&last_end_time)? {
             tidb_logutil::bg_logger().info(
                 "[ru_stats] ru data is already inserted, skip",
-                &[Field::new("end_time", Value::Str(last_end_time.fixed_offset().format(DATE_TIME).to_string()))],
+                &[Field::string("end_time", last_end_time.fixed_offset().format(DATE_TIME).to_string())],
             );
             return Ok(());
         }
@@ -231,7 +231,7 @@ pub(super) fn request_units_writer_loop(
                     };
                     tidb_logutil::bg_logger().error(
                         "failed to insert request_unit_by_group data",
-                        &[Field::new("error", Value::Str(error.clone())), Field::new("retry", Value::I64(count))],
+                        &[Field::string("error", error.clone()), Field::int("retry", count)],
                     );
                     count += 1;
                     if count > MAX_RETRY_COUNT || exit.wait(std::time::Duration::from_secs(1)) {
@@ -242,15 +242,15 @@ pub(super) fn request_units_writer_loop(
                 if let Err(error) = ru_writer.gc_outdated_records(&last_time) {
                     tidb_logutil::bg_logger().warn(
                         "[ru_stats] gc outdated rowd failed, will try next time.",
-                        &[Field::new("error", Value::Str(error))],
+                        &[Field::string("error", error)],
                     );
                 }
                 let mut fields = vec![
-                    Field::new("end_time", Value::Str(last_time.format(DATE_TIME).to_string())),
+                    Field::string("end_time", last_time.format(DATE_TIME).to_string()),
                     Field::duration("interval", RU_STATS_INTERVAL.to_std().unwrap_or_default()),
                     Field::duration("cost", (chrono::Local::now() - start).to_std().unwrap_or_default()),
                 ];
-                fields.extend(last_error.map(|error| Field::new("error", Value::Str(error))));
+                fields.extend(last_error.map(|error| Field::string("error", error)));
                 tidb_logutil::bg_logger().info("[ru_stats] finish write ru historical data", &fields);
             }
 
@@ -334,8 +334,8 @@ fn generate_sql(stats: &RuStats) -> Option<String> {
             tidb_logutil::bg_logger().warn(
                 "group ru consumption statistics data is empty",
                 &[
-                    Field::new("name", Value::Str(g.name.clone())),
-                    Field::new("id", Value::I64(g.id)),
+                    Field::string("name", g.name.clone()),
+                    Field::int("id", g.id),
                 ],
             );
             continue;

@@ -320,7 +320,7 @@ fn send_checksum_request(
     client: &dyn tidb_kv::Client,
     req: &TransportRequest,
 ) -> Result<tipb::ChecksumResponse> {
-    let mut res = tidb_distsql::checksum(client, req).map_err(errors::errorf)?;
+    let mut res = tidb_distsql::checksum(client, req);
     let mut resp = tipb::ChecksumResponse::default();
     let read = (|| {
         while let Some(data) = res.next_raw().map_err(response_error)? {
@@ -446,27 +446,6 @@ impl Executor {
 mod tests {
     use super::*;
 
-    /// A client whose request blocks until its own context ends.
-    struct BlockedClient(Box<dyn Fn() + Send + Sync>);
-
-    impl std::fmt::Debug for BlockedClient {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("BlockedClient")
-        }
-    }
-
-    impl tidb_kv::Client for BlockedClient {
-        fn send(&self, request: &TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-            (self.0)();
-            let ended = request.execution_cancellation().is_cancelled();
-            tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(format!("request ended: {ended}")))
-        }
-
-        fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
-            true
-        }
-    }
-
     /// Go `Execute` sends every request with its `ctx`: a killed statement
     /// ends the request that is on its way.
     #[test]
@@ -474,7 +453,11 @@ mod tests {
         let table = TableInfo { id: 1, ..TableInfo::default() };
         let executor = ExecutorBuilder::new(&table, 1).build().unwrap();
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        let client = BlockedClient(Box::new(move || cancel.cancel()));
+        let client = tidb_kv::mock::Client(move |request: &TransportRequest| {
+            cancel.cancel();
+            let ended = request.execution_cancellation().is_cancelled();
+            tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(format!("request ended: {ended}")))
+        });
         let err = executor.execute(&ctx, &client, || {}).unwrap_err();
         assert!(err.to_string().contains("request ended: true"), "{err}");
     }

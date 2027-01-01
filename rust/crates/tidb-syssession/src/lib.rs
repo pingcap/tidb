@@ -27,7 +27,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;
@@ -256,8 +256,8 @@ struct Report {
 
 impl Report {
     fn new(message: impl Into<String>, owner: String, numbers: &[(&'static str, u64)]) -> Self {
-        let mut fields: Vec<_> = numbers.iter().map(|(name, value)| Field::new(*name, Value::U64(*value))).collect();
-        fields.push(Field::new("owner", Value::Str(owner)));
+        let mut fields: Vec<_> = numbers.iter().map(|(name, value)| Field::uint(*name, *value)).collect();
+        fields.push(Field::string("owner", owner));
         Self { message: message.into(), fields }
     }
 
@@ -267,7 +267,7 @@ impl Report {
     }
 
     fn with_caller<C: SessionContext + ?Sized>(mut self, caller: &Owner<C>) -> Self {
-        self.fields.insert(self.fields.len() - 1, Field::new("caller", Value::Str(caller.to_string())));
+        self.fields.insert(self.fields.len() - 1, Field::string("caller", caller.to_string()));
         self
     }
 }
@@ -353,7 +353,7 @@ impl<C: SessionContext + ?Sized + 'static> InternalSession<C> {
     fn context_field(&self) -> Field {
         let context = self.context();
         let address = Arc::as_ptr(&context).cast::<()>();
-        Field::new("sctx", Value::Str(format!("{}({address:p})", std::any::type_name::<C>())))
+        Field::string("sctx", format!("{}({address:p})", std::any::type_name::<C>()))
     }
 
     fn log(&self, report: &Report) {

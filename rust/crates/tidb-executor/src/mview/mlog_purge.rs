@@ -129,8 +129,8 @@ pub struct PurgeProgress {
 /// Go `logutil.BgLogger().Warn(msg, schemaName, tableName, zap.Error(err))`.
 fn log_purge_warn(msg: &str, schema: &str, table: &str, error: Option<&DriverError>) {
     let mut fields = vec![
-        tidb_log::Field::new("schemaName", tidb_log::Value::Str(schema.to_owned())),
-        tidb_log::Field::new("tableName", tidb_log::Value::Str(table.to_owned())),
+        tidb_log::Field::string("schemaName", schema),
+        tidb_log::Field::string("tableName", table),
     ];
     if let Some(error) = error {
         fields.push(tidb_logutil::zap_error(driver_message(error)));
@@ -186,9 +186,9 @@ fn log_runtime_materialized_view_log_purge_next_unix_seconds_update_null(schema:
     tidb_logutil::bg_logger().error(
         "purge materialized view log: automatic purge schedule disabled because NEXT expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
         &[
-            tidb_log::Field::new("schemaName", tidb_log::Value::Str(schema.to_owned())),
-            tidb_log::Field::new("tableName", tidb_log::Value::Str(mlog_name.to_owned())),
-            tidb_log::Field::new("purgeNext", tidb_log::Value::Str(tidb_parser::normalize(next_expr, redact))),
+            tidb_log::Field::string("schemaName", schema),
+            tidb_log::Field::string("tableName", mlog_name),
+            tidb_log::Field::string("purgeNext", tidb_parser::normalize(next_expr, redact)),
         ],
     );
 }
@@ -251,7 +251,7 @@ fn apply_mlog_purge_maintenance_session_vars<S: MvSession>(
             }
             tidb_logutil::bg_logger().warn(
                 "mv maintenance: failed to apply maintenance memory quota, using current value",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(driver_message(&error)))],
+                &[tidb_log::Field::string("error", driver_message(&error))],
             );
         }
     }
@@ -264,7 +264,7 @@ fn apply_mlog_purge_maintenance_session_vars<S: MvSession>(
             }
             tidb_logutil::bg_logger().warn(
                 "mv maintenance: failed to apply isolation read engines, using current value",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(driver_message(&error)))],
+                &[tidb_log::Field::string("error", driver_message(&error))],
             );
         }
     }
@@ -300,7 +300,7 @@ fn apply_mlog_purge_delete_tiflash_threads<S: MvSession>(
         }
         tidb_logutil::bg_logger().warn(
             "mv maintenance: failed to apply TiFlash thread limit, using current value",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(driver_message(&error)))],
+            &[tidb_log::Field::string("error", driver_message(&error))],
         );
         return Ok(Vec::new());
     }
@@ -1005,8 +1005,8 @@ fn finalize_mlog_purge_hist_with_retry<S: MvSession>(
         tidb_logutil::bg_logger().warn(
             "purge materialized view log: failed to finalize purge history after retry",
             &[
-                tidb_log::Field::new("purgeJobID", tidb_log::Value::U64(purge_job_id)),
-                tidb_log::Field::new("mlogID", tidb_log::Value::I64(mlog_id)),
+                tidb_log::Field::uint("purgeJobID", purge_job_id),
+                tidb_log::Field::int("mlogID", mlog_id),
                 tidb_log::Field::string("status", status),
                 tidb_log::Field::string("firstAttemptErr", driver_message(&first)),
                 tidb_log::Field::string("retryErr", driver_message(&retry)),

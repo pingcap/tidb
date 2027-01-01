@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::{bg_logger, zap_error};
 use tidb_memory::{format_bytes, Tracker};
 
@@ -102,10 +102,10 @@ impl Handler {
         bg_logger().info(
             "Memory Debug Mode",
             &[
-                Field::new("sql", Value::Str("started".into())),
-                Field::new("autoGC", Value::Bool(self.auto_gc)),
+                Field::string("sql", "started"),
+                Field::bool("autoGC", self.auto_gc),
                 formatted_bytes("minHeapInUse", self.min_heap_in_use),
-                Field::new("alarmRatio", Value::I64(self.alarm_ratio)),
+                Field::int("alarmRatio", self.alarm_ratio),
             ],
         );
         let (mut trigger_interval, mut print_mod) = (Duration::from_secs(5), 6);
@@ -147,13 +147,13 @@ impl Handler {
 }
 
 fn formatted_bytes(name: impl Into<String>, bytes: i64) -> Field {
-    Field::new(name, Value::Str(format_bytes(bytes)))
+    Field::string(name, format_bytes(bytes))
 }
 
 /// Go `genInfo`: a record's fields, and why its heap profile was not written.
 fn gen_info(status: &str, need_profile: bool, heap_in_use: i64, tracked: i64) -> (Vec<Field>, Option<std::io::Error>) {
     let mut fields = vec![
-        Field::new("sql", Value::Str(status.into())),
+        Field::string("sql", status),
         formatted_bytes("heap in use", heap_in_use),
         formatted_bytes("tracked memory", tracked),
     ];
@@ -164,7 +164,7 @@ fn gen_info(status: &str, need_profile: bool, heap_in_use: i64, tracked: i64) ->
         Ok(file_name) => (file_name, None),
         Err(error) => (String::new(), Some(error)),
     };
-    fields.push(Field::new("heap profile", Value::Str(file_name)));
+    fields.push(Field::string("heap profile", file_name));
     (fields, error)
 }
 

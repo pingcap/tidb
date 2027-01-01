@@ -207,8 +207,8 @@ impl ServerClients {
             tidb_logutil::bg_logger().error(
                 "too many connections",
                 &[
-                    tidb_log::Field::new("max connections", tidb_log::Value::U64(u64::from(max_connections))),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                    tidb_log::Field::uint("max connections", max_connections),
+                    tidb_log::Field::string("error", error.to_string()),
                 ],
             );
             return Err(tidb_terror::MysqlError::from_terror(&error));
@@ -794,10 +794,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                 .any(|(name, value)| *name == "ssl_ca" && !value.is_empty());
             tidb_logutil::bg_logger().info(
                 "mysql protocol server secure connection is enabled",
-                &[tidb_log::Field::new(
-                    "client verification enabled",
-                    tidb_log::Value::Bool(client_verification),
-                )],
+                &[tidb_log::Field::bool("client verification enabled", client_verification)],
             );
         }
         factory.install_tls_manager(tls.clone(), tls_variables);
@@ -917,7 +914,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                 if listener.is_some() { ("host", &config.host) } else { ("socket", &config.socket) };
             tidb_logutil::bg_logger().info(
                 "server is running MySQL protocol (through PROXY protocol)",
-                &[tidb_log::Field::new(name, tidb_log::Value::Str(value.clone()))],
+                &[tidb_log::Field::string(name, value.clone())],
             );
         }
         if let Some(listener) = &listener {
@@ -1200,7 +1197,7 @@ impl SocketListener {
             std::os::unix::net::UnixListener::bind(socket).map_err(SqlNodeError::Bind)?;
         tidb_logutil::bg_logger().info(
             "server is running MySQL protocol",
-            &[tidb_log::Field::new("socket", tidb_log::Value::Str(socket.to_owned()))],
+            &[tidb_log::Field::string("socket", socket)],
         );
         Ok(Self {
             listener,
@@ -1487,10 +1484,7 @@ fn drain_clients(
     // Go `KillAllConnections`.
     logger.info(
         "kill all connections.",
-        &[tidb_log::Field::new(
-            "category",
-            tidb_log::Value::Str("server".to_owned()),
-        )],
+        &[tidb_log::Field::string("category", "server")],
     );
     if active_sockets.len() != 0 {
         active_sockets.shutdown_all();
@@ -2216,9 +2210,9 @@ impl AuthTokenJwksReload {
             Err(_) => {
                 tidb_logutil::bg_logger().error(
                     "Fail to parse security.auth-token-refresh-interval. Use default value",
-                    &[tidb_log::Field::new(
+                    &[tidb_log::Field::string(
                         "security.auth-token-refresh-interval",
-                        tidb_log::Value::Str(security.auth_token_refresh_interval.clone()),
+                        security.auth_token_refresh_interval.clone(),
                     )],
                 );
                 // Go `config.DefAuthTokenRefreshInterval`.
@@ -2232,7 +2226,7 @@ impl AuthTokenJwksReload {
         {
             tidb_logutil::bg_logger().error(
                 "Fail to load JWKS from the path",
-                &[tidb_log::Field::new("jwks", tidb_log::Value::Str(security.auth_token_jwks.clone()))],
+                &[tidb_log::Field::string("jwks", security.auth_token_jwks.clone())],
             );
         }
         Some(Self { stop })

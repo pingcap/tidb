@@ -72,7 +72,8 @@ impl Session {
                 .get_system(tidb_vardef::tidb_vars::TIDB_SLOW_QUERY_FILE)
                 .unwrap_or_default(),
             ddl_job_history_store: self.ddl_job_history_store.clone(),
-            analyze_status: self.analyze_status.clone(),
+            store: self.store.clone(),
+            analyze_stats_handle: self.analyze_stats_handle(),
             data_lock_waits: self.data_lock_waits.clone(),
             tiflash_client: self.tiflash_client.clone(),
             cluster_topology: self.cluster_topology.clone(),

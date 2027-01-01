@@ -36,7 +36,7 @@ pub(crate) struct SessionNode<'a> {
     pub schema_version: i64,
     /// The boot catalog's refusals, rendered for the ready event.
     pub skipped_tables: &'a str,
-    pub stats: &'a tidb_stats_handle_syncload::stats_watch::SharedStats,
+    pub stats: &'a tidb_stats_handle_cache::Cache,
     /// Go `StatsHandle().InitStatsDone`.
     pub init_stats_done: tidb_stats_handle_syncload::stats_watch::AsyncStatsLoaderInit,
     /// Go registers the region routes and the AutoID service only for a TiKV
@@ -94,7 +94,6 @@ fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Resul
         init_stats_done.wait(|| shutdown.is_shutdown_requested());
     }
     listener.init_tidb_listener().map_err(startup_failure)?;
-    let stats_receipt = stats.receipt();
     // Go `Server.Run`: the warning-only advertised status endpoint check,
     // cancelled when the run ends.
     let local_id = factory
@@ -113,11 +112,10 @@ fn run(node: SessionNode<'_>, status_server: &mut Option<StatusServer>) -> Resul
     // protocol" entry logged at bind): rust/scripts wait for this JSON
     // readiness line on stderr and read its fields.
     eprintln!(
-        "{{\"event\":\"cluster_session_node_ready\",\"address\":\"{address}\",\"store\":\"{store}\",\"schema_version\":{schema_version},\"max_connections\":{},\"account_count\":{},\"skipped_tables\":[{skipped_tables}],\"stats_loaded\":{},\"stats_pseudo\":{}}}",
+        "{{\"event\":\"cluster_session_node_ready\",\"address\":\"{address}\",\"store\":\"{store}\",\"schema_version\":{schema_version},\"max_connections\":{},\"account_count\":{},\"skipped_tables\":[{skipped_tables}],\"stats_loaded\":{}}}",
         config.max_connections,
         users.len(),
-        stats_receipt.loaded,
-        stats_receipt.pseudo,
+        stats.loaded_tables().len(),
     );
     listener.run().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)))
 }

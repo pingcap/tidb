@@ -147,8 +147,10 @@ pub struct ViewerState {
     pub slow_query_file: String,
     /// The DDL job store a node installs (Go reads the store's meta).
     pub ddl_job_history_store: Option<Arc<dyn DdlJobHistoryStore>>,
-    /// The analyze-job reader, absent for a session with no statistics.
-    pub analyze_status: Option<Arc<dyn tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider>>,
+    /// Go `GetStore()`, absent for a session no node opened.
+    pub store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
+    /// Go `domain.GetAnalyzeStatsHandle(sctx)`.
+    pub analyze_stats_handle: Option<Arc<tidb_stats_handle_analyze::Handle>>,
     /// The lock-wait reader `DATA_LOCK_WAITS` queries.
     pub data_lock_waits: Option<Arc<dyn DataLockWaitsProvider>>,
     /// The store client the TiFlash system tables query TiFlash through.
@@ -442,9 +444,8 @@ impl MemTableRetriever for InstanceStateRetriever {
         }
         if table.go_lower_eq("ANALYZE_STATUS") {
             return crate::infoschema_reader::data_for_analyze_status_helper(
-                self.viewer.analyze_status.as_deref(),
                 &ctx.statement_memory().execution_context(),
-                &self.viewer.visibility,
+                &self.viewer,
                 &ctx.location(),
                 ctx.stats_handle(),
                 catalog,

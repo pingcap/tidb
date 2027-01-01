@@ -98,7 +98,7 @@ pub use mem_backend::{MemAesGcmBackend, GCM_TAG_NOT_FOUND, WRONG_MASTER_KEY};
 pub use multi_master_key_backend::MultiMasterKeyBackend;
 pub use pb::{EncryptedContent, MasterKey, MasterKeyKms};
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 /// Go `StorageVendorNameAWS`.
 pub const STORAGE_VENDOR_NAME_AWS: &str = "aws";
@@ -159,10 +159,10 @@ fn create_cloud_backend(
     tidb_log::info(
         "creating cloud KMS backend",
         &[
-            Field::new("region", Value::Str(config.region.clone())),
-            Field::new("endpoint", Value::Str(config.endpoint.clone())),
-            Field::new("key_id", Value::Str(config.key_id.clone())),
-            Field::new("Vendor", Value::Str(config.vendor.clone())),
+            Field::string("region", config.region.clone()),
+            Field::string("endpoint", config.endpoint.clone()),
+            Field::string("key_id", config.key_id.clone()),
+            Field::string("Vendor", config.vendor.clone()),
         ],
     );
 

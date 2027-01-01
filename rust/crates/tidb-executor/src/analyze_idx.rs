@@ -20,14 +20,14 @@
 use prost::Message;
 use tidb_codec::{BYTES_FLAG, MAX_FLAG, NIL_FLAG};
 use tidb_proto::tipb;
-use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::cluster_analyze::sampling::read_policy;
 use crate::cluster_analyze::AnalyzeError;
 
 /// Go `AnalyzeIndexExec` with its `baseAnalyzeExec`.
-pub(crate) struct AnalyzeIndexExec<'a, S: StoreClient> {
-    pub(crate) opener: &'a TikvStorage<S>,
+pub(crate) struct AnalyzeIndexExec<'a> {
+    /// Go `e.ctx.GetClient()`.
+    pub(crate) client: &'a dyn tidb_kv::Client,
     /// Go `tableID.GetStatisticsID()`.
     pub(crate) physical_id: i64,
     /// Go `idxInfo.ID`.
@@ -65,7 +65,7 @@ struct IndexResult {
     built: tidb_stats::AnalyzeIndexStatistics,
 }
 
-impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
+impl AnalyzeIndexExec<'_> {
     /// Go `analyzeIndexPushdown`: the index's histogram, TopN and FM sketch,
     /// with Go's `Count` (the NULLs, the histogram's rows and the TopN's).
     pub(crate) fn analyze_index_pushdown(
@@ -180,8 +180,6 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
         else {
             return Ok(());
         };
-        let transport = self.opener.copr_store().transport();
-        let mut runtime = tidb_distsql::InjectedQueryRuntime::new(transport);
         let (read_ts, isolation) = read_policy(self.analyze_snapshot, self.snapshot);
         let mut builder = tidb_distsql::RequestBuilder::new();
         builder
@@ -195,16 +193,15 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
             }])
             .set_concurrency(self.concurrency)
             .set_resource_group_name(self.resource_group);
-        let transport_request =
+        let request =
             self.eval_context.build_request(&mut builder, self.cancellation.clone()).map_err(error)?;
-        let mut result = runtime
-            .analyze(
-                &transport_request,
-                self.in_restricted_sql,
-                self.runtime_stats.dctx.clone(),
-                self.runtime_stats.plan_id,
-            )
-            .map_err(|e| error(e.to_string()))?;
+        let mut result = tidb_distsql::analyze(
+            self.client,
+            request,
+            self.in_restricted_sql,
+            self.runtime_stats.dctx.clone(),
+            self.runtime_stats.plan_id,
+        );
         let outcome = (|| {
             while let Some(bytes) = result.next_raw().map_err(|e| error(e.to_string()))? {
                 let response = tipb::AnalyzeIndexResp::decode(bytes.as_slice()).map_err(|e| error(e.to_string()))?;

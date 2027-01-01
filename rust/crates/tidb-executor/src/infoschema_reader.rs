@@ -456,7 +456,7 @@ pub(crate) fn data_for_table_tiflash_replica(
     visibility: &SchemaVisibility,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
     use tidb_domain_infosync::tiflash_manager;
-    let log_table = |table_id: i64| tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id));
+    let log_table = |table_id: i64| tidb_log::Field::int("tableID", table_id);
     let listed = catalog.list_tables_with_special_attribute(|table| table.tiflash_replica.is_some());
     let mut rows = Vec::new();
     if listed.iter().all(|(_, tables)| tables.is_empty()) {
@@ -500,8 +500,8 @@ pub(crate) fn data_for_table_tiflash_replica(
                     "dataForTableTiFlashReplica error",
                     &[
                         log_table(table.id),
-                        tidb_log::Field::new("partitionID", tidb_log::Value::I64(*physical_id)),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
+                        tidb_log::Field::int("partitionID", *physical_id),
+                        tidb_log::Field::string("error", error),
                     ],
                 ),
             }
@@ -2715,21 +2715,31 @@ fn set_data_from_tidb_table_mview_dependencies(
     Ok(rows)
 }
 
-/// Go `dataForAnalyzeStatusHelper` over the recorded jobs.
+/// Go `dataForAnalyzeStatusHelper`: the thirty newest analyze jobs, of which
+/// the viewer sees those of its tables. Invisible rows still occupy the limit.
 pub fn data_for_analyze_status_helper(
-    provider: Option<&dyn tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider>,
     ctx: &tidb_gocontext::Context,
-    visibility: &SchemaVisibility,
+    viewer: &crate::memtable_reader::ViewerState,
     session_zone: &tidb_datatype::SessionTimeZone,
     stats_handle: &tidb_stats_handle::StatsHandle,
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    let jobs = match provider {
-        Some(provider) => provider
-            .load_analyze_status()
-            .map_err(DriverError::unsupported)?,
-        None => Vec::new(),
+    const MAX_ANALYZE_JOBS: i64 = 30;
+    const SQL: &str = "SELECT table_schema, table_name, partition_name, job_info, processed_rows, CONVERT_TZ(start_time, @@TIME_ZONE, '+00:00'), CONVERT_TZ(end_time, @@TIME_ZONE, '+00:00'), state, fail_reason, instance, process_id FROM mysql.analyze_jobs ORDER BY update_time DESC LIMIT %?";
+    let visibility = &viewer.visibility;
+    // A session without a domain has no analyze jobs.
+    let chunk_rows = if viewer.analyze_stats_handle.is_some() {
+        crate::memtable_reader::exec_restricted_sql_over(
+            &tidb_gocontext::Context::background(),
+            viewer.restricted_sql.as_deref(),
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+            SQL,
+            &[tidb_sqlescape::SqlArg::Signed(MAX_ANALYZE_JOBS)],
+        )?
+    } else {
+        Vec::new()
     };
+    let jobs = chunk_rows.iter().map(|row| AnalyzeStatusJob::from_row(row));
     let display_time = |mut value: tidb_datatype::Time| -> Result<Datum, DriverError> {
         value
             .convert_time_zone(&chrono::Utc, session_zone)
@@ -2772,7 +2782,7 @@ pub fn data_for_analyze_status_helper(
                 return Err(DriverError::unsupported("invalid start time"));
             };
             match get_remain_duration_for_analyze_status_helper(
-                ctx, provider, stats_handle, catalog, start_time, &job,
+                ctx, viewer, stats_handle, catalog, start_time, &job,
             ) {
                 Ok((remaining_duration, percentage, total_cnt)) => {
                     remaining = Datum::new_string_datum(
@@ -2814,15 +2824,70 @@ pub fn data_for_analyze_status_helper(
     Ok(result_rows)
 }
 
+/// One persisted row selected for Go's `SHOW ANALYZE STATUS` helper.
+#[derive(Clone, Debug, PartialEq)]
+struct AnalyzeStatusJob {
+    /// `table_schema`.
+    table_schema: String,
+    /// `table_name`.
+    table_name: String,
+    /// `partition_name`.
+    partition_name: String,
+    /// `job_info`.
+    job_info: String,
+    /// `processed_rows`.
+    processed_rows: i64,
+    /// UTC `start_time`, if the job has started.
+    start_time: Option<tidb_datatype::Time>,
+    /// UTC `end_time`, if the job has finished.
+    end_time: Option<tidb_datatype::Time>,
+    /// The analyze-job state label.
+    state: String,
+    /// A terminal failure diagnostic.
+    fail_reason: Option<String>,
+    /// TiDB instance address.
+    instance: String,
+    /// The owning connection while the job is active.
+    process_id: Option<u64>,
+}
+
+impl AnalyzeStatusJob {
+    fn from_row(row: &[Datum]) -> Self {
+        let text = |index: usize| {
+            row[index].as_raw_bytes().map(|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap_or_default()
+        };
+        let time = |index: usize| match &row[index] {
+            Datum::Time(value) => Some(*value),
+            _ => None,
+        };
+        Self {
+            table_schema: text(0),
+            table_name: text(1),
+            partition_name: text(2),
+            job_info: text(3),
+            processed_rows: row[4].get_int64(),
+            start_time: time(5),
+            end_time: time(6),
+            state: match &row[7] {
+                Datum::Enum(value, _) => value.name().to_utf8_lossy_go(),
+                _ => String::new(),
+            },
+            fail_reason: (!row[8].is_null()).then(|| text(8)),
+            instance: text(9),
+            process_id: (!row[10].is_null()).then(|| row[10].get_int64() as u64),
+        }
+    }
+}
+
 /// Go `getRemainDurationForAnalyzeStatusHelper`: a running job's remaining
 /// time, its progress and the table's estimated row count.
 fn get_remain_duration_for_analyze_status_helper(
     ctx: &tidb_gocontext::Context,
-    provider: Option<&dyn tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider>,
+    viewer: &crate::memtable_reader::ViewerState,
     stats_handle: &tidb_stats_handle::StatsHandle,
     catalog: &SessionExtendedInfoSchema,
     start_time_utc: tidb_datatype::Time,
-    job: &tidb_stats::AnalyzeStatusJob,
+    job: &AnalyzeStatusJob,
 ) -> Result<(i64, f64, i64), DriverError> {
     let start = start_time_utc
         .core_time()
@@ -2842,9 +2907,25 @@ fn get_remain_duration_for_analyze_status_helper(
         .table_statistics_in(stats_handle, tid)
         .map_or(0, |statistics| statistics.hist_coll.realtime_count);
     if (tid > 0 && total_cnt == 0) || job.processed_rows > total_cnt {
-        total_cnt = provider.map_or(0, |provider| {
-            provider.approximate_table_count(ctx, tid, &job.table_schema, &job.table_name, &job.partition_name)
-        });
+        total_cnt = match (&viewer.store, &viewer.analyze_stats_handle) {
+            (Some(store), Some(handle)) => {
+                tidb_pdhelper::GLOBAL_PD_HELPER
+                    .get_approximate_table_count_from_storage(
+                        ctx,
+                        tidb_pdhelper::CountingSession {
+                            store: &**store,
+                            stats_pool: &*handle.session_pool,
+                            snapshot_info_schema: None,
+                        },
+                        tid,
+                        &job.table_schema,
+                        &job.table_name,
+                        &job.partition_name,
+                    )
+                    .0 as i64
+            }
+            _ => 0,
+        };
     }
     let (remaining, percentage) = cal_remain_info_for_analyze_status(
         total_cnt,

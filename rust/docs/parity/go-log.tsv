@@ -161,7 +161,6 @@ pkg/executor	analyze.go	Warn	Unknown partition ID in analyze task
 pkg/executor	analyze.go	Warn	Unknown table ID in analyze task
 pkg/executor	analyze_col_sampling.go	Warn	analyze ndv for special index panicked
 pkg/executor	analyze_idx.go	Warn	nil CMS in response
-pkg/executor	analyze_utils.go	Warn	Information about TiKV store status can be gotten only when the storage is TiKV
 pkg/executor	batch_checker.go	Warn	get key string failed
 pkg/executor	check_table_index.go	Error	close record set failed
 pkg/executor	compiler.go	Error	compile SQL panic
@@ -626,10 +625,8 @@ pkg/statistics	histogram.go	Info	buildGlobalHistogram: built global histogram
 pkg/statistics	histogram.go	Info	buildGlobalHistogram: empty histogram (early return)
 pkg/statistics/handle	bootstrap.go	Error	failed to convert datum for at least one histogram bucket
 pkg/statistics/handle	bootstrap.go	Error	panic when initStatsHistograms4Chunk
-pkg/statistics/handle	bootstrap.go	Warn	table info not found during stats initialization, skipping
 pkg/statistics/handle	table_stats.go	Warn	Check system table failed
 pkg/statistics/handle/autoanalyze	autoanalyze.go	Error	Failed to handle auto analyze
-pkg/statistics/handle/autoanalyze	autoanalyze.go	Error	parse auto analyze period failed
 pkg/statistics/handle/autoanalyze	autoanalyze.go	Warn	failed to finish analyze job
 pkg/statistics/handle/autoanalyze	autoanalyze.go	Warn	failed to start analyze job
 pkg/statistics/handle/autoanalyze	autoanalyze.go	Warn	failed to update analyze job progress
@@ -655,7 +652,6 @@ pkg/statistics/handle/autoanalyze/refresher	refresher.go	Info	No concurrency ava
 pkg/statistics/handle/autoanalyze/refresher	refresher.go	Info	No tables to analyze
 pkg/statistics/handle/autoanalyze/refresher	refresher.go	Info	Table not ready for analysis
 pkg/statistics/handle/autoanalyze/refresher	refresher.go	Warn	Failed to submit job
-pkg/statistics/handle/cache	statscache.go	Warn	create stats cache failed
 pkg/statistics/handle/cache	statscacheinner.go	Warn	fail to put the stats cache
 pkg/statistics/handle/cache/internal/lfu	lfu_cache.go	Warn	panic in onEvict
 pkg/statistics/handle/cache/internal/lfu	lfu_cache.go	Warn	panic in onExit
@@ -670,19 +666,10 @@ pkg/statistics/handle/lockstats	lock_stats.go	Info	lock partitions
 pkg/statistics/handle/lockstats	unlock_stats.go	Info	unlock partitions
 pkg/statistics/handle/storage	read.go	Debug	we cannot find column in table info now. It may be deleted
 pkg/statistics/handle/storage	read.go	Debug	we cannot find index id in table info. It may be deleted.
-pkg/statistics/handle/storage	read.go	Error	load needed histogram failed
-pkg/statistics/handle/storage	read.go	Info	Column information not found, possibly due to column being dropped
-pkg/statistics/handle/storage	read.go	Info	Index information not found, possibly due to index being dropped
-pkg/statistics/handle/storage	read.go	Info	Table information not found, possibly due to table being dropped
-pkg/statistics/handle/storage	read.go	Info	Table statistics item not found, possibly due to table being dropped
-pkg/statistics/handle/storage	read.go	Warn	Column histogram loaded asynchronously after sync load failure
-pkg/statistics/handle/storage	read.go	Warn	Histogram not found, possibly due to DDL event is not handled, please consider analyze the table
-pkg/statistics/handle/storage	read.go	Warn	Index histogram loaded asynchronously after sync load failure
 pkg/statistics/handle/storage	stats_read_writer.go	Error	Failed to update stats meta version for slow saving during analyze job execution
 pkg/statistics/handle/syncload	stats_syncload.go	Error	Fail to drain task for stats loading.
 pkg/statistics/handle/syncload	stats_syncload.go	Info	SubLoadWorker: exited.
 pkg/statistics/handle/syncload	stats_syncload.go	Info	SubLoadWorker: exits now because the domain is closed.
-pkg/statistics/handle/syncload	stats_syncload.go	Warn	Histogram not found, possibly due to DDL event is not handled, please consider analyze the table
 pkg/statistics/handle/syncload	stats_syncload.go	Warn	failed to get global variable
 pkg/store/copr	batch_coprocessor.go	Debug	balanceBatchCopTaskWithContinuity time
 pkg/store/copr	batch_coprocessor.go	Debug	detailed info buildBatchCopTasksConsistentHash

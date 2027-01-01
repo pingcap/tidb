@@ -452,7 +452,7 @@ fn generate_merge_sort_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<S
             continue;
         }
         if !p.plan.force_merge_step && skip_merge_sort(kv_group, kv_meta.stats(), ctx.thread_cnt) {
-            tidb_log::info("skip merge sort for kv group", &[int_field("task-id", ctx.task_id), tidb_log::Field::string("kv-group", kv_group)]);
+            tidb_log::info("skip merge sort for kv group", &[tidb_log::Field::int("task-id", ctx.task_id), tidb_log::Field::string("kv-group", kv_group)]);
             continue;
         }
         summary.bytes += kv_meta.total_kv_size as i64;
@@ -559,9 +559,9 @@ fn split_for_one_subtask(
                     tidb_log::Field::string("kvGroup", kv_group),
                     tidb_log::Field::string("startKey", hex::encode(&start_key)),
                     tidb_log::Field::string("endKey", hex::encode(&end_key)),
-                    int_field("dataFiles", g.data_files.len() as i64),
-                    int_field("rangeJobKeys", g.interior_range_job_keys.len() as i64),
-                    int_field("regionSplitKeys", g.interior_region_split_keys.len() as i64),
+                    tidb_log::Field::int("dataFiles", g.data_files.len() as i64),
+                    tidb_log::Field::int("rangeJobKeys", g.interior_range_job_keys.len() as i64),
+                    tidb_log::Field::int("regionSplitKeys", g.interior_region_split_keys.len() as i64),
                 ],
             );
             if start_key >= end_key {
@@ -607,10 +607,10 @@ fn split_for_one_subtask(
             "kv range split summary",
             &[
                 tidb_log::Field::string("kvGroup", kv_group),
-                int_field("subtasks", subtasks),
-                int_field("dataFiles", total_data_files as i64),
-                int_field("rangeJobKeys", total_job_keys as i64),
-                int_field("regionSplitKeys", total_region_keys as i64),
+                tidb_log::Field::int("subtasks", subtasks),
+                tidb_log::Field::int("dataFiles", total_data_files as i64),
+                tidb_log::Field::int("rangeJobKeys", total_job_keys as i64),
+                tidb_log::Field::int("regionSplitKeys", total_region_keys as i64),
             ],
         );
         Ok(ret)
@@ -646,10 +646,10 @@ fn get_range_splitter(
     tidb_log::info(
         "split kv range with split size and keys",
         &[
-            int_field("region-split-size", region_split_size),
-            int_field("region-split-keys", region_split_keys),
-            int_field("range-size", range_size),
-            int_field("range-keys", range_keys),
+            tidb_log::Field::int("region-split-size", region_split_size),
+            tidb_log::Field::int("region-split-keys", region_split_keys),
+            tidb_log::Field::int("range-size", range_size),
+            tidb_log::Field::int("range-keys", range_keys),
         ],
     );
     tidb_ingestor_globalsort::RangeSplitter::new(
@@ -742,10 +742,6 @@ fn total_conflicts(infos: &KVGroupConflictInfos) -> i64 {
         total += info.count as i64;
     }
     total
-}
-
-fn int_field(key: &'static str, value: i64) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::I64(value))
 }
 
 use tidb_ingestor_globalsort::SortedKVMeta;

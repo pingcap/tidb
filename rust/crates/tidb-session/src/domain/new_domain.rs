@@ -49,8 +49,6 @@ pub struct DomainOptions<'a, S: StoreClient> {
     pub opener: TikvStorage<S>,
     /// The deadline of one transactional request.
     pub txn_timeout: Duration,
-    /// The deadline of one catalog or coprocessor read.
-    pub read_timeout: Duration,
     /// Go `Domain.etcdClient`, in the store's keyspace namespace; `None` for
     /// a store without a cluster.
     pub etcd: Option<Arc<EtcdClient>>,
@@ -328,8 +326,8 @@ fn init<S>(options: &DomainOptions<'_, S>) -> Result<InitializedDomain<S>, RunCo
 where
     S: StoreClient + ResourceGroupProvider + 'static,
 {
-    let DomainOptions { config, users, opener, etcd, txn_timeout, read_timeout, .. } = options;
-    let (txn_timeout, read_timeout) = (*txn_timeout, *read_timeout);
+    let DomainOptions { config, users, opener, etcd, txn_timeout, .. } = options;
+    let txn_timeout = *txn_timeout;
     let store = opener.store();
     let (startup, startup_lease_grant_ts) =
         tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(opener)
@@ -434,6 +432,7 @@ where
         users.accounts(),
         users.global_vars(),
         Arc::clone(&stats),
+        config.stats_lease.slow_save_interval(),
         node_auto_ids,
         crate::domain::cluster_session_node::open_pool_session,
     )
@@ -469,22 +468,12 @@ where
     if let Some(client) = etcd {
         factory.install_etcd_client(Arc::clone(client));
     }
-    factory.set_stats_lease(config.stats_lease.slow_save_interval());
     factory.install_store(Arc::new(opener.clone()), Arc::clone(&ddl_session_pool) as _);
     let factory = factory.shared();
     if options.cross_keyspaces {
         crate::domain::cross_ks::install_cross_ks_runtime_factory(&factory, config).map_err(engine_error)?;
     }
-    crate::domain::cluster_session_node::NodeServices::new(Arc::new(
-        // ANALYZE walks the whole catalog and every row of its table through
-        // the requests any query uses, so each takes the read deadline.
-        tidb_executor::cluster_analyze_seam::RealClusterAnalyze::new(
-            Arc::new(opener.clone()),
-            stats,
-            read_timeout,
-            config.stats_lease.slow_save_interval(),
-        ),
-    ))
+    crate::domain::cluster_session_node::NodeServices::default()
     .with_cluster_peer_client(Arc::new(tidb_executor::cluster_peer::ClusterPeerClient::new(store.clone())))
     .with_cluster_config_client(Arc::new(
         tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security).map_err(engine_error)?,
@@ -679,7 +668,7 @@ where
     crate::extensionimpl::bootstrap::bootstrap(Arc::new(tidb_sqlexec::BackgroundContext), factory)
         .map_err(engine_error)?;
     let (stats_reloader, async_stats_loader) = real_tikv_node::spawn_node_stats(
-        Arc::clone(&factory.stats),
+        Arc::clone(factory.stats_handle().cache()),
         Arc::clone(&factory.catalog),
         config.stats_lease,
         factory.advanced_sys_session_pool(),

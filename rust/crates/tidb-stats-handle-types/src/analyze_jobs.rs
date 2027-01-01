@@ -20,12 +20,13 @@ use tidb_stats::analyze_jobs::{AnalyzeJob, JobType};
 /// `mysql.analyze_jobs`. All but the insertion skip a job without an ID, log
 /// their errors, and never change the result of `ANALYZE`.
 pub trait AnalyzeJobRecorder: Send + Sync {
-    /// Go `InsertAnalyzeJob`: gives the job its ID.
+    /// Go `InsertAnalyzeJob`: gives the job, which process `proc_id` of
+    /// `instance` runs, its ID.
     ///
     /// # Errors
     ///
     /// When the row cannot be written.
-    fn insert_analyze_job(&self, job: &mut AnalyzeJob) -> Result<(), String>;
+    fn insert_analyze_job(&self, job: &mut AnalyzeJob, instance: &str, proc_id: u64) -> Result<(), String>;
     /// Go `StartAnalyzeJob`.
     fn start_analyze_job(&self, job: &AnalyzeJob);
     /// Go `UpdateAnalyzeJobProgress`: writes the processed rows once enough

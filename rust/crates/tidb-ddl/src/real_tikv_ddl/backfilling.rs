@@ -238,7 +238,7 @@ fn info(message: &str, fields: Vec<tidb_log::Field>) {
 }
 
 pub(super) fn hex_field(key: &str, value: &[u8]) -> tidb_log::Field {
-    tidb_log::Field::new(key, tidb_log::Value::Str(hex::encode(value)))
+    tidb_log::Field::string(key, hex::encode(value))
 }
 
 /// Go `loadTableRanges` load table key ranges from PD between given start
@@ -250,7 +250,7 @@ pub(super) fn load_table_ranges(
     end_key: &[u8],
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ClusterDdlError> {
-    let pid = tidb_log::Field::new("physicalTableID", tidb_log::Value::I64(physical_id));
+    let pid = tidb_log::Field::int("physicalTableID", physical_id);
     if start_key.is_empty() && end_key.is_empty() {
         info("load empty range", vec![pid]);
         return Ok(Vec::new());
@@ -307,7 +307,7 @@ pub(super) fn load_table_ranges(
             pid,
             hex_field("range start", &ranges[0].0),
             hex_field("range end", &ranges[ranges.len() - 1].1),
-            tidb_log::Field::new("range count", tidb_log::Value::I64(ranges.len() as i64)),
+            tidb_log::Field::int("range count", ranges.len()),
         ],
     );
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterLoadTableRanges", &mut ranges.len());
@@ -322,8 +322,8 @@ fn get_actual_end_key(exec: &BackfillExecutor<'_>, range_start: &[u8], range_end
             info(
                 "get backfill range task, change end key",
                 vec![
-                    tidb_log::Field::new("id", tidb_log::Value::I64(task_id as i64)),
-                    tidb_log::Field::new("pTbl", tidb_log::Value::I64(exec.physical_id)),
+                    tidb_log::Field::int("id", task_id as i64),
+                    tidb_log::Field::int("pTbl", exec.physical_id),
                     hex_field("end key", range_end),
                     hex_field("current end key", &actual_end_key),
                 ],
@@ -390,13 +390,13 @@ fn handle_backfill_task(
                     info(
                         "backfill worker back fill index",
                         vec![
-                            tidb_log::Field::new("worker", tidb_log::Value::I64(worker_id as i64)),
-                            tidb_log::Field::new("addedCount", tidb_log::Value::I64(result.added_count as i64)),
-                            tidb_log::Field::new("scanCount", tidb_log::Value::I64(result.scan_count as i64)),
+                            tidb_log::Field::int("worker", worker_id as i64),
+                            tidb_log::Field::int("addedCount", result.added_count as i64),
+                            tidb_log::Field::int("scanCount", result.scan_count as i64),
                             hex_field("next key", &next_key),
-                            tidb_log::Field::new(
+                            tidb_log::Field::float64(
                                 "speed(rows/s)",
-                                tidb_log::Value::F64(num as f64 / last_log_time.elapsed().as_secs_f64()),
+                                num as f64 / last_log_time.elapsed().as_secs_f64(),
                             ),
                         ],
                     );
@@ -412,16 +412,16 @@ fn handle_backfill_task(
                     info(
                         "backfill worker finish task",
                         vec![
-                            tidb_log::Field::new("worker", tidb_log::Value::I64(worker_id as i64)),
-                            tidb_log::Field::new("task", tidb_log::Value::Str(task_name)),
-                            tidb_log::Field::new("added count", tidb_log::Value::I64(result.added_count as i64)),
-                            tidb_log::Field::new("scan count", tidb_log::Value::I64(result.scan_count as i64)),
+                            tidb_log::Field::int("worker", worker_id as i64),
+                            tidb_log::Field::string("task", task_name),
+                            tidb_log::Field::int("added count", result.added_count as i64),
+                            tidb_log::Field::int("scan count", result.scan_count as i64),
                             hex_field("next key", &result.next_key),
-                            tidb_log::Field::new(
+                            tidb_log::Field::string(
                                 "take time",
-                                tidb_log::Value::Str(tidb_goruntime::go_duration::format_go_duration(
+                                tidb_goruntime::go_duration::format_go_duration(
                                     start_time.elapsed().as_nanos() as i64,
-                                )),
+                                ),
                             ),
                         ],
                     );
@@ -502,7 +502,7 @@ pub(super) fn write_physical_table_record(
                 let _done = Done(wg);
                 let logger = tidb_ddl_logutil::ddl_logger().with_fields(&[
                     tidb_log::Field::string("worker", format!("backfill-worker {id}, tp {}", exec.worker_type)),
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(exec.job_id)),
+                    tidb_log::Field::int("jobID", exec.job_id),
                 ]);
                 let mut exited = false;
                 while !worker_closed.load(Ordering::SeqCst) {
@@ -517,7 +517,7 @@ pub(super) fn write_physical_table_record(
                         logger.debug(
                             "backfill worker got task",
                             &[
-                                tidb_log::Field::new("workerID", tidb_log::Value::I64(id as i64)),
+                                tidb_log::Field::int("workerID", id as i64),
                                 tidb_log::Field::string("task", task.describe(exec)),
                             ],
                         );
@@ -614,8 +614,8 @@ pub(super) fn write_physical_table_record(
                 info(
                     "start backfill workers to reorg record",
                     vec![
-                        tidb_log::Field::new("workerCnt", tidb_log::Value::I64(worker_cnt as i64)),
-                        tidb_log::Field::new("regionCnt", tidb_log::Value::I64(kv_ranges.len() as i64)),
+                        tidb_log::Field::int("workerCnt", worker_cnt as i64),
+                        tidb_log::Field::int("regionCnt", kv_ranges.len()),
                         hex_field("startKey", &start),
                         hex_field("endKey", &end),
                     ],
@@ -686,8 +686,8 @@ pub(super) fn write_physical_table_record(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "backfill worker failed",
                     &[
-                        tidb_log::Field::new("job ID", tidb_log::Value::I64(exec.job_id)),
-                        tidb_log::Field::new("total added count", tidb_log::Value::I64(total.load(Ordering::SeqCst))),
+                        tidb_log::Field::int("job ID", exec.job_id),
+                        tidb_log::Field::int("total added count", total.load(Ordering::SeqCst)),
                         hex_field("start key", start_key),
                         hex_field("result next key", &result.next_key),
                     ],
@@ -728,7 +728,7 @@ pub(super) fn write_physical_table_record(
             info(
                 "backfill workers successfully processed",
                 vec![
-                    tidb_log::Field::new("total added count", tidb_log::Value::I64(total.load(Ordering::SeqCst))),
+                    tidb_log::Field::int("total added count", total.load(Ordering::SeqCst)),
                     hex_field("start key", start_key),
                 ],
             );

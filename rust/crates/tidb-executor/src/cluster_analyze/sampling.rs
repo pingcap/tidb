@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Schema projection for Go master buildAnalyzeSamplingPushdown.
-use crate::real_tikv_analyze::{add_new_analyze_job, AnalyzeJob, AnalyzeJobRecorder, JobType};
+use crate::real_tikv_analyze::{add_new_analyze_job, AnalyzeJob, AnalyzeSession, JobType};
 use prost::Message;
 use tidb_datatype::CollationCollator;
 use super::{AnalyzeError, AnalyzePlan};
@@ -322,18 +322,21 @@ fn concurrency_for_stores(stores: u64) -> u64 {
     }
 }
 
-/// Go `adaptiveAnlayzeDistSQLConcurrency`: the store count comes from
-/// `helper.TryGetPDHTTPClient` (the store's PD HTTP client, caller ID
-/// `tidb-store-helper`) and `GetStores`.
+/// Go `adaptiveAnlayzeDistSQLConcurrency`: `configured` (Go
+/// `AnalyzeDistSQLScanConcurrency`), or by the number of `store`'s TiKVs.
 pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
     configured: i64,
-    pd_http_client: Option<tikv_client::pd_http::Client>,
-    timeout: std::time::Duration,
+    store: &dyn tidb_kv::kv_storage::Storage,
 ) -> u64 {
     if configured > 0 {
         return configured as u64;
     }
-    let pd_cli = match tidb_store_helper::try_get_pdhttp_client(pd_http_client) {
+    let Some(tikv_store) = store.as_helper_storage() else {
+        tidb_logutil::bg_logger()
+            .warn("Information about TiKV store status can be gotten only when the storage is TiKV", &[]);
+        return concurrency_for_stores(0);
+    };
+    let pd_cli = match tidb_store_helper::try_get_pdhttp_client(tikv_store.get_pd_http_client()) {
         Ok(pd_cli) => pd_cli,
         Err(error) => {
             tidb_logutil::bg_logger().warn("fail to TryGetPDHTTPClient", &[tidb_logutil::zap_error(error)]);
@@ -341,15 +344,7 @@ pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
         }
     };
     let count = (|| -> Result<u64, String> {
-        let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(async {
-            tokio::time::timeout(timeout, pd_cli.get_stores())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(tikv_client::Error::StringError(
-                        "PD stores request timed out".to_owned(),
-                    ))
-                })
-        })?;
+        let stores_stat = tidb_kv::driver::tikv_store::block_on_pd(pd_cli.get_stores())?;
         u64::try_from(stores_stat.count).map_err(|error| error.to_string())
     })();
     match count {
@@ -357,7 +352,7 @@ pub(crate) fn adaptive_anlayze_dist_sql_concurrency(
         Err(error) => {
             tidb_logutil::bg_logger().warn(
                 "fail to get stores info",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                &[tidb_log::Field::string("error", error)],
             );
             concurrency_for_stores(0)
         }
@@ -400,8 +395,8 @@ impl Drop for SamplingCancellation {
     }
 }
 
-pub(crate) fn analyze_table<S>(
-    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
+pub(crate) fn analyze_table(
+    client: &dyn tidb_kv::Client,
     table: &TableInfo,
     physical_id: i64,
     statement: &super::AnalyzeStatement,
@@ -411,11 +406,9 @@ pub(crate) fn analyze_table<S>(
     killer: &tidb_sqlkiller::SqlKiller,
     resource_group: &str,
     progress: &(dyn Fn(i64) + Sync),
-    ndv_jobs: Option<(&dyn AnalyzeJobRecorder, &AnalyzeJob)>,
-) -> Result<super::AnalyzeReport, AnalyzeError>
-where
-    S: tidb_store_driver_txn::transaction::StoreClient,
-{
+    sctx: &AnalyzeSession,
+    job: &AnalyzeJob,
+) -> Result<super::AnalyzeReport, AnalyzeError> {
     let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
     let _cancel_guard = SamplingCancellation::start(killer, cancellation.clone())?;
     let plan = super::cluster_analyze_plan(table, selected_columns, statement.enable_ddl_analyze_exec_opt)?
@@ -450,7 +443,7 @@ where
     let (collected, special) = tidb_goruntime::thread::scope(|scope| {
         let special = scope.spawn(tidb_cpuprofile::labels::inherit(|| {
             handle_ndv_for_special_indexes(
-                opener,
+                client,
                 table,
                 physical_id,
                 &special_indexes,
@@ -459,11 +452,12 @@ where
                 concurrency,
                 cancellation.clone(),
                 resource_group,
-                ndv_jobs,
+                sctx,
+                job,
             )
         }));
         let collected = collect_regions(
-            opener,
+            client,
             &schema,
             &plan,
             request,
@@ -480,6 +474,7 @@ where
             statement.sampling_stats_concurrency,
             killer,
             statement,
+            sctx,
         );
         let special = special
             .join()
@@ -497,7 +492,8 @@ where
         snapshot,
         &plan,
         &schema,
-        collector,        Some(&mem_tracker),
+        collector,
+        Some(&mem_tracker),
     )
 }
 
@@ -505,8 +501,8 @@ where
 /// `samplingStatsConcurrency` of them, read each special index's NULL
 /// count and FM sketch from its keys.
 #[allow(clippy::too_many_arguments)]
-fn handle_ndv_for_special_indexes<S>(
-    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
+fn handle_ndv_for_special_indexes(
+    client: &dyn tidb_kv::Client,
     table: &TableInfo,
     physical_id: i64,
     special_indexes: &[(usize, &crate::analyze::AnalyzedIndex)],
@@ -515,11 +511,9 @@ fn handle_ndv_for_special_indexes<S>(
     concurrency: u64,
     cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
-    ndv_jobs: Option<(&dyn AnalyzeJobRecorder, &AnalyzeJob)>,
-) -> Result<Vec<(usize, i64, tidb_stats::FmSketch)>, AnalyzeError>
-where
-    S: tidb_store_driver_txn::transaction::StoreClient,
-{
+    sctx: &AnalyzeSession,
+    job: &AnalyzeJob,
+) -> Result<Vec<(usize, i64, tidb_stats::FmSketch)>, AnalyzeError> {
     if special_indexes.is_empty() {
         return Ok(Vec::new());
     }
@@ -529,28 +523,24 @@ where
     let jobs = special_indexes
         .iter()
         .map(|(_, index)| {
-            ndv_jobs.map(|(recorder, base)| {
-                let name = table
-                    .indices
-                    .iter_deref()
-                    .find_map(|info| {
-                        let info = info.read();
-                        (info.id == index.id).then(|| info.name.original().to_owned())
-                    })
-                    .unwrap_or_default();
-                let auto_analyze = if statement.auto_analyze { "auto " } else { "" };
-                let mut job = AnalyzeJob::new(&base.db_name, &base.table_name, &base.partition_name, format!("{auto_analyze}analyze ndv for index {name}"));
-                add_new_analyze_job(recorder, &mut job);
-                job
-            })
+            let name = table
+                .indices
+                .iter_deref()
+                .find_map(|info| {
+                    let info = info.read();
+                    (info.id == index.id).then(|| info.name.original().to_owned())
+                })
+                .unwrap_or_default();
+            let auto_analyze = if statement.auto_analyze { "auto " } else { "" };
+            let mut ndv_job = AnalyzeJob::new(&job.db_name, &job.table_name, &job.partition_name, format!("{auto_analyze}analyze ndv for index {name}"));
+            add_new_analyze_job(sctx, &mut ndv_job);
+            ndv_job
         })
         .collect::<Vec<_>>();
     let finished = (0..special_indexes.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>();
     let finish = |task: usize, failure: Option<&str>| {
-        if let (Some(job), Some((recorder, _))) = (&jobs[task], ndv_jobs) {
-            if !finished[task].swap(true, std::sync::atomic::Ordering::SeqCst) {
-                recorder.finish_analyze_job(job, failure, JobType::TableAnalysisJob);
-            }
+        if !finished[task].swap(true, std::sync::atomic::Ordering::SeqCst) {
+            sctx.stats_handle.analyze_job_recorder.finish_analyze_job(&jobs[task], failure, JobType::TableAnalysisJob);
         }
     };
     let workers = statement.sampling_stats_concurrency.clamp(1, special_indexes.len());
@@ -568,15 +558,13 @@ where
             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
                 // Go `subIndexWorkerForNDV`.
                 for task in task_rx.iter() {
-                    if let (Some(job), Some((recorder, _))) = (&jobs[task], ndv_jobs) {
-                        recorder.start_analyze_job(job);
-                    }
+                    sctx.stats_handle.analyze_job_recorder.start_analyze_job(&jobs[task]);
                     let (position, index) = special_indexes[task];
                     let primary = table.is_common_handle
                         && table.get_primary_key().is_some_and(|primary| primary.read().id == index.id);
                     // Go `buildSubIndexJobForSpecialIndex`.
                     let exec = crate::analyze_idx::AnalyzeIndexExec {
-                        opener,
+                        client,
                         physical_id,
                         index_id: index.id,
                         num_columns: index.column_positions.len(),
@@ -697,8 +685,8 @@ fn set_analyze_store_batch(
 
 /// Uses the process-owned region cache and lock recovery; only sampled
 /// collector responses cross the TiKV boundary.
-pub(super) fn collect_regions<S>(
-    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
+pub(super) fn collect_regions(
+    client: &dyn tidb_kv::Client,
     schema: &SamplingSchema,
     plan: &AnalyzePlan,
     request: EncodedColumnRequest,
@@ -715,16 +703,12 @@ pub(super) fn collect_regions<S>(
     sampling_stats_concurrency: usize,
     killer: &tidb_sqlkiller::SqlKiller,
     statement: &crate::analyze::AnalyzeStatement,
-) -> Result<tidb_stats::row_sampler::RowSampleCollector, AnalyzeError>
-where
-    S: tidb_store_driver_txn::transaction::StoreClient,
-{
-    
+    sctx: &AnalyzeSession,
+) -> Result<tidb_stats::row_sampler::RowSampleCollector, AnalyzeError> {
     use tidb_stats::row_sampler::SamplePolicy;
     let error = |e: String| AnalyzeError::unsupported(e);
     let policy = SamplePolicy::new_row_sample_collector(options.num_samples as usize, request.sample_rate)
         .ok_or_else(|| error("invalid ANALYZE sample policy".to_owned()))?;
-    let transport = opener.copr_store().transport();
     let (read_ts, isolation) = read_policy(snapshot_enabled, snapshot);
     let mut builder = tidb_distsql::RequestBuilder::new();
     builder
@@ -741,15 +725,13 @@ where
         "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt",
         &mut request.metadata().clone(),
     );
-    let mut runtime = tidb_distsql::InjectedQueryRuntime::new(transport);
-    let mut result = runtime
-        .analyze(
-            &request,
-            statement.auto_analyze,
-            statement.runtime_stats.dctx.clone(),
-            statement.runtime_stats.plan_id,
-        )
-        .map_err(|e| error(e.to_string()))?;
+    let mut result = tidb_distsql::analyze(
+        client,
+        request,
+        statement.auto_analyze,
+        statement.runtime_stats.dctx.clone(),
+        statement.runtime_stats.plan_id,
+    );
     let outcome = build_sampling_collector(
         &mut result,
         schema,
@@ -759,6 +741,7 @@ where
         killer,
         progress,
         mem_tracker,
+        sctx,
     );
     result.close().map_err(|e| error(e.to_string()))?;
     outcome
@@ -768,8 +751,8 @@ where
 /// region's response to `samplingStatsConcurrency` `subMergeWorker`s, each
 /// merging into its own collector, and the root collector merges theirs.
 #[allow(clippy::too_many_arguments)]
-fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
-    result: &mut tidb_distsql::query_runtime::QuerySelectResult<R>,
+fn build_sampling_collector(
+    result: &mut tidb_distsql::query_runtime::QuerySelectResult,
     schema: &SamplingSchema,
     plan: &AnalyzePlan,
     policy: tidb_stats::row_sampler::SamplePolicy,
@@ -777,6 +760,7 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
     killer: &tidb_sqlkiller::SqlKiller,
     progress: &(dyn Fn(i64) + Sync),
     mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
+    sctx: &AnalyzeSession,
 ) -> Result<tidb_stats::row_sampler::RowSampleCollector, AnalyzeError> {
     use tidb_stats::row_sampler::RowSampleCollector;
     let concurrency = sampling_stats_concurrency.max(1);
@@ -821,7 +805,7 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
             }
             err.map_or(Ok(root), Err)
         }));
-        let read = read_data_and_send_task(result, &merge_task_tx, &task_canceled, killer, mem_tracker);
+        let read = read_data_and_send_task(result, &merge_task_tx, &task_canceled, killer, mem_tracker, sctx);
         drop(merge_task_tx);
         let merged = root_merge
             .join()
@@ -841,14 +825,16 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
 }
 
 /// Go `readDataAndSendTask`.
-fn read_data_and_send_task<R: tidb_distsql::query_runtime::QueryResponse>(
-    result: &mut tidb_distsql::query_runtime::QuerySelectResult<R>,
+fn read_data_and_send_task(
+    result: &mut tidb_distsql::query_runtime::QuerySelectResult,
     merge_task_tx: &tidb_goruntime::chan::Sender<Vec<u8>>,
     task_canceled: &std::sync::atomic::AtomicBool,
     killer: &tidb_sqlkiller::SqlKiller,
     mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
+    sctx: &AnalyzeSession,
 ) -> Result<(), AnalyzeError> {
     loop {
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/mockKillRunningV2AnalyzeJob", |_| sctx.kill_auto_analyzes());
         if let Some(error) = killer.handle_signal() {
             return Err(AnalyzeError::Compute(crate::analyze::AnalyzeError::Execution(Box::new(
                 crate::DriverError::Mysql(tidb_terror::MysqlError::from_terror(&error)),

@@ -46,6 +46,11 @@ impl tidb_executor::plan_replayer::PlanReplayerLoadSession for ClusterServerSess
     }
 
     fn load_stats_json(&mut self, json: &tidb_stats_util::JsonTable) -> Result<(), MysqlError> {
-        self.stats_statement_service().load_stats(json).map_err(MysqlError::from)
+        tidb_executor::stats_exec::StatsExec::load_stats_from_json(
+            &*self.session,
+            json,
+            self.node.domain().stats_handle(),
+        )
+        .map_err(MysqlError::from)
     }
 }

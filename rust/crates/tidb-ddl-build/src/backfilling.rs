@@ -51,8 +51,8 @@ pub fn log_slow_operations(elapsed: std::time::Duration, slow_msg: &str, thresho
         tidb_ddl_logutil::ddl_logger().info(
             "slow operations",
             &[
-                tidb_log::Field::new("takeTimes", tidb_log::Value::Duration(tidb_execdetails::exec_details::duration_nanos_i64(elapsed))),
-                tidb_log::Field::new("msg", tidb_log::Value::Str(slow_msg.to_owned())),
+                tidb_log::Field::duration("takeTimes", elapsed),
+                tidb_log::Field::string("msg", slow_msg),
             ],
         );
     }

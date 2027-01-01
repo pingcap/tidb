@@ -146,7 +146,7 @@ pub(crate) fn field_value(field: &TraceField) -> Value {
     if let Some(ranges) = field.value::<Vec<tikv_client::proto::pdpb::KeyRange>>() {
         let redact = tikv_client::redact::need_redact();
         return Value::Object(vec![
-            Field::new("count", Value::U64(ranges.len() as u64)),
+            Field::uint("count", ranges.len()),
             Field::new(
                 "ranges",
                 Value::Array(
@@ -175,7 +175,7 @@ pub(crate) fn field_value(field: &TraceField) -> Value {
             "regions"
         };
         return Value::Object(vec![
-            Field::new("count", Value::U64(regions.len() as u64)),
+            Field::uint("count", regions.len()),
             Field::new(
                 inner_key,
                 Value::Array(
@@ -184,19 +184,9 @@ pub(crate) fn field_value(field: &TraceField) -> Value {
                         .map(|region| {
                             let epoch = region.region.region_epoch.as_ref();
                             Value::Object(vec![
-                                Field::new("regionID", Value::U64(region.region.id)),
-                                Field::new(
-                                    "confVer",
-                                    Value::U64(
-                                        epoch.map(|epoch| epoch.conf_ver).unwrap_or_default(),
-                                    ),
-                                ),
-                                Field::new(
-                                    "version",
-                                    Value::U64(
-                                        epoch.map(|epoch| epoch.version).unwrap_or_default(),
-                                    ),
-                                ),
+                                Field::uint("regionID", region.region.id),
+                                Field::uint("confVer", epoch.map(|epoch| epoch.conf_ver).unwrap_or_default()),
+                                Field::uint("version", epoch.map(|epoch| epoch.version).unwrap_or_default()),
                                 Field::new(
                                     "startKey",
                                     redacted_key(&region.region.start_key, redact),
@@ -268,10 +258,7 @@ fn handle_client_go_trace_event(
         .map(|field| Field::new(&field.name, field_value(field)))
         .collect::<Vec<_>>();
     if mapped == TraceCategory::UNKNOWN_CLIENT {
-        fields.push(Field::new(
-            "client_go_category",
-            Value::U64(u64::from(category.as_raw())),
-        ));
+        fields.push(Field::uint("client_go_category", category.as_raw()));
     }
     trace_event(&local_context(context), mapped, name, fields);
 }

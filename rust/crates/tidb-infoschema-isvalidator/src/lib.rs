@@ -212,7 +212,7 @@ impl ValidatorState {
     fn is_related_tables_changed(&self, curr_ver: i64, table_ids: Option<&[i64]>) -> bool {
         if self.delta_schema_infos.is_empty() {
             count("cache_empty");
-            bg_logger().info("schema change history is empty", &[Field::new("currVer", Value::I64(curr_ver))]);
+            bg_logger().info("schema change history is empty", &[Field::int("currVer", curr_ver)]);
             return true;
         }
         let newer_deltas = self.find_newer_deltas(curr_ver);
@@ -223,8 +223,8 @@ impl ValidatorState {
             bg_logger().info(
                 "the schema version is much older than the latest version",
                 &[
-                    Field::new("currVer", Value::I64(curr_ver)),
-                    Field::new("latestSchemaVer", Value::I64(self.latest_schema_ver)),
+                    Field::int("currVer", curr_ver),
+                    Field::int("latestSchemaVer", self.latest_schema_ver),
                     Field::new("deltas", Value::Reflect(format!("[{deltas}]"))),
                 ],
             );
@@ -255,7 +255,7 @@ impl ValidatorState {
             "schema of tables in the transaction are changed",
             &[
                 Field::new("conflicted table IDs", int64s(changed_tbl_map.into_keys())),
-                Field::new("transaction schema", Value::I64(curr_ver)),
+                Field::int("transaction schema", curr_ver),
                 Field::new("schema versions that changed the tables", int64s(changed_schema_vers)),
             ],
         );
@@ -271,7 +271,7 @@ impl ValidatorState {
     fn enqueue(&mut self, schema_version: i64, change: Option<&RelatedSchemaChange>) {
         let max_cnt = tidb_vardef::get_max_delta_schema_count();
         if max_cnt <= 0 {
-            bg_logger().info("the schema validator enqueue", &[Field::new("delta max count", Value::I64(max_cnt))]);
+            bg_logger().info("the schema validator enqueue", &[Field::int("delta max count", max_cnt)]);
             return;
         }
 
@@ -297,8 +297,8 @@ impl ValidatorState {
             bg_logger().info(
                 "the schema validator enqueue, queue is too long",
                 &[
-                    Field::new("delta max count", Value::I64(max_cnt)),
-                    Field::new("remove schema version", Value::I64(removed)),
+                    Field::int("delta max count", max_cnt),
+                    Field::int("remove schema version", removed),
                 ],
             );
         }
@@ -425,8 +425,8 @@ impl Validator for SchemaValidator {
             bg_logger().debug(
                 "update schema validator",
                 &[
-                    Field::new("oldVer", Value::I64(old_ver)),
-                    Field::new("currVer", Value::I64(curr_ver)),
+                    Field::int("oldVer", old_ver),
+                    Field::int("currVer", curr_ver),
                     Field::new("changedTableIDs", int64s(table_ids.iter().copied())),
                     Field::new(
                         "changedActionTypes",
@@ -455,7 +455,7 @@ impl Validator for SchemaValidator {
             // started; the version predates the reconnect.
             bg_logger().info(
                 "the schema version is too old, TiDB and PD maybe unhealthy after the transaction started",
-                &[Field::new("schemaVer", Value::I64(schema_ver))],
+                &[Field::int("schemaVer", schema_ver)],
             );
             return (None, Result::Fail);
         }
@@ -468,8 +468,8 @@ impl Validator for SchemaValidator {
                 bg_logger().info(
                     "the related physical table ID is empty",
                     &[
-                        Field::new("schemaVer", Value::I64(schema_ver)),
-                        Field::new("latestSchemaVer", Value::I64(state.latest_schema_ver)),
+                        Field::int("schemaVer", schema_ver),
+                        Field::int("latestSchemaVer", state.latest_schema_ver),
                     ],
                 );
                 return (None, Result::Fail);

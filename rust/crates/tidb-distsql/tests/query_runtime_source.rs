@@ -28,12 +28,10 @@ use tidb_codec::encode_value_in_timezone;
 use tidb_datatype::{parse_datetime, Datum, FieldType, FieldTypeCode, SessionTimeZone, TimeType};
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
-use tidb_distsql::InjectedQueryRuntime;
+use tidb_distsql::select;
 use tidb_distsql::KvRequestBuilder;
-use tidb_copr::query_transport::QueryOperation;
 use tidb_distsql::QueryResultContext;
-use tidb_copr::query_transport::QueryRuntimeError;
-use tidb_copr::query_transport::QueryTransport;
+use crate::mock_response_iteration_source::mock_client;
 use tidb_copr::response_channel::ResponseChannel;
 use tidb_distsql::SelectInput;
 use tidb_distsql::ANALYZE_RESULT_LABEL;
@@ -43,7 +41,6 @@ use tidb_distsql::GENERAL_SQL_TYPE;
 use tidb_distsql::INTERNAL_SQL_TYPE;
 use tidb_distsql::INTERNAL_TXN_STATS_SOURCE;
 use tidb_kv::ResponseRuntimeStats;
-use tidb_kv::TransportBinding;
 use tidb_kv::TransportRequest;
 use tidb_context::WarningCollector;
 use tidb_kv::StoreType;
@@ -58,43 +55,6 @@ fn transport_request(metadata: tidb_kv::KvRequestMetadata) -> TransportRequest {
         metadata,
         std::sync::Arc::new(tidb_kv::CancelHandle::default()),
     )
-}
-
-#[derive(Default)]
-struct ScriptedTransport {
-    responses: VecDeque<Result<Option<ResponseChannel<prost::bytes::Bytes>>, String>>,
-    operations: Vec<QueryOperation>,
-    request_was_bound: bool,
-    request_sources: Vec<tidb_kv::RequestSource>,
-}
-
-impl ScriptedTransport {
-    fn returning(response: ResponseChannel<prost::bytes::Bytes>) -> Self {
-        Self {
-            responses: VecDeque::from([Ok(Some(response))]),
-            operations: Vec::new(),
-            request_was_bound: false,
-            request_sources: Vec::new(),
-        }
-    }
-}
-
-impl QueryTransport for ScriptedTransport {
-    type Response = ResponseChannel<prost::bytes::Bytes>;
-
-    fn send(
-        &mut self,
-        request: &TransportRequest,
-        operation: QueryOperation,
-    ) -> Result<Option<Self::Response>, String> {
-        self.operations.push(operation);
-        self.request_was_bound = request.is_bound();
-        self.request_sources
-            .push(request.metadata().request_source.clone());
-        self.responses
-            .pop_front()
-            .expect("one scripted result per send")
-    }
 }
 
 struct TrackingResponse {
@@ -116,21 +76,6 @@ impl tidb_kv::Response for TrackingResponse {
 
     fn limiter_wait_stats(&self) -> tidb_kv::LimiterWaitStats {
         self.limiter_wait
-    }
-}
-
-
-struct TrackingTransport(Option<TrackingResponse>);
-
-impl QueryTransport for TrackingTransport {
-    type Response = TrackingResponse;
-
-    fn send(
-        &mut self,
-        _request: &TransportRequest,
-        _operation: QueryOperation,
-    ) -> Result<Option<Self::Response>, String> {
-        Ok(self.0.take())
     }
 }
 
@@ -172,7 +117,7 @@ fn input() -> SelectInput {
 }
 
 #[test]
-fn select_sends_the_built_request_and_returns_the_transport_iterator() {
+fn select_sends_the_built_request_and_returns_its_response() {
     // pkg/distsql/distsql_test.go:42 TestSelectNormal
     // pkg/distsql/distsql_test.go:61 TestSelectMemTracker
     // pkg/distsql/distsql_test.go:73 TestSelectNormalChunkSize
@@ -182,19 +127,14 @@ fn select_sends_the_built_request_and_returns_the_transport_iterator() {
         .set_paging(true)
         .set_concurrency(7);
     let request = transport_request(builder.build().expect("built request"));
-    let mut runtime = InjectedQueryRuntime::new(ScriptedTransport::returning(empty_response()));
-    let result = runtime
-        .select(
-            &request,
-            input(),
-            QueryResultContext::new(field_types(2), WarningCollector::new()),
-        )
-        .expect("select response");
+    let result = select(
+        &mock_client(empty_response()),
+        &request,
+        input(),
+        QueryResultContext::new(field_types(2), WarningCollector::new()),
+    );
     let mut iter = result.into_select_iter(Vec::new()).with_dist_sql_stats(Some(dist_sql_stats()));
     assert!(iter.next_row().unwrap().is_none());
-    let transport = runtime.into_transport();
-    assert!(transport.request_was_bound);
-    assert_eq!(transport.operations[0], QueryOperation::Select);
     let metadata = iter.result_metadata().expect("select metadata");
     assert_eq!(metadata.label, DAG_RESULT_LABEL);
     assert_eq!(metadata.sql_type, Some(GENERAL_SQL_TYPE));
@@ -227,20 +167,13 @@ fn select_result_context_carries_the_statement_zone_into_default_decode() {
         }],
         ..SelectResponse::default()
     };
-    let mut runtime = InjectedQueryRuntime::new(ScriptedTransport::returning(response_with([
-        response.encode_to_vec(),
-    ])));
-    let result = runtime
-        .select(
-            &request(StoreType::TiKv),
-            input(),
-            QueryResultContext::new(
-                vec![FieldType::new(FieldTypeCode::Timestamp)],
-                WarningCollector::new(),
-            )
+    let result = select(
+        &mock_client(response_with([response.encode_to_vec()])),
+        &request(StoreType::TiKv),
+        input(),
+        QueryResultContext::new(vec![FieldType::new(FieldTypeCode::Timestamp)], WarningCollector::new())
             .with_time_zone(zone),
-        )
-        .unwrap();
+    );
     let mut iter = result.into_select_iter(Vec::new());
 
     assert_eq!(
@@ -269,20 +202,16 @@ fn select_with_runtime_stats_keeps_plan_identity_on_the_live_iterator() {
         )
         .unwrap();
     source.finish().unwrap();
-    let mut runtime = InjectedQueryRuntime::new(ScriptedTransport::returning(source));
-    let result = runtime
-        .select_with_runtime_stats(
-            &request,
-            input(),
-            QueryResultContext::new(field_types(2), WarningCollector::new()),
-            vec![1, 2, beyond_i32],
-            beyond_i32,
-        )
-        .expect("runtime-stat response");
+    let result = tidb_distsql::select_with_runtime_stats(
+        &mock_client(source),
+        &request,
+        input(),
+        QueryResultContext::new(field_types(2), WarningCollector::new()),
+        vec![1, 2, beyond_i32],
+        beyond_i32,
+    );
     let mut iter = result.into_select_iter(Vec::new()).with_dist_sql_stats(Some(dist_sql_stats()));
     assert!(iter.next_row().unwrap().is_none());
-    let transport = runtime.into_transport();
-    assert_eq!(transport.operations[0], QueryOperation::SelectWithRuntimeStats);
     let metadata = iter.result_metadata().expect("runtime-stats metadata");
     assert_eq!(*metadata.cop_plan_ids, [1, 2, beyond_i32]);
     assert_eq!(metadata.root_plan_id, Some(beyond_i32));
@@ -295,23 +224,22 @@ fn analyze_overrides_request_source_at_the_send_boundary() {
     let request = request(StoreType::TiKv);
     let first = vec![0xff, 0x00, 0x7f];
     let second = vec![0x01, 0x02];
-    let mut runtime = InjectedQueryRuntime::new(ScriptedTransport::returning(response_with([
-        first.clone(),
-        second.clone(),
-    ])));
-    let mut result = runtime.analyze(&request, true, None, 0).expect("analyze response");
+    let sent = Mutex::new(None);
+    let client = tidb_kv::mock::Client(|request: &TransportRequest| {
+        *sent.lock().unwrap() = Some(request.metadata().request_source.clone());
+        tidb_kv::mock::response([first.clone(), second.clone()])
+    });
+    let mut result = tidb_distsql::analyze(&client, request, true, None, 0);
     let metadata = result.result_metadata().clone();
-    assert_eq!(result.next_raw().unwrap(), Some(first));
-    assert_eq!(result.next_raw().unwrap(), Some(second));
+    assert_eq!(result.next_raw().unwrap().as_ref(), Some(&first));
+    assert_eq!(result.next_raw().unwrap().as_ref(), Some(&second));
     assert_eq!(result.next_raw().unwrap(), None);
     result.close().unwrap();
     assert!(result.is_closed());
-    let transport = runtime.into_transport();
-    assert_eq!(transport.operations[0], QueryOperation::Analyze);
     assert_eq!(metadata.label, ANALYZE_RESULT_LABEL);
     assert_eq!(metadata.sql_type, Some(INTERNAL_SQL_TYPE));
     // The analyze request source overrides the request's own on the wire.
-    let source = &transport.request_sources[0];
+    let source = sent.lock().unwrap().take().unwrap();
     assert!(source.internal);
     assert_eq!(source.source_type, INTERNAL_TXN_STATS_SOURCE);
 }
@@ -321,19 +249,20 @@ fn checksum_preserves_general_result_metadata() {
     // pkg/distsql/distsql_test.go:179 TestChecksum
     let request = request(StoreType::TiFlash);
     let raw = vec![0x08, 0x10, 0x18];
-    let mut runtime =
-        InjectedQueryRuntime::new(ScriptedTransport::returning(response_with([raw.clone()])));
-    let mut result = runtime.checksum(&request).expect("checksum response");
+    let sent = Mutex::new(None);
+    let client = tidb_kv::mock::Client(|request: &TransportRequest| {
+        *sent.lock().unwrap() = Some(request.metadata().request_source.clone());
+        tidb_kv::mock::response([raw.clone()])
+    });
+    let mut result = tidb_distsql::checksum(&client, &request);
     let metadata = result.result_metadata().clone();
-    assert_eq!(result.next_raw().unwrap(), Some(raw));
+    assert_eq!(result.next_raw().unwrap().as_ref(), Some(&raw));
     assert_eq!(result.next_raw().unwrap(), None);
-    let transport = runtime.into_transport();
-    assert_eq!(transport.operations[0], QueryOperation::Checksum);
     assert_eq!(metadata.label, CHECKSUM_RESULT_LABEL);
     assert_eq!(metadata.sql_type, Some(GENERAL_SQL_TYPE));
     assert_eq!(metadata.store_type, StoreType::TiFlash);
     // No override: the request goes out under its own source.
-    assert_eq!(transport.request_sources[0], request.metadata().request_source);
+    assert_eq!(sent.lock().unwrap().take().unwrap(), request.metadata().request_source);
 }
 
 #[test]
@@ -347,10 +276,7 @@ fn query_result_has_one_close_owner() {
         closed: Arc::clone(&closed),
         limiter_wait: tidb_kv::LimiterWaitStats::default(),
     };
-    let mut runtime = InjectedQueryRuntime::new(TrackingTransport(Some(response)));
-    let mut result = runtime
-        .checksum(&request(StoreType::TiKv))
-        .expect("raw checksum response");
+    let mut result = tidb_distsql::checksum(&mock_client(response), &request(StoreType::TiKv));
     assert_eq!(result.next_raw().unwrap(), Some(vec![1, 2, 3]));
     assert!(!closed.load(Ordering::SeqCst));
     result.close().unwrap();
@@ -361,35 +287,6 @@ fn query_result_has_one_close_owner() {
 
 #[test]
 fn select_client_options_deliver_typed_transaction_events() {
-    struct EventTransport {
-        callback: Option<EventCallback>,
-        response: Option<ResponseChannel<prost::bytes::Bytes>>,
-    }
-
-    impl QueryTransport for EventTransport {
-        type Response = ResponseChannel<prost::bytes::Bytes>;
-
-        fn set_event_callback(&mut self, callback: Option<EventCallback>) {
-            self.callback = callback;
-        }
-
-        fn send(
-            &mut self,
-            _request: &TransportRequest,
-            _operation: QueryOperation,
-        ) -> Result<Option<Self::Response>, String> {
-            self.callback.as_ref().expect("send event callback")(wrap_cop_meet_lock(Some(
-                Arc::new(CopMeetLock {
-                    lock_info: Some(Arc::new(KvrpcLockInfo {
-                        key: b"locked".to_vec(),
-                        ..KvrpcLockInfo::default()
-                    })),
-                }),
-            )));
-            Ok(self.response.take())
-        }
-    }
-
     let observed = Arc::new(Mutex::new(Vec::new()));
     let callback_observation = Arc::clone(&observed);
     let callback: EventCallback = Arc::new(move |event| {
@@ -405,24 +302,18 @@ fn select_client_options_deliver_typed_transaction_events() {
                     .clone(),
             );
     });
-    let mut runtime = InjectedQueryRuntime::new(EventTransport {
-        callback: None,
-        response: Some(empty_response()),
+    let client = tidb_kv::mock::Client(|request: &TransportRequest| {
+        request.event_callback().expect("the request's event callback")(wrap_cop_meet_lock(Some(Arc::new(CopMeetLock {
+            lock_info: Some(Arc::new(KvrpcLockInfo { key: b"locked".to_vec(), ..KvrpcLockInfo::default() })),
+        }))));
+        tidb_kv::mock::response([])
     });
-    let result = runtime
-        .select(
-            &request(StoreType::TiKv),
-            input(),
-            QueryResultContext::new(field_types(1), WarningCollector::new())
-                .with_event_callback(callback),
-        )
-        .expect("select with event callback");
-    drop(result);
-    let transport = runtime.into_transport();
-    assert!(
-        transport.callback.is_none(),
-        "send-scoped callback must be cleared"
-    );
+    drop(select(
+        &client,
+        &request(StoreType::TiKv).with_event_callback(callback),
+        input(),
+        QueryResultContext::new(field_types(1), WarningCollector::new()),
+    ));
     assert_eq!(
         observed
             .lock()
@@ -449,14 +340,12 @@ fn raw_then_select_conversion_consumes_each_subset_once() {
         closed: Arc::clone(&closed),
         limiter_wait: tidb_kv::LimiterWaitStats::default(),
     };
-    let mut runtime = InjectedQueryRuntime::new(TrackingTransport(Some(response)));
-    let mut result = runtime
-        .select(
-            &request(StoreType::TiKv),
-            input(),
-            QueryResultContext::new(field_types(2), WarningCollector::new()),
-        )
-        .expect("raw select response");
+    let mut result = select(
+        &mock_client(response),
+        &request(StoreType::TiKv),
+        input(),
+        QueryResultContext::new(field_types(2), WarningCollector::new()),
+    );
 
     assert_eq!(result.next_raw().unwrap(), Some(vec![0xff, 0x00]));
     let mut iter = result.into_select_iter(Vec::new());
@@ -532,7 +421,11 @@ fn select_over(response: MockResponse, dctx: &Arc<DistSqlStats>, plan: isize, ro
         Vec::new(),
         SessionTimeZone::utc(),
         WarningCollector::new(),
-        tidb_distsql::select_with_runtime_stats(input(), vec![plan], root),
+        tidb_distsql::SelectResultMetadata {
+            cop_plan_ids: vec![plan].into(),
+            root_plan_id: Some(root),
+            ..tidb_distsql::select_result_metadata(input())
+        },
     )
     .with_dist_sql_stats(Some(Arc::clone(dctx)))
 }
@@ -684,64 +577,6 @@ fn failed_responses_keep_their_stats() {
 }
 
 #[test]
-fn nil_transport_response_is_not_reinterpreted_as_empty_results() {
-    let request = request(StoreType::TiKv);
-    let transport = ScriptedTransport {
-        responses: VecDeque::from([Ok(None)]),
-        operations: Vec::new(),
-        request_was_bound: false,
-        request_sources: Vec::new(),
-    };
-    let mut runtime = InjectedQueryRuntime::new(transport);
-    assert!(matches!(
-        runtime.select(
-            &request,
-            input(),
-            QueryResultContext::new(field_types(2), WarningCollector::new()),
-        ),
-        Err(QueryRuntimeError::NilResponse)
-    ));
-}
-
-#[test]
-fn already_bound_request_never_reaches_a_second_transport() {
-    let mut builder = KvRequestBuilder::new();
-    let request = transport_request(builder.build().unwrap())
-        .bind(TransportBinding::new())
-        .unwrap();
-    let mut runtime = InjectedQueryRuntime::new(ScriptedTransport::default());
-    assert!(matches!(
-        runtime.select(
-            &request,
-            input(),
-            QueryResultContext::new(field_types(2), WarningCollector::new()),
-        ),
-        Err(QueryRuntimeError::Request(_))
-    ));
-    assert!(runtime.into_transport().operations.is_empty());
-}
-
-#[test]
-fn transport_error_remains_the_first_error() {
-    let request = request(StoreType::TiKv);
-    let transport = ScriptedTransport {
-        responses: VecDeque::from([Err("region request failed".to_owned())]),
-        operations: Vec::new(),
-        request_was_bound: false,
-        request_sources: Vec::new(),
-    };
-    let mut runtime = InjectedQueryRuntime::new(transport);
-    assert!(matches!(
-        runtime.select(
-            &request,
-            input(),
-            QueryResultContext::new(field_types(2), WarningCollector::new()),
-        ),
-        Err(QueryRuntimeError::Transport(message)) if message == "region request failed"
-    ));
-}
-
-#[test]
 fn registered_storage_error_survives_row_and_chunk_decoding() {
     struct Failure(Arc<AtomicBool>);
     impl tidb_kv::Response for Failure {
@@ -790,17 +625,13 @@ const ANALYZE_PLAN_ID: i64 = 7;
 /// One `distsql.Analyze` request over `dctx`, read until it ends or fails,
 /// then closed twice (Go's `closeOnce`).
 fn analyze_response(dctx: &Arc<DistSqlStats>, response: MockResponse) -> Vec<Result<Vec<u8>, QueryResponseError>> {
-    struct Transport(Option<MockResponse>);
-    impl QueryTransport for Transport {
-        type Response = MockResponse;
-        fn send(&mut self, _: &TransportRequest, _: QueryOperation) -> Result<Option<MockResponse>, String> {
-            Ok(self.0.take())
-        }
-    }
-    let mut runtime = InjectedQueryRuntime::new(Transport(Some(response)));
-    let mut result = runtime
-        .analyze(&request(StoreType::TiKv), true, Some(Arc::clone(dctx)), ANALYZE_PLAN_ID)
-        .expect("analyze response");
+    let mut result = tidb_distsql::analyze(
+        &mock_client(response),
+        request(StoreType::TiKv),
+        true,
+        Some(Arc::clone(dctx)),
+        ANALYZE_PLAN_ID,
+    );
     let mut read = Vec::new();
     while let Some(data) = result.next_raw().transpose() {
         read.push(data);

@@ -77,10 +77,10 @@ impl StatsMaintenanceWorker {
                         }
                     }
                 }
-                Tick::Health => active.stats.update_stats_healthy_metrics(),
+                Tick::Health => active.stats_handle().cache().update_stats_healthy_metrics(),
                 Tick::Memory => {
                     tidb_memory::force_read_mem_stats();
-                    active.stats.trigger_evict();
+                    active.stats_handle().cache().trigger_evict();
                 }
             },
         )?;

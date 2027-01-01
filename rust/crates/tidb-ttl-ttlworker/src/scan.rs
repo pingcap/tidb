@@ -24,7 +24,7 @@ use tidb_goruntime::chan::Sender;
 use tidb_datatype::Datum;
 use tidb_logutil::bg_logger;
 use tidb_timer::go_time::{GoTime, MINUTE};
-use tidb_ttl::cache::table::{PhysicalTable};
+use tidb_ttl::cache::table::PhysicalTable;
 use tidb_ttl::cache::task::TTLTask;
 use tidb_ttl::sql_builder::ScanQueryGenerator;
 use tidb_ttl_client::context::Context;
@@ -37,7 +37,7 @@ use tidb_ttl_metrics::{
 use crate::del::TtlDeleteTask;
 use crate::session::{eval_expire_time, new_scan_session, with_session, SessionPool};
 use crate::worker::{BaseWorker, Worker, WorkerStatus};
-use crate::{int_field, session_now, Result, Session};
+use crate::{session_now, Result, Session};
 
 /// Go `scanTaskExecuteSQLMaxRetry`.
 pub static SCAN_TASK_EXECUTE_SQL_MAX_RETRY: AtomicUsize = AtomicUsize::new(5);
@@ -220,8 +220,8 @@ impl TtlScanTask {
     pub fn task_log_fields(&self) -> Vec<tidb_log::Field> {
         vec![
             tidb_log::Field::string("jobID", self.task.job_id()),
-            int_field("scanID", self.task.scan_id()),
-            int_field("tableID", self.task.table_id()),
+            tidb_log::Field::int("scanID", self.task.scan_id()),
+            tidb_log::Field::int("tableID", self.task.table_id()),
             tidb_log::Field::string("table", self.tbl.full_name()),
         ]
     }
@@ -446,8 +446,8 @@ impl TtlScanTask {
                     "execute query for ttl scan task failed",
                     &[
                         tidb_log::Field::string("SQL", sql.clone()),
-                        int_field("retryTimes", retry_times as i64),
-                        tidb_log::Field::new("needRetry", tidb_log::Value::Bool(need_retry)),
+                        tidb_log::Field::int("retryTimes", retry_times as i64),
+                        tidb_log::Field::bool("needRetry", need_retry),
                         tidb_log::Field::string("error", sql_err.clone()),
                     ],
                 );

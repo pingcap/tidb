@@ -245,7 +245,7 @@ impl Session {
                 .map_err(|error| {
                     tidb_log::warn(
                         "create session token failed",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                        &[tidb_log::Field::string("error", error.to_string())],
                     );
                 })
                 .ok()
@@ -296,8 +296,8 @@ impl Session {
                 self.logger().warn(
                     "set session variable during decoding session states error",
                     &[
-                        tidb_log::Field::new("name", tidb_log::Value::Str(name.clone())),
-                        tidb_log::Field::new("value", tidb_log::Value::Str(value.to_owned())),
+                        tidb_log::Field::string("name", name.clone()),
+                        tidb_log::Field::string("value", value),
                         tidb_logutil::zap_error(error.error_string()),
                     ],
                 );
@@ -324,8 +324,8 @@ impl Session {
                 self.logger().warn(
                     "set session states error, no privilege to set resource group, skip changing resource group",
                     &[
-                        tidb_log::Field::new("source_resource_group", tidb_log::Value::Str(self.vars.resource_group.clone())),
-                        tidb_log::Field::new("target_resource_group", tidb_log::Value::Str(states.resource_group_name.clone())),
+                        tidb_log::Field::string("source_resource_group", self.vars.resource_group.clone()),
+                        tidb_log::Field::string("target_resource_group", states.resource_group_name.clone()),
                     ],
                 );
             }

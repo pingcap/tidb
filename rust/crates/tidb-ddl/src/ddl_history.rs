@@ -264,7 +264,7 @@ fn add_history_ddl_job_once(
 fn log_history_table_failure(error: &tidb_terror::MysqlError) {
     tidb_ddl_logutil::ddl_logger().info(
         "failed to add DDL job to history table",
-        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+        &[tidb_log::Field::string("error", error.to_string())],
     );
 }
 

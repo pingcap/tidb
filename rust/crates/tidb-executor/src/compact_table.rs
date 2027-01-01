@@ -234,7 +234,7 @@ impl StoreCompactTask<'_> {
         let exec = self.parent_exec;
         vec![
             Field::string("table", exec.table_name.as_str()),
-            Field::new("table-id", Value::I64(exec.table_id)),
+            Field::int("table-id", exec.table_id),
             Field::new("partition-id", Value::Array(exec.partition_ids.iter().copied().map(Value::I64).collect())),
             Field::string("store-address", self.address),
         ]
@@ -258,12 +258,12 @@ impl StoreCompactTask<'_> {
         self.last_progress_output_at = Instant::now();
         let ratio = self.compacted_physical_tables as f64 / self.all_physical_tables as f64;
         let mut fields = vec![
-            Field::new("compacted-ratio", Value::F64(ratio)),
+            Field::float64("compacted-ratio", ratio),
             Field::duration("elapsed", self.start_at.elapsed()),
         ];
         fields.extend(self.table_fields());
-        fields.push(Field::new("all-physical-tables", Value::U64(self.all_physical_tables as u64)));
-        fields.push(Field::new("compacted-physical-tables", Value::U64(self.compacted_physical_tables as u64)));
+        fields.push(Field::uint("all-physical-tables", self.all_physical_tables as u64));
+        fields.push(Field::uint("compacted-physical-tables", self.compacted_physical_tables as u64));
         tidb_logutil::bg_logger().info("Compact table in progress", &fields);
     }
 
@@ -272,7 +272,7 @@ impl StoreCompactTask<'_> {
     /// inside. A physical table that is no longer in the store (maybe caused
     /// by DDL) is no error: the remaining partitions are still compacted.
     fn compact_one_physical_table(&mut self, physical_table_id: i64) -> Result<(), StopCompact> {
-        let physical_table = || Field::new("physical-table-id", Value::I64(physical_table_id));
+        let physical_table = || Field::int("physical-table-id", physical_table_id);
         let mut start_key = Vec::new();
         // This loop is to compact incrementally for all data. Each RPC
         // request will only compact a partial of data.
@@ -325,7 +325,7 @@ impl StoreCompactTask<'_> {
                     Some(Error::ErrPhysicalTableNotExist(_)) => {
                         tidb_logutil::bg_logger().info("Compact physical table skipped", &[
                             Field::string("table", self.parent_exec.table_name.as_str()),
-                            Field::new("table-id", Value::I64(self.parent_exec.table_id)),
+                            Field::int("table-id", self.parent_exec.table_id),
                             Field::string("store-address", self.address),
                             zap_response_error(&error.error),
                         ]);

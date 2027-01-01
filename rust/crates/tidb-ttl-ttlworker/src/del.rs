@@ -36,7 +36,7 @@ use tidb_ttl_metrics::{
 use crate::scan::TtlStatistics;
 use crate::session::{new_table_session, with_session, SessionPool};
 use crate::worker::{BaseWorker, Worker, WorkerStatus};
-use crate::{int_field, Result, Session};
+use crate::{Result, Session};
 
 /// Go `delMaxRetry`.
 pub const DEL_MAX_RETRY: usize = 3;
@@ -197,8 +197,8 @@ impl TtlDeleteTask {
     fn task_log_fields(&self) -> Vec<tidb_log::Field> {
         vec![
             tidb_log::Field::string("jobID", self.job_id.clone()),
-            int_field("scanID", self.scan_id),
-            int_field("tableID", self.tbl.id),
+            tidb_log::Field::int("scanID", self.scan_id),
+            tidb_log::Field::int("tableID", self.tbl.id),
             tidb_log::Field::string("table", self.tbl.full_name()),
         ]
     }
@@ -247,7 +247,7 @@ impl TtlDeleteTask {
                 tracer.enter_phase(PHASE_OTHER);
                 let mut fields = self.task_log_fields();
                 fields.push(tidb_log::Field::string("error", err));
-                fields.push(int_field("waitDelRowCnt", del_batch.len() as i64));
+                fields.push(tidb_log::Field::int("waitDelRowCnt", del_batch.len() as i64));
                 bg_logger().info("wait TTL delete rate limiter interrupted", &fields);
                 retry_rows.extend_from_slice(del_batch);
                 continue;
@@ -264,7 +264,7 @@ impl TtlDeleteTask {
                 let mut fields = self.task_log_fields();
                 fields.push(tidb_log::Field::string("error", err));
                 fields.push(tidb_log::Field::string("SQL", sql));
-                fields.push(tidb_log::Field::new("needRetry", tidb_log::Value::Bool(need_retry)));
+                fields.push(tidb_log::Field::bool("needRetry", need_retry));
                 bg_logger().warn("delete SQL in TTL failed", &fields);
 
                 if need_retry {
@@ -396,8 +396,8 @@ impl TtlDelRetryBuffer {
 
         if retry_cnt >= self.max_retry {
             let mut fields = task.task_log_fields();
-            fields.push(int_field("rowCnt", retry_rows.len() as i64));
-            fields.push(int_field("retryCnt", retry_cnt as i64));
+            fields.push(tidb_log::Field::int("rowCnt", retry_rows.len() as i64));
+            fields.push(tidb_log::Field::int("retryCnt", retry_cnt as i64));
             bg_logger().warn("discard TTL rows that has failed more than maxRetry times", &fields);
             task.statistics.inc_error_rows(retry_rows.len());
             return false;
@@ -406,8 +406,8 @@ impl TtlDelRetryBuffer {
         while !self.list.is_empty() && self.list.len() >= self.max_size {
             let item = self.list.pop_front().expect("the front item exists");
             let mut fields = task.task_log_fields();
-            fields.push(int_field("rowCnt", retry_rows.len() as i64));
-            fields.push(int_field("bufferSize", self.list.len() as i64 + 1));
+            fields.push(tidb_log::Field::int("rowCnt", retry_rows.len() as i64));
+            fields.push(tidb_log::Field::int("bufferSize", self.list.len() as i64 + 1));
             bg_logger().warn("discard TTL rows because the retry buffer is full", &fields);
             item.task.statistics.inc_error_rows(item.task.rows.len());
         }
@@ -498,7 +498,7 @@ where
         let start = Instant::now();
         bg_logger().info(
             "try to delete TTL rows in del worker buffer immediately because the worker is going to stop",
-            &[int_field("bufferLen", retry_buffer.len() as i64)],
+            &[tidb_log::Field::int("bufferLen", retry_buffer.len() as i64)],
         );
         let (retry_ctx, cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(10));
         retry_buffer.set_retry_interval(Duration::ZERO);
@@ -506,10 +506,7 @@ where
         cancel.cancel();
         bg_logger().info(
             "delete TTL rows in del worker buffer finished",
-            &[tidb_log::Field::new(
-                "duration",
-                tidb_log::Value::Duration(start.elapsed().as_nanos() as i64),
-            )],
+            &[tidb_log::Field::duration("duration", start.elapsed())],
         );
     }
 
@@ -517,7 +514,7 @@ where
     if !retry_buffer.is_empty() {
         bg_logger().warn(
             "some TTL rows are still in the buffer while the worker is going to stop, mark them as error",
-            &[int_field("bufferLen", retry_buffer.len() as i64)],
+            &[tidb_log::Field::int("bufferLen", retry_buffer.len() as i64)],
         );
         retry_buffer.drain();
     }

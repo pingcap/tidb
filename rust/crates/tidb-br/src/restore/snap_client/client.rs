@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::{Job, PolicyInfo};
 use tidb_proto::backup::{BackupMeta, CipherInfo, StorageBackend};
 use tidb_proto::kvrpcpb;
@@ -210,7 +210,7 @@ impl SnapClient {
         let count = self.store_count * DOWNLOAD_WORKER_POOL_SIZE_PER_STORE;
         tidb_log::info(
             "download coarse worker pool",
-            &[Field::new("size", Value::U64(count as u64))],
+            &[Field::uint("size", count as u64)],
         );
         self.worker_pool = Some(WorkerPool::new(count, "file"));
     }
@@ -219,7 +219,7 @@ impl SnapClient {
     pub fn set_concurrency_per_store(&mut self, c: usize) {
         tidb_log::info(
             "per-store download worker pool",
-            &[Field::new("size", Value::U64(c as u64))],
+            &[Field::uint("size", c as u64)],
         );
         self.concurrency_per_store = c;
     }
@@ -228,7 +228,7 @@ impl SnapClient {
     pub fn set_region_scan_concurrency(&mut self, c: usize) {
         tidb_log::info(
             "region scan request concurrency",
-            &[Field::new("size", Value::U64(c as u64))],
+            &[Field::uint("size", c as u64)],
         );
         self.region_scan_concurrency = c;
     }
@@ -243,7 +243,7 @@ impl SnapClient {
     pub fn set_split_region_index_step(&mut self, step: usize) {
         tidb_log::info(
             "split region index step",
-            &[Field::new("step", Value::U64(step as u64))],
+            &[Field::uint("step", step as u64)],
         );
         self.split_region_index_step = split::normalize_region_index_step(step);
     }
@@ -276,7 +276,7 @@ impl SnapClient {
             Err(err) => {
                 tidb_log::warn(
                     "Keyspace BR is not supported in this cluster, fallback to legacy restore",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 self.rewrite_mode = RewriteMode::Legacy;
             }
@@ -332,7 +332,7 @@ impl SnapClient {
             restore_uuid = uuid::Uuid::new_v4();
             tidb_log::warn(
                 "UUID not found(checkpoint not enabled?), generating a new UUID for backup.",
-                &[Field::new("uuid", Value::Str(restore_uuid.to_string()))],
+                &[Field::string("uuid", restore_uuid.to_string())],
             );
         }
         collector.set_restore_uuid(restore_uuid);
@@ -439,7 +439,7 @@ pub fn set_speed_limit_callbacks(
                     recv(stop_rx) -> _ => return,
                     recv(ticker) -> _ => {
                         if let Err(err) = refresher.set_all(&ctx1, pd1.as_ref(), &pool1, rate_limit) {
-                            tidb_log::warn("failed to set download speed limit, retry it", &[Field::new("error", Value::Str(err.to_string()))]);
+                            tidb_log::warn("failed to set download speed limit, retry it", &[Field::string("error", err.to_string())]);
                         }
                     }
                 }
@@ -468,8 +468,8 @@ pub fn set_speed_limit_callbacks(
                     tidb_log::warn(
                         "failed to reset speed limit, retry it",
                         &[
-                            Field::new("retry time", Value::I64(retry as i64)),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::int("retry time", retry as i64),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     reset_err = Some(err);
@@ -480,7 +480,7 @@ pub fn set_speed_limit_callbacks(
         if let Some(err) = reset_err {
             tidb_log::error(
                 "failed to reset speed limit, please reset it manually",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
             return Err(err);
         }
@@ -558,10 +558,6 @@ const IGNORE_PLACEMENT_POLICY_MODE: &str = "IGNORE";
 const DEFAULT_DDL_CONCURRENCY: usize = 64;
 /// Go `minBatchDdlSize`.
 const MIN_BATCH_DDL_SIZE: usize = 1;
-
-fn log_str(k: &'static str, v: impl ToString) -> Field {
-    Field::new(k, Value::Str(v.to_string()))
-}
 
 /// Go `getMinUserTableID`: the smallest table or partition ID outside the
 /// system databases.
@@ -769,7 +765,7 @@ impl SnapClient {
         };
         tidb_log::info(
             "set placement policy mode",
-            &[log_str("mode", &self.policy_mode)],
+            &[tidb_log::Field::string("mode", &self.policy_mode.to_string())],
         );
     }
 
@@ -829,7 +825,7 @@ impl SnapClient {
                 }
             }
         }
-        tidb_log::info("registering the table IDs", &[log_str("ids", &ids)]);
+        tidb_log::info("registering the table IDs", &[tidb_log::Field::string("ids", &ids.to_string())]);
         let ids = Arc::new(ids);
         for db in self.db_pool.iter().chain(self.db.iter()) {
             db.register_preallocated_ids(Arc::clone(&ids));
@@ -986,8 +982,8 @@ impl SnapClient {
             tidb_log::warn(
                 "create session pool failed, we will send DDLs only by created sessions",
                 &[
-                    log_str("error", err),
-                    Field::new("sessionCount", Value::U64(self.db_pool.len() as u64)),
+                    tidb_log::Field::string("error", err.to_string()),
+                    Field::uint("sessionCount", self.db_pool.len()),
                 ],
             );
         }
@@ -1023,8 +1019,8 @@ impl SnapClient {
         tidb_log::info(
             "loaded backup meta",
             &[
-                Field::new("databases", Value::U64(self.databases.len() as u64)),
-                Field::new("jobs", Value::U64(self.ddl_jobs.len() as u64)),
+                Field::uint("databases", self.databases.len()),
+                Field::uint("jobs", self.ddl_jobs.len()),
             ],
         );
         self.backup_meta = backup_meta;
@@ -1047,7 +1043,7 @@ impl SnapClient {
         let restore_ts = self.backup_meta.end_version;
         tidb_log::info(
             "reset pd timestamp",
-            &[Field::new("ts", Value::U64(restore_ts))],
+            &[Field::uint("ts", restore_ts)],
         );
         crate::utils::retry::with_retry(
             ctx,
@@ -1159,8 +1155,8 @@ impl SnapClient {
         tidb_log::info(
             "create databases in db pool",
             &[
-                Field::new("pool size", Value::U64(self.db_pool.len() as u64)),
-                Field::new("number of db", Value::U64(plans.len() as u64)),
+                Field::uint("pool size", self.db_pool.len()),
+                Field::uint("number of db", plans.len()),
             ],
         );
         let exists = run_on_pool(ctx, &self.db_pool, &*plans, |ectx, db, plan| {
@@ -1245,7 +1241,7 @@ impl SnapClient {
     ) -> Result<Vec<CreatedTable<metautil::Table>>> {
         tidb_log::info(
             "start create tables",
-            &[Field::new("total count", Value::U64(plans.len() as u64))],
+            &[Field::uint("total count", plans.len())],
         );
         self.generate_rebased_tables(plans);
         if self.batch_ddl_size > MIN_BATCH_DDL_SIZE && !self.db_pool.is_empty() {
@@ -1357,7 +1353,7 @@ impl SnapClient {
         }
         tidb_log::info(
             "batch setting merge_option for tables and partitions",
-            &[Field::new("count", Value::U64(created_tables.len() as u64))],
+            &[Field::uint("count", created_tables.len())],
         );
         let dom = self.dom()?;
         let codec = dom.label_codec();
@@ -1414,7 +1410,7 @@ impl SnapClient {
                 let Some(&new_id) = new_by_name.get(old_def.name.original()) else {
                     tidb_log::warn(
                         "partition not found in restored table, skipping merge_option",
-                        &[log_str("partition", old_def.name.original())],
+                        &[tidb_log::Field::string("partition", old_def.name.original().to_string())],
                     );
                     continue;
                 };
@@ -1431,8 +1427,8 @@ impl SnapClient {
             tidb_log::debug(
                 "putting label rules batch",
                 &[
-                    Field::new("batch_size", Value::U64(batch.len() as u64)),
-                    Field::new("total", Value::U64(total as u64)),
+                    Field::uint("batch_size", batch.len()),
+                    Field::uint("total", total as u64),
                 ],
             );
             dom.update_label_rules(&tidb_ddl_label::new_rule_patch(batch.to_vec(), Vec::new())).map_err(|e| {
@@ -1444,7 +1440,7 @@ impl SnapClient {
         }
         tidb_log::info(
             "successfully put all label rules",
-            &[Field::new("total_rules", Value::U64(total as u64))],
+            &[Field::uint("total_rules", total as u64)],
         );
         Ok(())
     }
@@ -1464,7 +1460,7 @@ impl SnapClient {
         let created = run_on_pool(ctx, &self.db_pool, &batches, |ectx, db, batch| {
             tidb_log::info(
                 "create tables",
-                &[Field::new("count", Value::U64(batch.len() as u64))],
+                &[Field::uint("count", batch.len())],
             );
             let mut res = self.create_tables_in(ectx, db, batch, new_ts);
             if tidb_failpoint::eval(
@@ -1476,13 +1472,13 @@ impl SnapClient {
             }
             match res {
                 Err(err) => {
-                    tidb_log::error("create tables fail", &[log_str("error", &err)]);
+                    tidb_log::error("create tables fail", &[tidb_log::Field::string("error", &err.to_string())]);
                     Err(err)
                 }
                 Ok(cts) => {
                     tidb_log::info(
                         "tables created",
-                        &[Field::new("num", Value::U64(cts.len() as u64))],
+                        &[Field::uint("num", cts.len())],
                     );
                     Ok(cts)
                 }
@@ -1502,7 +1498,7 @@ impl SnapClient {
         if self.is_skip_create_sql() {
             tidb_log::info(
                 "skip create table and alter autoIncID",
-                &[log_str("table", &plan.target_info.name)],
+                &[tidb_log::Field::string("table", &plan.target_info.name.to_string())],
             );
         } else {
             db.create_table(
@@ -1527,14 +1523,14 @@ impl SnapClient {
         run_on_pool(ctx, db_pool, plans, |ectx, db, plan| {
             let fields = || {
                 [
-                    log_str("table", &plan.target_info.name),
-                    log_str("database", &plan.target_db.name),
+                    tidb_log::Field::string("table", &plan.target_info.name.to_string()),
+                    tidb_log::Field::string("database", &plan.target_db.name.to_string()),
                 ]
             };
             match self.create_table(ectx, db, plan, new_ts) {
                 Err(err) => {
                     let mut f = fields().to_vec();
-                    f.push(log_str("error", &err));
+                    f.push(tidb_log::Field::string("error", &err.to_string()));
                     tidb_log::error("create table failed", &f);
                     Err(err)
                 }
@@ -1557,7 +1553,7 @@ impl SnapClient {
             !explicit_filter && !self.is_incremental() && is_full_restore && with_sys;
         tidb_log::info(
             "mark full cluster restore",
-            &[Field::new("value", Value::Bool(self.full_cluster_restore))],
+            &[Field::bool("value", self.full_cluster_restore)],
         );
     }
 
@@ -1628,9 +1624,9 @@ impl SnapClient {
             tidb_log::info(
                 "execute ddl query",
                 &[
-                    log_str("db", &job.schema_name),
-                    log_str("query", &job.query),
-                    Field::new("historySchemaVersion", Value::I64(version(job))),
+                    tidb_log::Field::string("db", &job.schema_name.to_string()),
+                    tidb_log::Field::string("query", &job.query.to_string()),
+                    Field::int("historySchemaVersion", version(job)),
                 ],
             );
         }
@@ -1655,8 +1651,8 @@ impl SnapClient {
             .expect("a created table has its backup table");
         let table = tbl.table.as_ref().expect("a created table has its schema");
         let ids = [
-            log_str("db", old.db.name.original()),
-            log_str("table", old.info().name.original()),
+            tidb_log::Field::string("db", old.db.name.original().to_string()),
+            tidb_log::Field::string("table", old.info().name.original().to_string()),
         ];
         let expected = old.calculate_checksum_stats_on_files();
         if !expected.checksum_exists() {
@@ -1707,17 +1703,14 @@ impl SnapClient {
             tidb_log::error(
                 "failed in validate checksum",
                 &[
-                    Field::new("expected tidb crc64", Value::U64(expected.crc64_xor)),
-                    Field::new("calculated crc64", Value::U64(item.crc64xor)),
-                    Field::new("expected tidb total kvs", Value::U64(expected.total_kvs)),
-                    Field::new("calculated total kvs", Value::U64(item.total_kvs)),
-                    Field::new(
-                        "expected tidb total bytes",
-                        Value::U64(expected.total_bytes),
-                    ),
-                    Field::new("calculated total bytes", Value::U64(item.total_bytes)),
-                    Field::new("table_id", Value::I64(table.id)),
-                    log_str("table_info", &table.name),
+                    Field::uint("expected tidb crc64", expected.crc64_xor),
+                    Field::uint("calculated crc64", item.crc64xor),
+                    Field::uint("expected tidb total kvs", expected.total_kvs),
+                    Field::uint("calculated total kvs", item.total_kvs),
+                    Field::uint("expected tidb total bytes", expected.total_bytes),
+                    Field::uint("calculated total bytes", item.total_bytes),
+                    Field::int("table_id", table.id),
+                    tidb_log::Field::string("table_info", &table.name.to_string()),
                 ],
             );
             return Err(errors::annotatef(

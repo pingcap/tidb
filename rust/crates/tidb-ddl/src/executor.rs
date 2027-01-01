@@ -1010,7 +1010,7 @@ impl<E: ExecutorStore> Executor for E {
                                     &[
                                         tidb_log::Field::string("schemaName", names.0.as_str()),
                                         tidb_log::Field::string("tableName", names.1.as_str()),
-                                        tidb_log::Field::new("mviewID", tidb_log::Value::I64(mview_id)),
+                                        tidb_log::Field::int("mviewID", mview_id),
                                         tidb_logutil::zap_error(error.to_string()),
                                     ],
                                 );
@@ -1427,7 +1427,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
         };
         crate::real_tikv_ddl::prepare_executor_job(
             &self.opener,
-            &KvTableIndexBackfiller::new(
+            &IndexBackfiller::new(
                 &self.scheduler.row_ids,
                 &self.scheduler.session_pool,
                 &self.scheduler.schema_ver,
@@ -1500,7 +1500,7 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
         table: &tidb_model::TableInfo,
         column_id: i64,
     ) -> Result<bool, DdlPlanError> {
-        KvTableIndexBackfiller::new(&self.scheduler.row_ids, &self.scheduler.session_pool, &self.scheduler.schema_ver)
+        IndexBackfiller::new(&self.scheduler.row_ids, &self.scheduler.session_pool, &self.scheduler.schema_ver)
             .with_region_store(self.scheduler.region_store.get().cloned())
             .with_start_mode(self.scheduler.start_mode())
             .has_null_value(schema, table, column_id)

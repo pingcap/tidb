@@ -185,7 +185,7 @@ pub fn adjust_disk_quota(disk_quota: i64, sort_dir: &std::path::Path, logger: &L
             if disk_quota != 0 {
                 return disk_quota;
             }
-            logger.info("use default quota instead", &[Field::new("quota", Value::I64(DEFAULT_DISK_QUOTA))]);
+            logger.info("use default quota instead", &[Field::int("quota", DEFAULT_DISK_QUOTA)]);
             return DEFAULT_DISK_QUOTA;
         }
     };
@@ -594,14 +594,14 @@ pub fn remote_checksum_table_by_sql(
         result = (|| {
             // Increase the backoff weight.
             let backoff_weight = get_backoff_weight(plan);
-            logger.info("set backoff weight", &[Field::new("weight", Value::I64(backoff_weight))]);
+            logger.info("set backoff weight", &[Field::int("weight", backoff_weight)]);
             if let Err(e) = se.set_system_var("tidb_backoff_weight", &backoff_weight.to_string()) {
                 logger.warn("set tidb_backoff_weight failed", &[tidb_logutil::zap_error(&e)]);
             }
             let new_concurrency = (plan.distsql_scan_concurrency / factor).max(MIN_DISTSQL_SCAN_CONCURRENCY);
             logger.info(
                 "checksum with adjusted distsql scan concurrency",
-                &[Field::new("concurrency", Value::I64(new_concurrency as i64))],
+                &[Field::int("concurrency", new_concurrency as i64)],
             );
             se.set_distsql_scan_concurrency(new_concurrency);
             let rows = killer.interrupt_when(ctx.done(), || se.exec_sql(&sql))?;
@@ -623,7 +623,7 @@ pub fn remote_checksum_table_by_sql(
         match &result {
             Err(e) if tidb_lightning_common::is_retryable_error(&e.clone().to_mysql_error()) => {
                 factor *= 2;
-                logger.warn("retry checksum table", &[Field::new("retry count", Value::I64(i + 1)), tidb_logutil::zap_error(e)]);
+                logger.warn("retry checksum table", &[Field::int("retry count", i + 1), tidb_logutil::zap_error(e)]);
             }
             _ => break,
         }
@@ -799,8 +799,8 @@ impl LoadDataController {
         ctx: &Context,
     ) -> Result<std::collections::BTreeMap<i32, Vec<Chunk>>, String> {
         let logger = self.logger.with_fields(&[
-            Field::new("executeNodesCnt", Value::I64(self.execute_nodes_cnt as i64)),
-            Field::new("totalFileSize", Value::I64(self.plan.total_file_size)),
+            Field::int("executeNodesCnt", self.execute_nodes_cnt as i64),
+            Field::int("totalFileSize", self.plan.total_file_size),
         ]);
         let task = tidb_lightning_log::begin_logutil_task(logger, "populate chunks");
         let result = self.make_engine_chunks(ctx);
@@ -809,7 +809,7 @@ impl LoadDataController {
         task.end(
             tidb_log::Level::Error,
             err.as_ref().map(|e| e.0.as_ref() as &(dyn std::error::Error + 'static)),
-            &[Field::new("subtaskCnt", Value::I64(subtask_cnt as i64))],
+            &[Field::int("subtaskCnt", subtask_cnt as i64)],
         );
         result
     }
@@ -828,8 +828,8 @@ impl LoadDataController {
         self.logger.info(
             "adjust max engine size",
             &[
-                Field::new("before", Value::I64(self.plan.max_engine_size)),
-                Field::new("after", Value::I64(adjusted_max_engine_size)),
+                Field::int("before", self.plan.max_engine_size),
+                Field::int("after", adjusted_max_engine_size),
             ],
         );
         let cfg = tidb_lightning_mydump::DataDivideConfig {
@@ -1046,11 +1046,11 @@ impl TableImporter {
             self.logger.warn(
                 "disk quota exceeded",
                 &[
-                    Field::new("diskSize", Value::I64(total_disk_size)),
-                    Field::new("memSize", Value::I64(total_mem_size)),
-                    Field::new("quota", Value::I64(self.disk_quota)),
-                    Field::new("largeEnginesCount", Value::I64(large_engines.len() as i64)),
-                    Field::new("inProgressLargeEnginesCount", Value::I64(in_progress_large_engines as i64)),
+                    Field::int("diskSize", total_disk_size),
+                    Field::int("memSize", total_mem_size),
+                    Field::int("quota", self.disk_quota),
+                    Field::int("largeEnginesCount", large_engines.len()),
+                    Field::int("inProgressLargeEnginesCount", in_progress_large_engines as i64),
                 ],
             );
             if write_lock.is_none() {

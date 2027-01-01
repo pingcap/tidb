@@ -1321,7 +1321,7 @@ impl DiskSorter {
         if let Some(logger) = &self.inner.options.logger {
             logger.info(
                 "total compactions",
-                &[Field::new("count", Value::I64(compactions.len() as i64))],
+                &[Field::int("count", compactions.len())],
             );
         }
 
@@ -1430,10 +1430,7 @@ impl DiskSorter {
                 &[
                     Field::new("startKey", Value::Binary(compaction.start_key.clone())),
                     Field::new("endKey", Value::Binary(compaction.end_key.clone())),
-                    Field::new(
-                        "fileCount",
-                        Value::I64(compaction.overlap_files.len() as i64),
-                    ),
+                    Field::int("fileCount", compaction.overlap_files.len()),
                 ],
             );
         }
@@ -1694,9 +1691,9 @@ fn pick_compaction_files(
         logger.info(
             "max overlap depth reached the compaction threshold, pick files to compact",
             &[
-                Field::new("maxDepth", Value::I64(max_depth as i64)),
-                Field::new("threshold", Value::I64(compaction_threshold as i64)),
-                Field::new("fileCount", Value::I64(files.len() as i64)),
+                Field::int("maxDepth", max_depth as i64),
+                Field::int("threshold", compaction_threshold as i64),
+                Field::int("fileCount", files.len()),
             ],
         );
     }

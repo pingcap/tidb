@@ -430,8 +430,8 @@ static MANUAL_ANALYZE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
 
 /// Go `ManualAnalyzeCounter`.
 #[must_use]
-pub fn manual_analyze_total_succ() -> Counter {
-    MANUAL_ANALYZE_COUNTER.with_label_values(&["succ"])
+pub fn manual_analyze_counter(result: &str) -> Counter {
+    MANUAL_ANALYZE_COUNTER.with_label_values(&[result])
 }
 
 /// Go `AutoAnalyzeHistogram` (`pkg/metrics/stats.go`).

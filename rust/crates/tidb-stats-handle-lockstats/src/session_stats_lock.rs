@@ -134,21 +134,6 @@ impl<C: StatsSessionContext + ?Sized> StatsLockTransaction for SessionStatsLockT
 /// # Errors
 ///
 /// A statement's or the transaction's error.
-pub fn execute_stats_lock<C>(
-    pool: &dyn tidb_syssession::Pool<C>,
-    request: &StatsLockRequest,
-) -> Result<String, SqlExecError>
-where
-    C: StatsSessionContext + ?Sized + 'static,
-{
-    let mut skipped = String::new();
-    tidb_stats_handle_util::call_with_sctx(
-        pool,
-        |sctx| {
-            skipped = apply_stats_lock_request(&mut SessionStatsLockTransaction { sctx }, request)?;
-            Ok(())
-        },
-        &[tidb_stats_handle_util::FLAG_WRAP_TXN],
-    )?;
-    Ok(skipped)
+pub fn execute_stats_lock(sctx: &dyn StatsSessionContext, request: &StatsLockRequest) -> Result<String, SqlExecError> {
+    apply_stats_lock_request(&mut SessionStatsLockTransaction { sctx }, request)
 }

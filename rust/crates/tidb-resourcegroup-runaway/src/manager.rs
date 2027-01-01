@@ -383,7 +383,7 @@ impl Manager {
             if let Err(error) = self.update_new_and_done_watch() {
                 tidb_logutil::bg_logger().warn(
                     "get runaway watch record failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[tidb_log::Field::string("error", error)],
                 );
             }
         }
@@ -671,7 +671,7 @@ impl Manager {
             Err(error) => {
                 tidb_logutil::bg_logger().warn(
                     "cannot setup up runaway checker",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[tidb_log::Field::string("error", error)],
                 );
                 return None;
             }

@@ -244,7 +244,7 @@ impl tidb_executor::mem_table_retrieval::MemTableRetriever for RunawayWatchesRet
         if let Err(error) = manager.update_new_and_done_watch() {
             tidb_logutil::bg_logger().warn(
                 "read runaway watch list",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                &[tidb_log::Field::string("error", error)],
             );
         }
         let text = |value: String| Datum::String(tidb_datatype::StringDatum::new(value.as_str(), tidb_charset::Collation::Utf8Mb4Bin));

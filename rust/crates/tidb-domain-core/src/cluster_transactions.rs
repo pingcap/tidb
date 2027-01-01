@@ -72,7 +72,7 @@ use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
 use tidb_kv::kv_storage::Transaction;
-use tidb_kv::driver::transaction_error::{RedactArg};
+use tidb_kv::driver::transaction_error::RedactArg;
 use tidb_mysql::errors::RedactionMode;
 
 
@@ -508,7 +508,7 @@ where
                 .inspect_err(|error| {
                     tidb_logutil::bg_logger().warn(
                         "wait tso failed",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                        &[tidb_log::Field::string("error", error.to_string())],
                     );
                 })
                 .ok(),

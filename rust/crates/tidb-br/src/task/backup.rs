@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use sha2::Digest as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup::{BackupMeta, BackupRequest, CompressionType};
 use tidb_proto::kvrpcpb;
 
@@ -128,8 +128,8 @@ impl BackupConfig {
                 tidb_log::warn(
                     "setting `--ratelimit` and `--concurrency` at the same time, ignoring `--concurrency`: `--ratelimit` forces sequential (i.e. concurrency = 1) backup",
                     &[
-                        Field::new("ratelimit", Value::Str(format!("{}/s", tidb_config_configtypes::human_size(self.config.rate_limit as f64)))),
-                        Field::new("concurrency-specified", Value::U64(u64::from(self.config.concurrency))),
+                        Field::string("ratelimit", format!("{}/s", tidb_config_configtypes::human_size(self.config.rate_limit as f64))),
+                        Field::uint("concurrency-specified", self.config.concurrency),
                     ],
                 );
             }
@@ -298,7 +298,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
         if let Err(err) = crate::version::check_checkpoint_support() {
             tidb_log::warn(
                 "unable to use checkpoint mode, fall back to normal mode",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
             cfg.use_checkpoint = false;
         }
@@ -310,7 +310,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
         new_collation_enable = se.get_global_variable(crate::utils::misc::TIDB_NEW_COLLATION_ENABLED)?;
         tidb_log::info(
             &format!("get {} config from mysql.tidb table", crate::utils::misc::TIDB_NEW_COLLATION_ENABLED),
-            &[Field::new(crate::utils::misc::TIDB_NEW_COLLATION_ENABLED, Value::Str(new_collation_enable.clone()))],
+            &[Field::string(crate::utils::misc::TIDB_NEW_COLLATION_ENABLED, new_collation_enable.clone())],
         );
         Ok(())
     })?;
@@ -334,7 +334,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
     client.set_lock_file(&ctx)?;
     if cfg.use_checkpoint && cfg.gc_ttl == gc::DEFAULT_BR_GC_SAFE_POINT_TTL {
         cfg.gc_ttl = gc::DEFAULT_CHECKPOINT_GC_SAFE_POINT_TTL;
-        tidb_log::info("use checkpoint's default GC TTL", &[Field::new("GC TTL", Value::I64(cfg.gc_ttl))]);
+        tidb_log::info("use checkpoint's default GC TTL", &[Field::int("GC TTL", cfg.gc_ttl)]);
     }
     client.set_gc_ttl(cfg.gc_ttl);
 
@@ -362,7 +362,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
             // A checkpoint backup that did not finish keeps its safe point
             // for the next attempt.
             if use_checkpoint && !removable.load(Ordering::SeqCst) {
-                tidb_log::info("skip removing gc-safepoint keeper for next retry", &[Field::new("gc-id", Value::Str(sp.id.clone()))]);
+                tidb_log::info("skip removing gc-safepoint keeper for next retry", &[Field::string("gc-id", sp.id.clone())]);
                 return;
             }
             tidb_log::info("start to remove gc-safepoint keeper", &[]);
@@ -373,7 +373,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
             if let Err(err) = gc_mgr.delete_service_safe_point(&Context::background(), &sp) {
                 tidb_log::warn(
                     "failed to remove service safe point, backup may fail if gc triggered",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
             }
             tidb_log::info("finish removing gc-safepoint keeper", &[]);
@@ -405,7 +405,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
             if let Err(err) = restore(&ctx) {
                 tidb_log::warn(
                     "failed to restore removed schedulers, you may need to restore them manually",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
             }
         });
@@ -458,7 +458,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
         m.new_collations_enabled = new_collation_enable.clone();
         m.api_version = api_version;
     });
-    tidb_log::info("get placement policies", &[Field::new("count", Value::I64(policies.len() as i64))]);
+    tidb_log::info("get placement policies", &[Field::int("count", policies.len())]);
     if !policies.is_empty() {
         metawriter.update(|m| m.policies = policies);
     }
@@ -466,7 +466,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
     if ranges.is_empty() && schemas.as_ref().is_none_or(|s| s.is_empty()) {
         tidb_log::warn(
             "Nothing to backup, maybe connected to cluster for restoring",
-            &[Field::new("PD address", Value::Str(cfg.config.pd.join(",")))],
+            &[Field::string("PD address", cfg.config.pd.join(","))],
         );
         metawriter.flush_backup_meta(&ctx).map_err(errors::errorf)?;
         keeper_removable.store(true, Ordering::SeqCst);
@@ -480,7 +480,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
             return Err(errors::annotate(errors::new(&ERR_INVALID_ARGUMENT), "LastBackupTS is larger or equal to current TS"));
         }
         gc::check_gc_safe_point(&ctx, mgr.get_gc_manager().as_ref(), cfg.last_backup_ts).inspect_err(|err| {
-            tidb_log::error("Check gc safepoint for last backup ts failed", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::error("Check gc safepoint for last backup ts failed", &[Field::string("error", err.to_string())]);
         })?;
         mw(&mut metawriter).start_write_metas_async(&ctx, AppendOp::Ddl);
         crate::backup::client::write_backup_ddl_jobs(&metawriter, g, mgr.get_storage(), cfg.last_backup_ts, backup_ts, need_domain)?;
@@ -505,11 +505,11 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
                         match std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&file) {
                             Ok(mut f) => {
                                 if let Err(err) = writeln!(f, "{}:{n}", progress_unit.as_str()) {
-                                    tidb_log::warn("failed to write data to file", &[Field::new("error", Value::Str(err.to_string()))]);
+                                    tidb_log::warn("failed to write data to file", &[Field::string("error", err.to_string())]);
                                 }
                             }
                             Err(err) => {
-                                tidb_log::warn("failed to create file", &[Field::new("error", Value::Str(err.to_string()))]);
+                                tidb_log::warn("failed to create file", &[Field::string("error", err.to_string())]);
                             }
                         }
                     }
@@ -601,7 +601,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
                 Ok(()) => tidb_log::info("the checkpoint data for backup is removed.", &[]),
                 Err(err) => tidb_log::warn(
                     "failed to remove checkpoint data for backup",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 ),
             }
         } else {

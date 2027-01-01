@@ -16,7 +16,7 @@
 
 use tikv_client::RegionWithLeader;
 
-use crate::cop_paging::log_fields::{boolean, format_ranges, int, key_field, range_issues_field, stack, uint};
+use crate::cop_paging::log_fields::{format_ranges, key_field, range_issues_field, stack};
 use crate::key_ranges::KeyRanges;
 use crate::range_diagnostics::range_issues_for_key_ranges;
 use crate::region_task::CopTask;
@@ -94,7 +94,7 @@ fn locations_are_ordered(locations: &[Option<RegionTaskLocation>]) -> bool {
     let mut valid = true;
     for (index, current) in locations.iter().enumerate() {
         let Some(current) = current else {
-            warn("nil location", &[int("index", index)]);
+            warn("nil location", &[tidb_log::Field::int("index", index)]);
             valid = false;
             continue;
         };
@@ -108,9 +108,9 @@ fn locations_are_ordered(locations: &[Option<RegionTaskLocation>]) -> bool {
             warn(
                 "locations not ordered",
                 &[
-                    int("index", index),
-                    uint("prevRegionID", previous.region_id),
-                    uint("currRegionID", current.region_id),
+                    tidb_log::Field::int("index", index),
+                    tidb_log::Field::uint("prevRegionID", previous.region_id),
+                    tidb_log::Field::uint("currRegionID", current.region_id),
                     key_field("prevStart", &previous.start_key),
                     key_field("currStart", &current.start_key),
                 ],
@@ -121,9 +121,9 @@ fn locations_are_ordered(locations: &[Option<RegionTaskLocation>]) -> bool {
             warn(
                 "locations overlap",
                 &[
-                    int("index", index),
-                    uint("prevRegionID", previous.region_id),
-                    uint("currRegionID", current.region_id),
+                    tidb_log::Field::int("index", index),
+                    tidb_log::Field::uint("prevRegionID", previous.region_id),
+                    tidb_log::Field::uint("currRegionID", current.region_id),
                     key_field("prevEnd", &previous.end_key),
                     key_field("currStart", &current.start_key),
                 ],
@@ -144,7 +144,7 @@ fn ranges_are_covered(ranges: &KeyRanges, locations: &[Option<RegionTaskLocation
     for (range_index, range) in ranges.iter().enumerate() {
         let range_fields = || {
             vec![
-                int("rangeIndex", range_index),
+                tidb_log::Field::int("rangeIndex", range_index),
                 key_field("rangeStart", &range.start_key),
                 key_field("rangeEnd", &range.end_key),
             ]
@@ -167,13 +167,13 @@ fn ranges_are_covered(ranges: &KeyRanges, locations: &[Option<RegionTaskLocation
         let Some(mut cover) = next.filter(|location| location_contains_start_key(location, &range.start_key))
         else {
             let mut fields = range_fields();
-            fields.extend([int("locIndex", location_index), int("totalLocs", locations.len())]);
+            fields.extend([tidb_log::Field::int("locIndex", location_index), tidb_log::Field::int("totalLocs", locations.len())]);
             warn("range start not covered", &fields);
             if let Some(next) = next {
                 warn(
                     "next location",
                     &[
-                        uint("regionID", next.region_id),
+                        tidb_log::Field::uint("regionID", next.region_id),
                         key_field("locStart", &next.start_key),
                         key_field("locEnd", &next.end_key),
                     ],
@@ -195,8 +195,8 @@ fn ranges_are_covered(ranges: &KeyRanges, locations: &[Option<RegionTaskLocation
             let Some((next_index, next)) = next else {
                 let mut fields = range_fields();
                 fields.extend([
-                    int("lastLocIndex", cover_index),
-                    uint("lastLocRegionID", cover.region_id),
+                    tidb_log::Field::int("lastLocIndex", cover_index),
+                    tidb_log::Field::uint("lastLocRegionID", cover.region_id),
                     key_field("lastLocEnd", &cover.end_key),
                 ]);
                 warn("range end not covered (ran out of locations)", &fields);
@@ -206,11 +206,11 @@ fn ranges_are_covered(ranges: &KeyRanges, locations: &[Option<RegionTaskLocation
             if cover.end_key != next.start_key {
                 let mut fields = range_fields();
                 fields.extend([
-                    int("prevLocIndex", cover_index),
-                    uint("prevLocRegionID", cover.region_id),
+                    tidb_log::Field::int("prevLocIndex", cover_index),
+                    tidb_log::Field::uint("prevLocRegionID", cover.region_id),
                     key_field("prevLocEnd", &cover.end_key),
-                    int("nextLocIndex", next_index),
-                    uint("nextLocRegionID", next.region_id),
+                    tidb_log::Field::int("nextLocIndex", next_index),
+                    tidb_log::Field::uint("nextLocRegionID", next.region_id),
                     key_field("nextLocStart", &next.start_key),
                 ]);
                 warn("gap between locations", &fields);
@@ -232,7 +232,7 @@ fn validate_location_coverage(ranges: &KeyRanges, locations: &[Option<RegionTask
         return locations.is_empty();
     }
     if locations.is_empty() {
-        warn("no locations but ranges exist", &[int("rangeCount", ranges.len())]);
+        warn("no locations but ranges exist", &[tidb_log::Field::int("rangeCount", ranges.len())]);
         return false;
     }
 
@@ -246,8 +246,8 @@ fn validate_location_coverage(ranges: &KeyRanges, locations: &[Option<RegionTask
         warn(
             "location does not cover any range",
             &[
-                int("locIndex", index),
-                uint("regionID", location.region_id),
+                tidb_log::Field::int("locIndex", index),
+                tidb_log::Field::uint("regionID", location.region_id),
                 key_field("locStart", &location.start_key),
                 key_field("locEnd", &location.end_key),
             ],
@@ -265,13 +265,13 @@ fn validate_location_coverage(ranges: &KeyRanges, locations: &[Option<RegionTask
 fn dump_validation_state(ranges: &KeyRanges, locations: &[Option<RegionTaskLocation>], used: &[bool]) {
     warn(
         "validation failed - dumping full state",
-        &[int("rangeCount", ranges.len()), int("locationCount", locations.len())],
+        &[tidb_log::Field::int("rangeCount", ranges.len()), tidb_log::Field::int("locationCount", locations.len())],
     );
     for (index, range) in ranges.iter().enumerate() {
         warn(
             "range",
             &[
-                int("index", index),
+                tidb_log::Field::int("index", index),
                 key_field("start", &range.start_key),
                 key_field("end", &range.end_key),
             ],
@@ -279,16 +279,16 @@ fn dump_validation_state(ranges: &KeyRanges, locations: &[Option<RegionTaskLocat
     }
     for (index, location) in locations.iter().enumerate() {
         match location {
-            None => warn("location (nil)", &[int("index", index)]),
+            None => warn("location (nil)", &[tidb_log::Field::int("index", index)]),
             Some(location) => warn(
                 "location",
                 &[
-                    int("index", index),
-                    uint("regionID", location.region_id),
-                    uint("regionVer", location.region_version),
+                    tidb_log::Field::int("index", index),
+                    tidb_log::Field::uint("regionID", location.region_id),
+                    tidb_log::Field::uint("regionVer", location.region_version),
                     key_field("start", &location.start_key),
                     key_field("end", &location.end_key),
-                    boolean("used", used[index]),
+                    tidb_log::Field::bool("used", used[index]),
                 ],
             ),
         }
@@ -314,8 +314,8 @@ pub(crate) fn validate_skip_buckets_coverage(ranges: &KeyRanges, regions: &[Regi
         tidb_logutil::bg_logger().error(
             "skip-buckets SplitKeyRangesByLocations produced invalid location coverage",
             &[
-                int("locationCount", regions.len()),
-                int("rangeCount", ranges.len()),
+                tidb_log::Field::int("locationCount", regions.len()),
+                tidb_log::Field::int("rangeCount", ranges.len()),
                 range_issues_field("rangeIssues", range_issues_for_key_ranges(ranges)),
                 format_ranges(ranges),
                 stack(),

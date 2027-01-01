@@ -51,7 +51,7 @@ pub(crate) mod dist;
 /// `runReorgJobAndHandleErr` turns into a rollback.
 pub(super) fn run_add_index_reorg<S>(
     opener: &Arc<TikvStorage<S>>,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     reorg: &AddIndexReorg,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     reorg_slot: &ReorgSlot,
@@ -465,7 +465,7 @@ where
 fn log_initialized_handle(reorg: &AddIndexReorg, handle: &ReorgHandle) {
     use crate::cluster_ddl::add_index::PartitionReorgPhase;
     let logger = tidb_ddl_logutil::ddl_logger();
-    let id = |name, id| tidb_log::Field::new(name, tidb_log::Value::I64(id));
+    let id = |name, id| tidb_log::Field::int(name, id);
     match reorg.partition_phase {
         Some(phase @ (PartitionReorgPhase::AddingIndexes | PartitionReorgPhase::UntouchedGlobalIndexes)) => {
             let mut fields = vec![
@@ -560,9 +560,9 @@ fn log_next_partition(reorg: &AddIndexReorg, next: &ReorgHandle, error: Option<t
         ["partitionTableID", "startKey", "endKey"]
     };
     let mut fields = vec![
-        tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
+        tidb_log::Field::int("jobID", reorg.job_id),
         tidb_log::Field::string("element", next.element.to_string()),
-        tidb_log::Field::new(names[0], tidb_log::Value::I64(next.physical_id)),
+        tidb_log::Field::int(names[0], next.physical_id),
         hex_field(names[1], &next.start_key),
         hex_field(names[2], &next.end_key),
     ];
@@ -759,9 +759,9 @@ impl ReorgSlot {
             tidb_ddl_logutil::ddl_logger().debug(
                 "update backfill progress",
                 &[
-                    tidb_log::Field::new("progress", tidb_log::Value::F64(progress)),
-                    tidb_log::Field::new("addedRowCount", tidb_log::Value::I64(added_row_count)),
-                    tidb_log::Field::new("estimated totalCount", tidb_log::Value::I64(total_count)),
+                    tidb_log::Field::float64("progress", progress),
+                    tidb_log::Field::int("addedRowCount", added_row_count),
+                    tidb_log::Field::int("estimated totalCount", total_count),
                 ],
             );
         }
@@ -792,8 +792,8 @@ fn log_reorg_job_done(job_id: i64, rows: i64, result: &Result<ReorgResult, Clust
         Ok(_) => None,
     };
     let mut fields = vec![
-        tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
-        tidb_log::Field::new("handled rows", tidb_log::Value::I64(rows)),
+        tidb_log::Field::int("jobID", job_id),
+        tidb_log::Field::int("handled rows", rows),
     ];
     match error {
         Some(error) => {
@@ -869,7 +869,7 @@ fn check_job_cancelled(
                 // read.
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkJobCancelled", &mut job.clone());
                 let fields = [
-                    tidb_log::Field::new("job_id", tidb_log::Value::I64(job_id)),
+                    tidb_log::Field::int("job_id", job_id),
                     tidb_log::Field::string("state", job.state.to_string()),
                 ];
                 match job.state {
@@ -890,7 +890,7 @@ fn check_job_cancelled(
             Err(error) => tidb_ddl_logutil::ddl_logger().error(
                 "get job failed, will retry later",
                 &[
-                    tidb_log::Field::new("job_id", tidb_log::Value::I64(job_id)),
+                    tidb_log::Field::int("job_id", job_id),
                     zap_error(error),
                 ],
             ),
@@ -960,7 +960,7 @@ pub(super) fn latest_alterable_job(
         Err(error) => {
             tidb_ddl_logutil::ddl_logger().warn(
                 "failed to get latest job from system table",
-                &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)), zap_error(error)],
+                &[tidb_log::Field::int("jobID", job_id), zap_error(error)],
             );
             None
         }
@@ -973,7 +973,7 @@ pub(super) fn latest_alterable_job(
 #[allow(clippy::too_many_arguments)]
 fn run_reorg<S>(
     opener: &Arc<TikvStorage<S>>,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     sess_pool_arc: &Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     reorg: &AddIndexReorg,
     handle: &ReorgHandle,
@@ -1129,7 +1129,7 @@ fn update_config_from_sys_tbl(
 /// merge, `total` and `warnings` counting as it goes.
 struct LocalReorg<'a, S: StoreClient> {
     opener: &'a Arc<TikvStorage<S>>,
-    backfiller: &'a dyn IndexBackfiller,
+    backfiller: &'a IndexBackfiller,
     sess_pool: &'a dyn tidb_ddl_build::session_pool::DdlSessionPool,
     reorg: &'a AddIndexReorg,
     /// The job, when its rows are ingested locally.
@@ -1170,7 +1170,7 @@ impl<S: StoreClient> LocalReorg<'_, S> {
         if reorg.partition_phase == Some(crate::cluster_ddl::add_index::PartitionReorgPhase::UntouchedGlobalIndexes) {
             tidb_ddl_logutil::ddl_logger().info(
                 "Non touched partitions done",
-                &[tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id))],
+                &[tidb_log::Field::int("jobID", reorg.job_id)],
             );
         }
         Ok(ReorgResult::Done(self.total.load(Ordering::SeqCst)))
@@ -1412,7 +1412,7 @@ fn after_update_partition_reorg_info(
 #[allow(clippy::too_many_arguments)]
 fn run_batch(
     store: &dyn Storage,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     reorg: &AddIndexReorg,
     physical_id: i64,
     start: &[u8],
@@ -1537,7 +1537,7 @@ fn run_batch(
 pub(super) fn merge_temp_index_batch(
     slow_msg: &str,
     store: &dyn Storage,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     reorg: &AddIndexReorg,
     physical_id: i64,
     index_id: i64,
@@ -1589,11 +1589,11 @@ pub(super) fn merge_temp_index_batch(
         tidb_ddl_logutil::ddl_logger().warn(
             "temp index merge worker retry",
             &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
-                tidb_log::Field::new("batchCnt", tidb_log::Value::I64(batch_cnt as i64)),
-                tidb_log::Field::new("attempts", tidb_log::Value::I64(i64::from(attempts))),
-                tidb_log::Field::new("backoff", tidb_log::Value::Str(format!("{backoff:?}"))),
-                tidb_log::Field::new("error", tidb_log::Value::Str(detail)),
+                tidb_log::Field::int("jobID", reorg.job_id),
+                tidb_log::Field::int("batchCnt", batch_cnt as i64),
+                tidb_log::Field::int("attempts", attempts),
+                tidb_log::Field::string("backoff", format!("{backoff:?}")),
+                tidb_log::Field::string("error", detail),
             ],
         );
     }
@@ -1612,8 +1612,8 @@ fn update_reorg_meta(
         tidb_ddl_logutil::ddl_logger().warn(
             "update reorg meta failed",
             &[
-                tidb_log::Field::new("job ID", tidb_log::Value::I64(reorg.job_id)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                tidb_log::Field::int("job ID", reorg.job_id),
+                tidb_log::Field::string("error", error.to_string()),
             ],
         );
     }

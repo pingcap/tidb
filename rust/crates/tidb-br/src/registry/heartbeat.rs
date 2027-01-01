@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_sqlescape::SqlArg;
 
 use super::SharedSession;
@@ -56,8 +56,8 @@ pub fn update_heartbeat(ctx: &Context, se: &SharedSession, restore_id: u64) -> R
     tidb_log::debug(
         "updated task heartbeat",
         &[
-            Field::new("restore_id", Value::U64(restore_id)),
-            Field::new("timestamp", Value::I64(now)),
+            Field::uint("restore_id", restore_id),
+            Field::int("timestamp", now),
         ],
     );
     Ok(())
@@ -90,8 +90,8 @@ impl HeartbeatManager {
                 tidb_log::warn(
                     msg,
                     &[
-                        Field::new("restore_id", Value::U64(restore_id)),
-                        Field::new("error", Value::Str(err.to_string())),
+                        Field::uint("restore_id", restore_id),
+                        Field::string("error", err.to_string()),
                     ],
                 );
             };
@@ -108,7 +108,7 @@ impl HeartbeatManager {
                     }
                     recv(stop_rx) -> _ => return,
                     recv(ctx.done()) -> _ => {
-                        tidb_log::warn("heartbeat manager context done", &[Field::new("restore_id", Value::U64(restore_id))]);
+                        tidb_log::warn("heartbeat manager context done", &[Field::uint("restore_id", restore_id)]);
                         return;
                     }
                 }

@@ -23,7 +23,7 @@ use prost::Message;
 use tidb_ast::CiString;
 use tidb_datatype::Datum;
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_mysql::consts::WorkloadSchema;
 use tidb_proto::tipb::{access_object, AccessObject, ExplainData, ExplainOperator, TaskType};
 use tidb_sqlescape::SqlArg;
@@ -149,9 +149,9 @@ impl Handle {
                         verbose_warn(
                             "failed to abstract scan and memory from binary plan",
                             &[
-                                Field::new(
+                                Field::string(
                                     "digest",
-                                    Value::Str(String::from_utf8_lossy(row[0].as_raw_bytes().unwrap_or_default()).into_owned()),
+                                    String::from_utf8_lossy(row[0].as_raw_bytes().unwrap_or_default()).into_owned(),
                                 ),
                                 tidb_logutil::zap_error(&error),
                             ],
@@ -341,8 +341,8 @@ pub fn accumulate_metrics_group_by_table_id(
             warn(
                 "failed to find the table id by table name and db name",
                 &[
-                    Field::new("db_name", Value::Str(metric.db_name.original().to_owned())),
-                    Field::new("table_name", Value::Str(metric.table_name.original().to_owned())),
+                    Field::string("db_name", metric.db_name.original()),
+                    Field::string("table_name", metric.table_name.original()),
                 ],
             );
             continue;

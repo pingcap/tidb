@@ -212,7 +212,7 @@ fn load_analyze_settings(global_vars: &dyn tidb_variable::GlobalVarAccessor) -> 
                 // Usually, this won't happen.
                 tidb_stats_handle_logutil::stats_logger().warn(
                     "Unknown default column choice, analyze all columns",
-                    &[tidb_log::Field::new("choice", tidb_log::Value::Str(column_options))],
+                    &[tidb_log::Field::string("choice", column_options)],
                 );
                 ColumnChoice::ALL
             }
@@ -593,9 +593,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     }
 
     /// Go `StatsHandle.AnalyzeVersionMatches`.
-    fn analyze_version_matches(&self, tbl_info: &TableInfo, physical_ids: &[i64], version: i64) -> Result<bool, PlanError> {
+    fn analyze_version_matches(&self, physical_ids: &[i64], version: i64) -> Result<bool, PlanError> {
         self.session_ctx
-            .map_or(Ok(true), |session| session.analyze_version_matches(physical_ids, tbl_info, version))
+            .map_or(Ok(true), |session| session.analyze_version_matches(physical_ids, version))
     }
 
     /// Go `analyzeVersionMatchesForTable`: whether the table already matches
@@ -607,7 +607,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if let Some(pi) = tbl_info.get_partition_info() {
             physical_ids.extend(pi.read().definitions.snapshot().iter().map(|def| def.id));
         }
-        self.analyze_version_matches(tbl_info, &physical_ids, requested_version)
+        self.analyze_version_matches(&physical_ids, requested_version)
     }
 
     /// Go `appendAnalyzeVersionOverwriteWarning`.
@@ -653,7 +653,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let mut must_analyzed_cols = CalcOnceMap::default();
         let is_partitioned = tbl.table_info.read().get_partition_info().is_some();
         let mut target_physical_ids_version_match =
-            self.analyze_version_matches(&tbl.table_info.read(), &physical_ids, version)?;
+            self.analyze_version_matches(&physical_ids, version)?;
         if index_flag && !target_physical_ids_version_match {
             self.append_analyze_version_overwrite_warning();
         }

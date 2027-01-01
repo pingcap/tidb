@@ -30,7 +30,7 @@ use tidb_datatype::Datum;
 use tidb_dbterror::catalog_support::{std_err, Class};
 use tidb_errno::errcode;
 use tidb_kv::region_map::RegionStore;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::index::IndexInfo;
 use tidb_model::table_info::TableInfo;
 use tidb_mysql::errors::FormatArg;
@@ -286,27 +286,27 @@ impl Reporter<'_> {
         const MAX_FULL_HANDLE_CNT: usize = 50;
         let display_full_hd_cnt = full_hd.len().min(MAX_FULL_HANDLE_CNT);
         let mut fs = vec![
-            Field::new("table_name", Value::Str(self.tbl.name.original().to_owned())),
-            Field::new("index_name", Value::Str(self.idx.name.original().to_owned())),
-            Field::new("index_cnt", Value::I64(idx_cnt as i64)),
-            Field::new("table_cnt", Value::I64(tbl_cnt as i64)),
-            Field::new("missing_handles", Value::Str(self.redact(&tidb_goruntime::sprint_slice(miss_hd)))),
-            Field::new("total_handles", Value::Str(self.redact(&tidb_goruntime::sprint_slice(&full_hd[..display_full_hd_cnt])))),
+            Field::string("table_name", self.tbl.name.original()),
+            Field::string("index_name", self.idx.name.original()),
+            Field::int("index_cnt", idx_cnt as i64),
+            Field::int("table_cnt", tbl_cnt as i64),
+            Field::string("missing_handles", self.redact(&tidb_goruntime::sprint_slice(miss_hd))),
+            Field::string("total_handles", self.redact(&tidb_goruntime::sprint_slice(&full_hd[..display_full_hd_cnt]))),
         ];
         if self.enable_redact_log != REDACT_LOG_ENABLE {
             if let Some(store) = &self.storage {
                 let decode_row = decode_row_mvcc_data(self.tbl);
                 for (i, hd) in miss_hd.iter().enumerate() {
-                    fs.push(Field::new(
+                    fs.push(Field::string(
                         format!("row_mvcc_{i}"),
-                        Value::Str(self.mvcc(store.as_ref(), self.handle_key(hd), &decode_row)),
+                        self.mvcc(store.as_ref(), self.handle_key(hd), &decode_row),
                     ));
                 }
                 let decode_index = decode_index_mvcc_data(self.idx);
                 for (i, row) in miss_row_idx.iter().enumerate() {
-                    fs.push(Field::new(
+                    fs.push(Field::string(
                         format!("index_mvcc_{i}"),
-                        Value::Str(self.mvcc(store.as_ref(), self.index_key(row), &decode_index)),
+                        self.mvcc(store.as_ref(), self.index_key(row), &decode_index),
                     ));
                 }
             }
@@ -337,27 +337,27 @@ impl Reporter<'_> {
         idx_row: Option<&RecordData>,
     ) -> TerrorError {
         let mut fs = vec![
-            Field::new("table_name", Value::Str(self.tbl.name.original().to_owned())),
-            Field::new("index_name", Value::Str(self.idx.name.original().to_owned())),
-            Field::new("col", Value::Str(col_name.to_owned())),
-            Field::new("row_id", Value::Str(self.redact(&handle.to_string()))),
-            Field::new("idxDatum", Value::Str(self.redact(idx_dat))),
-            Field::new("rowDatum", Value::Str(self.redact(tbl_dat))),
+            Field::string("table_name", self.tbl.name.original()),
+            Field::string("index_name", self.idx.name.original()),
+            Field::string("col", col_name),
+            Field::string("row_id", self.redact(&handle.to_string())),
+            Field::string("idxDatum", self.redact(idx_dat)),
+            Field::string("rowDatum", self.redact(tbl_dat)),
         ];
         if self.enable_redact_log != REDACT_LOG_ENABLE {
             if let Some(store) = &self.storage {
-                fs.push(Field::new(
+                fs.push(Field::string(
                     "row_mvcc",
-                    Value::Str(self.mvcc(store.as_ref(), self.handle_key(handle), &decode_row_mvcc_data(self.tbl))),
+                    self.mvcc(store.as_ref(), self.handle_key(handle), &decode_row_mvcc_data(self.tbl)),
                 ));
                 let index_key = idx_row.and_then(|row| self.index_key(row));
-                fs.push(Field::new(
+                fs.push(Field::string(
                     "index_mvcc",
-                    Value::Str(self.mvcc(store.as_ref(), index_key, &decode_index_mvcc_data(self.idx))),
+                    self.mvcc(store.as_ref(), index_key, &decode_index_mvcc_data(self.idx)),
                 ));
             }
         }
-        fs.push(Field::new("error", Value::Str(err.unwrap_or("<nil>").to_owned())));
+        fs.push(Field::string("error", err.unwrap_or("<nil>")));
         fs.push(tidb_logutil::zap_stack());
         tidb_logutil::bg_logger().error("admin check found data inconsistency", &fs);
         ERR_ADMIN_CHECK_INCONSISTENT_WITH_COL_INFO.gen_with_stack_by_args(&[
@@ -381,14 +381,14 @@ impl Reporter<'_> {
         tbl_row: Option<&RecordData>,
     ) -> TerrorError {
         let mut fs = vec![
-            Field::new("table_name", Value::Str(self.tbl.name.original().to_owned())),
-            Field::new("index_name", Value::Str(self.idx.name.original().to_owned())),
-            Field::new("row_id", Value::Str(self.redact(&handle.to_string()))),
-            Field::new("index", Value::Str(self.redact(&record_string(idx_row)))),
-            Field::new("row", Value::Str(self.redact(&record_string(tbl_row)))),
+            Field::string("table_name", self.tbl.name.original()),
+            Field::string("index_name", self.idx.name.original()),
+            Field::string("row_id", self.redact(&handle.to_string())),
+            Field::string("index", self.redact(&record_string(idx_row))),
+            Field::string("row", self.redact(&record_string(tbl_row))),
         ];
         if let Handle::Int(int) = handle {
-            fs.push(Field::new("int_handle", Value::I64(int.value())));
+            fs.push(Field::int("int_handle", int.value()));
         }
         if let Some(store) = &self.storage {
             let mut add_mvcc_fields = |title: &str, mvcc_resp: &kvrpcpb::MvccGetByKeyResponse| {
@@ -397,13 +397,13 @@ impl Reporter<'_> {
                     let mut w_clone = w.clone();
                     w_clone.short_value = Vec::new();
                     let json = tidb_kv::mvcc_json::marshal_write(&w_clone);
-                    fs.push(Field::new(format!("{title}_mvcc_write_{i}"), Value::Str(json)));
+                    fs.push(Field::string(format!("{title}_mvcc_write_{i}"), json));
                 }
                 for (i, v) in info.values.iter().enumerate() {
                     let mut v_clone = v.clone();
                     v_clone.value = Vec::new();
                     let json = tidb_kv::mvcc_json::marshal_value(&v_clone);
-                    fs.push(Field::new(format!("{title}_mvcc_value_{i}"), Value::Str(json)));
+                    fs.push(Field::string(format!("{title}_mvcc_value_{i}"), json));
                 }
             };
             if let Some(key) = self.handle_key(handle) {
@@ -419,14 +419,14 @@ impl Reporter<'_> {
                 }
             }
             if self.enable_redact_log != REDACT_LOG_ENABLE {
-                fs.push(Field::new(
+                fs.push(Field::string(
                     "row_mvcc",
-                    Value::Str(self.mvcc(store.as_ref(), self.handle_key(handle), &decode_row_mvcc_data(self.tbl))),
+                    self.mvcc(store.as_ref(), self.handle_key(handle), &decode_row_mvcc_data(self.tbl)),
                 ));
                 if let Some(idx_row) = idx_row {
-                    fs.push(Field::new(
+                    fs.push(Field::string(
                         "index_mvcc",
-                        Value::Str(self.mvcc(store.as_ref(), self.index_key(idx_row), &decode_index_mvcc_data(self.idx))),
+                        self.mvcc(store.as_ref(), self.index_key(idx_row), &decode_index_mvcc_data(self.idx)),
                     ));
                 }
             }

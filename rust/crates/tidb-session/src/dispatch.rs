@@ -685,8 +685,8 @@ fn update_schema(
                     tidb_log::info(
                         "public column changed",
                         &[
-                            tidb_log::Field::new("column", tidb_log::Value::Str(column.name.lowercase().to_owned())),
-                            tidb_log::Field::new("new id", tidb_log::Value::I64(column.id)),
+                            tidb_log::Field::string("column", column.name.lowercase()),
+                            tidb_log::Field::int("new id", column.id),
                         ],
                     );
                     return Err(DriverError::from(

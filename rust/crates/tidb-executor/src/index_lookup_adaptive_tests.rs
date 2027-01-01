@@ -33,20 +33,6 @@ use tidb_kv::{Handle, IntHandle};
 
 use super::{IndexWorker, LookupTask, Shared, TaskDone};
 
-/// A client no extraction reaches.
-#[derive(Debug)]
-struct NoClient;
-
-impl tidb_kv::Client for NoClient {
-    fn send(&self, _request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-        unreachable!("an extraction test sends no request")
-    }
-
-    fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
-        false
-    }
-}
-
 /// Go `oversizedChunkSelectResult` (and `partialThenErrorSelectResult`
 /// when `error` is set): one chunk of every row regardless of the rows
 /// required, then the end, or the error.
@@ -118,7 +104,7 @@ fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch
     let statement = crate::remote_scan::pushdown_statement_context(&ctx);
     let shared = Arc::new(Shared {
         ctx,
-        client: Arc::new(NoClient),
+        client: Arc::new(tidb_kv::mock::Client(|_: &tidb_kv::TransportRequest| unreachable!("an extraction test sends no request"))),
         table_plans: Vec::new(),
         table_plan_ids: Arc::default(),
         table_info: tidb_model::GoShared::new(tidb_model::TableInfo::default()),
@@ -338,38 +324,24 @@ fn test_adaptive_limit_reservation_exit_paths() {
 /// and a pushed lookup neither pages nor fills the coprocessor cache.
 #[test]
 fn an_index_request_pages_by_the_session_and_holds_the_first_batch() {
-    #[derive(Debug, Default)]
-    struct Capture(tidb_goruntime::sync::Mutex<Vec<(tidb_kv::Paging, bool)>>);
-    struct Done;
-    impl tidb_kv::Response for Done {
-        fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
-            Ok(None)
-        }
-        fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
-            Ok(())
-        }
-    }
-    impl tidb_kv::Client for Capture {
-        fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-            let metadata = request.metadata();
-            self.0.lock().unwrap().push((metadata.paging, metadata.cacheable));
-            Box::new(Done)
-        }
-        fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
-            true
-        }
-    }
-
     let sent = |batch_size: usize, push_down: bool, enable_paging: bool| {
-        let client = Arc::new(Capture::default());
+        let sent = Arc::new(tidb_goruntime::sync::Mutex::new(None));
+        let client = tidb_kv::mock::Client({
+            let sent = Arc::clone(&sent);
+            move |request: &tidb_kv::TransportRequest| {
+                let metadata = request.metadata();
+                *sent.lock().unwrap() = Some((metadata.paging, metadata.cacheable));
+                tidb_kv::mock::response([])
+            }
+        });
         let mut worker = new_extraction_worker(None, batch_size);
-        Arc::get_mut(&mut worker.shared).unwrap().client = Arc::clone(&client) as Arc<dyn tidb_kv::Client>;
+        Arc::get_mut(&mut worker.shared).unwrap().client = Arc::new(client);
         worker.statement.request.paging.enabled = enable_paging;
         worker.statement.request.paging.size_bytes = 7;
         worker.index_look_up_push_down = push_down;
         let _ = worker.select_result(0, Vec::new(), 1, None, None).unwrap();
-        let sent = client.0.lock().unwrap().pop().unwrap();
-        sent
+        let sent = sent.lock().unwrap().take();
+        sent.unwrap()
     };
     let session = tidb_kv::Paging { size_bytes: 7, ..tidb_kv::Paging::session_defaults() };
     assert_eq!(sent(2, false, true), (session, true));

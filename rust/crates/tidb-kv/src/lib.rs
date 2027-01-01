@@ -63,6 +63,8 @@ mod kv_request;
 mod kv_response;
 pub mod lock;
 mod mem_storage;
+#[cfg(feature = "mock")]
+pub mod mock;
 mod mpp;
 pub mod new_txn;
 mod option;
@@ -158,7 +160,7 @@ pub use option::{
     TraceContextKey,
 };
 pub use resource_group::{
-    resource_group_name_cow, set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
+    resource_group_name_cow, set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder,
 };
 pub use retry::{
     back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, 

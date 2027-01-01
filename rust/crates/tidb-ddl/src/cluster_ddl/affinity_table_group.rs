@@ -439,8 +439,8 @@ fn rollback_create_affinity_table_group(
         tidb_ddl_logutil::ddl_logger().warn(
             "failed to delete affinity groups while rolling back an affinity table group",
             &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(active.job.id)),
-                tidb_log::Field::new("retryable", tidb_log::Value::Bool(retryable)),
+                tidb_log::Field::int("jobID", active.job.id),
+                tidb_log::Field::bool("retryable", retryable),
                 tidb_logutil::zap_error(&error),
             ],
         );

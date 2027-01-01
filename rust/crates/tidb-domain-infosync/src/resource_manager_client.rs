@@ -180,7 +180,7 @@ pub fn init_resource_manager_client(client: Option<Arc<dyn ResourceManagerClient
                 if let Err(error) = cli.add_resource_group(ru_group(name)) {
                     tidb_logutil::bg_logger().warn(
                         "fail to create default group",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                        &[tidb_log::Field::string("error", error)],
                     );
                 }
             }

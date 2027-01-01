@@ -439,7 +439,7 @@ impl RemoteTopSqlReporter {
 
 /// Go `zap.String("category", "top-sql")`.
 pub(crate) fn category() -> tidb_log::Field {
-    tidb_log::Field::new("category", tidb_log::Value::Str("top-sql".to_owned()))
+    tidb_log::Field::string("category", "top-sql")
 }
 
 /// Go `findKthNetworkBytes` finds the k-th largest network bytes in data

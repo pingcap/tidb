@@ -1001,7 +1001,7 @@ pub(super) fn pick_backfill_type(job: &Job) -> Result<tidb_model::ReorgType, Ddl
             if let Err(error) = checked {
                 tidb_ddl_logutil::ddl_ingest_logger().info(
                     "ingest backfill is not available",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    &[tidb_log::Field::string("error", error.to_string())],
                 );
                 return Err(ingest_error(error));
             }
@@ -1012,7 +1012,7 @@ pub(super) fn pick_backfill_type(job: &Job) -> Result<tidb_model::ReorgType, Ddl
     // The lightning environment is unavailable, but we can still use the txn-merge backfill.
     tidb_ddl_logutil::ddl_logger().info(
         "fallback to txn-merge backfill process",
-        &[tidb_log::Field::new("lightning env initialized", tidb_log::Value::Bool(false))],
+        &[tidb_log::Field::bool("lightning env initialized", false)],
     );
     meta.reorg_type = tidb_model::ReorgType::TXN_MERGE;
     Ok(meta.reorg_type)
@@ -1433,7 +1433,7 @@ pub(super) fn on_create_columnar_index(
             tidb_ddl_logutil::ddl_logger().info(
                 "[ddl] run add columnar index job done",
                 &[
-                    tidb_log::Field::new("ver", tidb_log::Value::I64(write.schema_version)),
+                    tidb_log::Field::int("ver", write.schema_version),
                     tidb_log::Field::string("charset", active.job.charset.to_utf8_lossy_go()),
                     tidb_log::Field::string("collation", active.job.collate.to_utf8_lossy_go()),
                 ],
@@ -1505,7 +1505,7 @@ fn check_columnar_index_process(
             return Ok(true);
         }
     }
-    let int = |name, value| tidb_log::Field::new(name, tidb_log::Value::I64(value));
+    let int = |name, value| tidb_log::Field::int(name, value);
     let index_name = table.find_index_by_id(index_id).map(|index| index.read().name.original().to_owned());
     tidb_ddl_logutil::ddl_logger().info(
         "index backfill state running, check columnar index process",
@@ -1974,7 +1974,7 @@ pub(super) fn do_reorg_work_for_create_index(
             // empty temporary index, the running state an empty table; the
             // txn backfill's skip has no failpoint.
             let fields = [
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(active.job.id)),
+                tidb_log::Field::int("jobID", active.job.id),
                 tidb_log::Field::string("table", info.name.original()),
             ];
             if merging {
@@ -2022,10 +2022,10 @@ fn backfill_state_fields(
     ingest_mode: Option<bool>,
 ) -> Vec<tidb_log::Field> {
     let mut fields = vec![
-        tidb_log::Field::new("job ID", tidb_log::Value::I64(job.id)),
+        tidb_log::Field::int("job ID", job.id),
         tidb_log::Field::string("table", info.name.original()),
     ];
-    fields.extend(ingest_mode.map(|ingest| tidb_log::Field::new("ingest mode", tidb_log::Value::Bool(ingest))));
+    fields.extend(ingest_mode.map(|ingest| tidb_log::Field::bool("ingest mode", ingest)));
     fields.push(tidb_log::Field::string("index", index.read().name.original()));
     fields
 }
@@ -2043,8 +2043,8 @@ fn run_reorg_job_error(
         tidb_ddl_logutil::ddl_logger().warn(
             "run add index job failed, convert job to rollback",
             &[
-                tidb_log::Field::new("job", tidb_log::Value::Str(active.job.to_string())),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                tidb_log::Field::string("job", active.job.to_string()),
+                tidb_log::Field::string("error", error.to_string()),
             ],
         );
     }
@@ -2371,7 +2371,7 @@ pub(super) fn get_ddl_reorg_handle(
     active.job.snapshot_version = 0;
     tidb_ddl_logutil::ddl_logger().warn(
         "get reorg info, the element does not exist",
-        &[tidb_log::Field::new("job", tidb_log::Value::Str(active.job.to_string()))],
+        &[tidb_log::Field::string("job", active.job.to_string())],
     );
     Err(DdlPlanError::Source(tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.gen_with_stack_by_args(&[])))
 }
@@ -2409,8 +2409,8 @@ fn adjust_end_key_across_version(job: &Job, mut end_key: Vec<u8>) -> Vec<u8> {
         tidb_ddl_logutil::ddl_logger().info(
             "adjust range end key for old version ReorgMetas",
             &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                tidb_log::Field::new("reorgMetaVersion", tidb_log::Value::I64(version)),
+                tidb_log::Field::int("jobID", job.id),
+                tidb_log::Field::int("reorgMetaVersion", version),
                 tidb_log::Field::string("endKey", tidb_goruntime::go_hex::encode_to_string(&end_key)),
             ],
         );

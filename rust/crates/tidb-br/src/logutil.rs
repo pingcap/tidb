@@ -49,7 +49,7 @@ pub fn region(region: &metapb::Region) -> Field {
     Field::new(
         "region",
         Value::Object(vec![
-            Field::new("ID", Value::U64(region.id)),
+            Field::uint("ID", region.id),
             key("startKey", &region.start_key),
             key("endKey", &region.end_key),
             Field::string("epoch", region_epoch_text(region.region_epoch.as_ref())),
@@ -71,10 +71,10 @@ fn sst_meta_object(meta: &import_sstpb::SstMeta) -> Value {
         .map_or_else(|_| format!("invalid UUID {}", hex::encode(&meta.uuid)), |uuid| uuid.to_string());
     Value::Object(vec![
         Field::string("CF", &meta.cf_name),
-        Field::new("endKeyExclusive", Value::Bool(meta.end_key_exclusive)),
-        Field::new("CRC32", Value::U64(meta.crc32.into())),
-        Field::new("length", Value::U64(meta.length)),
-        Field::new("regionID", Value::U64(meta.region_id)),
+        Field::bool("endKeyExclusive", meta.end_key_exclusive),
+        Field::uint("CRC32", meta.crc32),
+        Field::uint("length", meta.length),
+        Field::uint("regionID", meta.region_id),
         Field::string("regionEpoch", region_epoch_text(meta.region_epoch.as_ref())),
         key("startKey", &range.start),
         key("endKey", &range.end),
@@ -117,7 +117,7 @@ mod tests {
         let want = Field::new(
             "region",
             Value::Object(vec![
-                Field::new("ID", Value::U64(1)),
+                Field::uint("ID", 1),
                 Field::string("startKey", "0001"),
                 Field::string("endKey", "0002"),
                 Field::string("epoch", "conf_ver:1 version:1 "),
@@ -146,10 +146,10 @@ mod tests {
             "sstMeta",
             Value::Object(vec![
                 Field::string("CF", "default"),
-                Field::new("endKeyExclusive", Value::Bool(false)),
-                Field::new("CRC32", Value::U64(5_592_405)),
-                Field::new("length", Value::U64(1)),
-                Field::new("regionID", Value::U64(1)),
+                Field::bool("endKeyExclusive", false),
+                Field::uint("CRC32", 5_592_405),
+                Field::uint("length", 1),
+                Field::uint("regionID", 1),
                 Field::string("regionEpoch", "conf_ver:1 version:1 "),
                 Field::string("startKey", "0001"),
                 Field::string("endKey", "0002"),

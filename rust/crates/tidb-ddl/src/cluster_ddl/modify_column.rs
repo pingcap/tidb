@@ -1166,9 +1166,9 @@ fn get_modify_column_info(
             tidb_ddl_logutil::ddl_logger().info(
                 "run modify column job, find old column by name",
                 &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(active.job.id)),
+                    tidb_log::Field::int("jobID", active.job.id),
                     tidb_log::Field::string("oldColumnName", args.old_column_name.lowercase()),
-                    tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(args.old_column_id)),
+                    tidb_log::Field::int("oldColumnID", args.old_column_id),
                 ],
             );
         }
@@ -2241,7 +2241,7 @@ fn modify_type_fields(
     [
         tidb_log::Field::string("query", active.job.query.to_string()),
         tidb_log::Field::string("oldColumnName", args.old_column_name.lowercase()),
-        tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old_column_id)),
+        tidb_log::Field::int("oldColumnID", old_column_id),
         tidb_log::Field::string("type", tidb_model::job_enums::modify_type_to_string(args.modify_column_type)),
     ]
 }
@@ -2303,7 +2303,7 @@ fn precheck_for_varchar_to_char(
                 &[
                     tidb_log::Field::string("query", active.job.query.to_string()),
                     tidb_log::Field::string("oldColumnName", args.old_column_name.lowercase()),
-                    tidb_log::Field::new("oldColumnID", tidb_log::Value::I64(old.id)),
+                    tidb_log::Field::int("oldColumnID", old.id),
                 ],
             );
             Ok(with_args(active, args, action_step(write)))

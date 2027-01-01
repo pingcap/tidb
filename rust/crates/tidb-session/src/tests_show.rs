@@ -2413,27 +2413,6 @@ fn show_stats_healthy_reads_the_production_statistics_cache() {
 /// timestamps independently nullable.
 #[test]
 fn show_column_stats_usage_reads_global_and_partition_ids() {
-    struct Usage(
-        std::collections::HashMap<
-            tidb_model::TableItemID,
-            (Option<tidb_datatype::Time>, Option<tidb_datatype::Time>),
-        >,
-    );
-    impl ColumnStatsUsageProvider for Usage {
-        fn load_column_stats_usage(
-            &self,
-            _location: &tidb_datatype::SessionTimeZone,
-        ) -> Result<
-            std::collections::HashMap<
-                tidb_model::TableItemID,
-                (Option<tidb_datatype::Time>, Option<tidb_datatype::Time>),
-            >,
-            String,
-        > {
-            Ok(self.0.clone())
-        }
-    }
-
     let mut session = Session::new();
     session
         .run(
@@ -2455,44 +2434,13 @@ fn show_column_stats_usage_reads_global_and_partition_ids() {
             ))
         })
         .unwrap();
-    let used = tidb_datatype::Time::from_date_checked(
-        2026,
-        8,
-        29,
-        1,
-        2,
-        3,
-        0,
-        tidb_datatype::TimeType::Timestamp,
-        0,
-    )
-    .unwrap();
-    let analyzed = tidb_datatype::Time::from_date_checked(
-        2026,
-        8,
-        30,
-        4,
-        5,
-        6,
-        0,
-        tidb_datatype::TimeType::Timestamp,
-        0,
-    )
-    .unwrap();
-    let item = |table_id, id| tidb_model::TableItemID {
-        table_id,
-        id,
-        is_index: false,
-        is_sync_load_failed: false,
-    };
-    session.set_column_stats_usage_provider(std::sync::Arc::new(Usage(
-        [
-            (item(table_id, a_id), (Some(used), None)),
-            (item(p0_id, b_id), (None, Some(analyzed))),
-        ]
-        .into_iter()
-        .collect(),
-    )));
+    for insert in [
+        "SET time_zone = '+00:00'".to_owned(),
+        format!("INSERT INTO mysql.column_stats_usage VALUES ({table_id}, {a_id}, '2026-08-29 01:02:03', NULL)"),
+        format!("INSERT INTO mysql.column_stats_usage VALUES ({p0_id}, {b_id}, NULL, '2026-08-30 04:05:06')"),
+    ] {
+        session.run(&insert).unwrap();
+    }
     session
         .run("SET @@tidb_partition_prune_mode = 'static'")
         .unwrap();

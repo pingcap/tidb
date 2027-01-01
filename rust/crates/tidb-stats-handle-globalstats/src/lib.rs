@@ -21,51 +21,7 @@ use tidb_jemalloc as _;
 
 pub mod global_stats;
 
-use std::fmt;
-
-use tidb_datatype::DatumValueError;
-use tidb_mysql::errors::SqlError;
-
-use tidb_stats::histogram::{GlobalMergeError, Histogram};
-
-/// A failure while partition stats are merged into global stats.
-#[derive(Debug)]
-pub enum GlobalStatsMergeError {
-    /// The statement was killed while merging.
-    Killed(SqlError),
-    /// Go `MergePartTopNAndHistToGlobal`'s other failures.
-    Merge(GlobalMergeError),
-    /// The decoded value could not be compared.
-    Datum(DatumValueError),
-}
-
-impl fmt::Display for GlobalStatsMergeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Killed(error) => error.message.fmt(formatter),
-            Self::Merge(error) => error.fmt(formatter),
-            Self::Datum(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl std::error::Error for GlobalStatsMergeError {}
-
-impl From<GlobalMergeError> for GlobalStatsMergeError {
-    fn from(error: GlobalMergeError) -> Self {
-        match error {
-            GlobalMergeError::Killed(error) => Self::Killed(error.to_sql_error()),
-            GlobalMergeError::Datum(error) => Self::Datum(error),
-            other => Self::Merge(other),
-        }
-    }
-}
-
-impl From<DatumValueError> for GlobalStatsMergeError {
-    fn from(error: DatumValueError) -> Self {
-        Self::Datum(error)
-    }
-}
+use tidb_stats::histogram::Histogram;
 
 /// Go `uniqueGlobalNDV`: absent/empty partition histograms contribute zero;
 /// current rows bound old partition NDVs retained after deletes.

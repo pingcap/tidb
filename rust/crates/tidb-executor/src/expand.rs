@@ -162,18 +162,25 @@ mod tests {
     fn cached_input_obeys_statement_memory_quota() {
         let ty = FieldType::new(FieldTypeCode::LongLong);
         let schema = Schema::new(vec![Column::new(1, ty.clone())]);
-        let ctx = crate::StmtContext::for_query().with_mem_quota(1, crate::OomAction::Cancel);
-        let source = Batches {
-            meta: BaseExecutorV2::new(schema.clone(), 1, 2, 2),
-            batch: 0,
+        let expand = |quota: i64| {
+            let ctx = crate::StmtContext::for_query().with_mem_quota(quota, crate::OomAction::Cancel);
+            // Room for one row, which the first batch's second outgrows.
+            let source = Batches { meta: BaseExecutorV2::new(schema.clone(), 1, 1, 2), batch: 0 };
+            ExpandExec::new(
+                BaseExecutorV2::new(schema.clone(), 2, 2, 2),
+                vec![vec![Expression::Constant(Constant::new(Datum::Null, ty.clone()))]],
+                Box::new(source),
+                ctx.clone(),
+                ctx.statement_memory(),
+            )
         };
-        let mut expand = ExpandExec::new(
-            BaseExecutorV2::new(schema, 2, 2, 2),
-            vec![vec![Expression::Constant(Constant::new(Datum::Null, ty))]],
-            Box::new(source),
-            ctx.clone(),
-            ctx.statement_memory(),
-        );
+        let mut unlimited = expand(-1);
+        unlimited.open().unwrap();
+        let opened = unlimited.tracker.bytes_consumed();
+        unlimited.close().unwrap();
+
+        // The quota admits what Open charges, not the input.
+        let mut expand = expand(opened + 1);
         expand.open().unwrap();
         let mut out = expand.new_chunk();
         assert!(matches!(

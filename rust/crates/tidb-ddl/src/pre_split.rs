@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use tidb_gocontext::Context;
 use tidb_kv::region_map::RegionStore;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::TableInfo;
 
 /// Go `GlobalScatterGroupID`.
@@ -48,8 +48,8 @@ fn log_pre_split_failure(msg: &str, table: &TableInfo, region_count: usize, erro
     tidb_ddl_logutil::ddl_logger().warn(
         msg,
         &[
-            Field::new("table", Value::Str(table.name.original().to_owned())),
-            Field::new("successful region count", Value::I64(region_count as i64)),
+            Field::string("table", table.name.original()),
+            Field::int("successful region count", region_count as i64),
             zap_error(error),
         ],
     );
@@ -279,8 +279,8 @@ fn prepare_split_policies_for_table(
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "failed to prepare table split policy",
                 &[
-                    Field::new("table", Value::Str(table.name.original().to_owned())),
-                    Field::new("timeZone", Value::Str(policy.time_zone.clone())),
+                    Field::string("table", table.name.original()),
+                    Field::string("timeZone", policy.time_zone.clone()),
                     zap_error(&error),
                 ],
             ),
@@ -303,9 +303,9 @@ fn prepare_split_policies_for_table(
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "failed to prepare index split policy",
                 &[
-                    Field::new("table", Value::Str(table.name.original().to_owned())),
-                    Field::new("index", Value::Str(index.read().name.original().to_owned())),
-                    Field::new("timeZone", Value::Str(policy.time_zone.clone())),
+                    Field::string("table", table.name.original()),
+                    Field::string("index", index.read().name.original()),
+                    Field::string("timeZone", policy.time_zone.clone()),
                     zap_error(&error),
                 ],
             ),
@@ -348,7 +348,7 @@ fn apply_split_policies_for_table(
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "failed to generate split keys for table policy",
                 &[
-                    Field::new("table", Value::Str(table.name.original().to_owned())),
+                    Field::string("table", table.name.original()),
                     zap_error(&error.message),
                 ],
             ),
@@ -384,8 +384,8 @@ fn apply_split_policies_for_table(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "failed to generate split keys for index policy",
                     &[
-                        Field::new("table", Value::Str(table.name.original().to_owned())),
-                        Field::new("index", Value::Str(index.read().name.original().to_owned())),
+                        Field::string("table", table.name.original()),
+                        Field::string("index", index.read().name.original()),
                         zap_error(&error.message),
                     ],
                 );
@@ -508,7 +508,7 @@ fn wait_scatter_region_finish(ctx: &Context, store: &dyn RegionStore, region_ids
             tidb_ddl_logutil::ddl_logger().warn(
                 "wait scatter region failed",
                 &[
-                    Field::new("regionID", Value::U64(region_id)),
+                    Field::uint("regionID", region_id),
                     zap_error(&error),
                 ],
             );

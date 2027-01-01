@@ -139,10 +139,10 @@ pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
         logger.info(
             "incrementally update modifyCount",
             &[
-                tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id)),
-                tidb_log::Field::new("curModifyCnt", tidb_log::Value::I64(cur_modify_cnt)),
-                tidb_log::Field::new("results.BaseModifyCnt", tidb_log::Value::I64(results.base_modify_count)),
-                tidb_log::Field::new("modifyCount", tidb_log::Value::I64(modify_cnt)),
+                tidb_log::Field::int("tableID", table_id),
+                tidb_log::Field::int("curModifyCnt", cur_modify_cnt),
+                tidb_log::Field::int("results.BaseModifyCnt", results.base_modify_count),
+                tidb_log::Field::int("modifyCount", modify_cnt),
             ],
         );
         let cnt = if analyze_snapshot {
@@ -153,11 +153,11 @@ pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
             logger.info(
                 "incrementally update count",
                 &[
-                    tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id)),
-                    tidb_log::Field::new("curCnt", tidb_log::Value::I64(cur_cnt)),
-                    tidb_log::Field::new("results.Count", tidb_log::Value::I64(result_count)),
-                    tidb_log::Field::new("results.BaseCount", tidb_log::Value::I64(results.base_count)),
-                    tidb_log::Field::new("count", tidb_log::Value::I64(cnt)),
+                    tidb_log::Field::int("tableID", table_id),
+                    tidb_log::Field::int("curCnt", cur_cnt),
+                    tidb_log::Field::int("results.Count", result_count),
+                    tidb_log::Field::int("results.BaseCount", results.base_count),
+                    tidb_log::Field::int("count", cnt),
                 ],
             );
             cnt
@@ -166,9 +166,9 @@ pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
             logger.info(
                 "directly update count",
                 &[
-                    tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id)),
-                    tidb_log::Field::new("results.Count", tidb_log::Value::I64(result_count)),
-                    tidb_log::Field::new("count", tidb_log::Value::I64(cnt)),
+                    tidb_log::Field::int("tableID", table_id),
+                    tidb_log::Field::int("results.Count", result_count),
+                    tidb_log::Field::int("count", cnt),
                 ],
             );
             cnt

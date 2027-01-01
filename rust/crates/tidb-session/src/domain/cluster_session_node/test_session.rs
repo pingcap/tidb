@@ -161,25 +161,6 @@ impl<'s> ClusterServerSession<'s> {
         self.run_parsed_statement_output(sql, stmt)
     }
 
-    /// Replaces the domain's analyzer this session's statements reach (its
-    /// services' `analyze`, which `AnalyzeExec` runs through), for a test
-    /// that observes or fails the analysis.
-    #[cfg(test)]
-    pub(crate) fn set_analyzer(
-        &mut self,
-        factory: &Domain,
-        analyze: Arc<dyn super::ClusterAnalyze>,
-    ) {
-        let mut services = self
-            .session
-            .domain_services()
-            .expect("a node session holds its domain's services")
-            .clone();
-        services.analyze.exec = super::statistics::analyze_service_over(factory, Arc::clone(&analyze));
-        self.session.install_domain_services(services);
-        super::node_services(self.node.domain()).set_analyze(analyze);
-    }
-
     /// Rebuilds the session's catalog when the node's schema moved on.
     #[cfg(test)]
     pub(crate) fn refresh_catalog(&mut self) {
@@ -277,16 +258,12 @@ impl super::NodeConn {
     /// Go testkit's `dom.StatsHandle().Update(ctx, is)`: the stats cache
     /// reloads every table whose `mysql.stats_meta` moved since it last read.
     pub(crate) fn update_stats_cache(&self) -> Result<(), tidb_driver_error::DriverError> {
-        let pool = self.domain().advanced_sys_session_pool();
-        super::node_services(self.domain())
-            .analyze()
-            .update_stats_cache(
-                Vec::new(),
-                &[],
-                &tidb_domain_core::sys_session::StatsPool {
-                    session_pool: Some(&pool),
-                },
-            )
+        let domain = self.domain();
+        domain
+            .stats_handle()
+            .analyze_handle()
+            .stats_cache_loader
+            .update(&domain.catalog.get_latest(), &[])
             .map_err(crate::DriverError::from)
     }
 
@@ -298,12 +275,11 @@ impl super::NodeConn {
         // what ANALYZE just published: while its admission is still queued,
         // this table would be a second admission of the same key, which the
         // LFU rejects, so `Get` would keep returning ANALYZE's object.
-        self.domain().stats.wait_for_async_updates();
-        for table in tables {
-            self.domain()
-                .stats
-                .publish_analyzed_table(table.hist_coll.physical_id, table);
-        }
+        self.domain().stats_handle().cache().wait_for_async_updates();
+        self.domain()
+            .stats_handle()
+            .cache()
+            .update_stats_cache(tidb_stats_handle_cache::CacheUpdate { updated: tables, ..Default::default() });
     }
 
     /// Go testkit's `dom.StatsHandle().GetPhysicalTableStats(id, tblInfo)`
@@ -311,7 +287,7 @@ impl super::NodeConn {
     /// `physical_id`, which a test copies and changes before publishing it
     /// back through [`Self::update_stats_cache_with`].
     pub(crate) fn stats_table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
-        self.domain().stats.get(physical_id)
+        self.domain().stats_handle().cache().get(physical_id)
     }
 
     /// A fresh timestamp from the store's oracle, for a test transaction

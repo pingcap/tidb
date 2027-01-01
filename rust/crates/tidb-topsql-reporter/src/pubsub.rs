@@ -258,10 +258,7 @@ impl PubSubDataSink {
                             REPORT_ALL_DURATION_FAILED_HISTOGRAM.observe(start.elapsed().as_secs_f64());
                             tidb_logutil::bg_logger().warn(
                                 "[top-sql] pubsub datasink failed to send data to subscriber due to deadline exceeded",
-                                &[tidb_log::Field::new(
-                                    "deadline",
-                                    tidb_log::Value::Str(format!("{:?}", task.deadline)),
-                                )],
+                                &[tidb_log::Field::string("deadline", format!("{:?}", task.deadline))],
                             );
                             return Err(tonic::Status::deadline_exceeded("context deadline exceeded"));
                         }

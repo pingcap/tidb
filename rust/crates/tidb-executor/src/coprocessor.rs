@@ -94,24 +94,14 @@ fn log_close_error(executor: &mut dyn tidb_executor_internal_exec::Executor) {
     }
 }
 
-/// The rows of a memory table a [`PbPlan`] reads: one value per column of
-/// [`PbMemTable::columns`], in that order.
-pub trait PbMemTableSource {
-    /// Go `MemTableReaderExec`'s retriever for `table`.
-    ///
-    /// # Errors
-    /// The table's reader fails.
-    fn mem_table_rows(&self, table: &PbMemTable) -> Result<Vec<Vec<Datum>>, String>;
-}
-
 /// Go `executorBuilder.build` over a [`PbPlan`], then `Open`/`Next`: the
 /// rows of the plan's root and their types.
 ///
 /// # Errors
 /// An executor fails, or the plan is one this handler does not run.
-pub fn execute_pb_plan(
+pub(crate) fn execute_pb_plan(
     plan: &PbPlan,
-    source: &dyn PbMemTableSource,
+    source: &crate::cluster_state::ViewerMemTableSource<'_>,
     ctx: &tidb_sessionctx::StmtContext,
     tps: &[FieldType],
 ) -> Result<(Vec<Vec<Datum>>, Vec<FieldType>), String> {
@@ -378,10 +368,10 @@ pub fn build_unary_response(
 ///
 /// # Errors
 /// The plan fails or its rows cannot be encoded.
-pub fn handle_pb_plan(
+pub(crate) fn handle_pb_plan(
     dag: &tipb::DagRequest,
     plan: &PbPlan,
-    source: &dyn PbMemTableSource,
+    source: &crate::cluster_state::ViewerMemTableSource<'_>,
     ctx: &tidb_sessionctx::StmtContext,
     tps: &[FieldType],
 ) -> Result<tipb::SelectResponse, String> {

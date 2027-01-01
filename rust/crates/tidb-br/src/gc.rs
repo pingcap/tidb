@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::errors::{self, Result, ERR_BACKUP_GC_SAFEPOINT_EXCEEDED, ERR_INVALID_ARGUMENT};
 use tidb_kv::pd_client::PdClient;
@@ -63,10 +63,10 @@ impl BrServiceSafePoint {
             .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S%.3f %z %Z").to_string())
             .unwrap_or_default();
         vec![
-            Field::new("ID", Value::Str(self.id.clone())),
-            Field::new("TTL", Value::Str(tidb_model::go_duration::format_go_duration(self.ttl * 1_000_000_000))),
-            Field::new("BackupTime", Value::Str(backup_time)),
-            Field::new("BackupTS", Value::U64(self.backup_ts)),
+            Field::string("ID", self.id.clone()),
+            Field::string("TTL", tidb_model::go_duration::format_go_duration(self.ttl * 1_000_000_000)),
+            Field::string("BackupTime", backup_time),
+            Field::uint("BackupTS", self.backup_ts),
         ]
     }
 }
@@ -139,7 +139,7 @@ impl Manager for GlobalManager {
         }
         let last = *res.as_ref().unwrap_or(&0);
         if last > sp.backup_ts.wrapping_sub(1) && sp.ttl > 0 {
-            let mut fields = vec![Field::new("lastSafePoint", Value::U64(last))];
+            let mut fields = vec![Field::uint("lastSafePoint", last)];
             fields.extend(sp.log_fields());
             tidb_log::warn("service GC safe point lost, we may fail to back up if GC lifetime isn't long enough", &fields);
         }
@@ -166,7 +166,7 @@ fn write_signal_file(sig_file: &str, content: &str) {
     if let Err(e) = std::fs::write(sig_file, content) {
         tidb_log::warn(
             "failed to write failpoint signal file",
-            &[Field::new("error", Value::Str(e.to_string())), Field::new("file", Value::Str(sig_file.to_owned()))],
+            &[Field::string("error", e.to_string()), Field::string("file", sig_file)],
         );
     }
 }
@@ -183,7 +183,7 @@ impl Manager for KeyspaceManager {
     }
 
     fn set_service_safe_point(&self, ctx: &Context, sp: &BrServiceSafePoint) -> Result<()> {
-        let mut fields = vec![Field::new("keyspaceID", Value::U64(u64::from(self.keyspace_id)))];
+        let mut fields = vec![Field::uint("keyspaceID", self.keyspace_id)];
         fields.extend(sp.log_fields());
         tidb_log::debug("set keyspace GC barrier", &fields);
         if sp.ttl <= 0 {
@@ -208,10 +208,10 @@ impl Manager for KeyspaceManager {
         tidb_log::debug(
             "set keyspace GC barrier succeeded",
             &[
-                Field::new("keyspaceID", Value::U64(u64::from(self.keyspace_id))),
-                Field::new("barrierID", Value::Str(barrier_id)),
-                Field::new("barrierTS", Value::U64(barrier_ts)),
-                Field::new("TTL", Value::Duration(ttl.as_nanos() as i64)),
+                Field::uint("keyspaceID", self.keyspace_id),
+                Field::string("barrierID", barrier_id),
+                Field::uint("barrierTS", barrier_ts),
+                Field::duration("TTL", ttl),
             ],
         );
         Ok(())
@@ -227,8 +227,8 @@ impl Manager for KeyspaceManager {
         tidb_log::debug(
             "deleted keyspace GC barrier",
             &[
-                Field::new("keyspaceID", Value::U64(u64::from(self.keyspace_id))),
-                Field::new("barrierID", Value::Str(sp.id.clone())),
+                Field::uint("keyspaceID", self.keyspace_id),
+                Field::string("barrierID", sp.id.clone()),
             ],
         );
         Ok(())
@@ -244,7 +244,7 @@ pub fn check_gc_safe_point(ctx: &Context, mgr: &dyn Manager, ts: u64) -> Result<
     let safe_point = match mgr.get_gc_safe_point(ctx) {
         Ok(sp) => sp,
         Err(err) => {
-            tidb_log::warn("fail to get GC safe point", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::warn("fail to get GC safe point", &[Field::string("error", err.to_string())]);
             return Ok(());
         }
     };
@@ -291,13 +291,13 @@ pub fn start_service_safe_point_keeper(
                         if let Err(err) = mgr.set_service_safe_point(&ctx, &sp) {
                             tidb_log::warn(
                                 "failed to update service safe point, backup may fail if gc triggered",
-                                &[Field::new("error", Value::Str(err.to_string()))],
+                                &[Field::string("error", err.to_string())],
                             );
                         }
                     }
                     recv(check_tick) -> _ => {
                         if let Err(err) = check_gc_safe_point(&ctx, mgr.as_ref(), sp.backup_ts) {
-                            let mut fields = vec![Field::new("error", Value::Str(err.to_string()))];
+                            let mut fields = vec![Field::string("error", err.to_string())];
                             fields.extend(sp.log_fields());
                             tidb_log::error("cannot pass gc safe point check, aborting", &fields);
                             return Some(err);

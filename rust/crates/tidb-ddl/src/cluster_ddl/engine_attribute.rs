@@ -39,7 +39,7 @@ pub(super) fn on_modify_table_engine_attribute(
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error)))?;
     let mut info = get_table_info_and_cancel_fault_job(txn, active.job.schema_id, active)?;
     let table_fields = [
-        Field::new("tableID", LogValue::I64(info.id)),
+        Field::int("tableID", info.id),
         Field::string("table", info.name.original()),
     ];
 
@@ -119,7 +119,7 @@ fn on_alter_table_storage_class_settings(
         .map_err(driver_refusal)?;
     tidb_logutil::bg_logger().info(
         "storage class: alter table settings",
-        &[Field::new("tableID", LogValue::I64(info.id)), storage_class::settings_field(&settings)],
+        &[Field::int("tableID", info.id), storage_class::settings_field(&settings)],
     );
     storage_class::build_storage_class_for_table(info, &settings);
     if let Some(partition) = &info.partition {

@@ -109,12 +109,9 @@ pub type Store = Option<Arc<dyn tidb_kv::region_map::RegionStore>>;
 ///
 /// `session.go` reaches through `sctx` for the operations below, and for the
 /// session variables.
-pub trait SessionContext: SessionVarsProvider + Send + Sync {
+pub trait SessionContext: SessionVarsProvider + tidb_infoschema::LatestInfoSchema + Send + Sync {
     /// Go `sessionctx.Context.GetStore`.
     fn get_store(&self) -> Store;
-
-    /// Go `sessionctx.Context.GetLatestInfoSchema`.
-    fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema>;
 
     /// Go `sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()`.
     fn get_txn_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema>;

@@ -11,7 +11,7 @@ use tidb_gocontext::Context;
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::sync::Mutex;
 use tidb_ingestor_engineapi::Range;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::Logger;
 use tidb_proto::{import_sstpb as sst, kvrpcpb};
 /// Go `dupeDetector.RecordIndexConflictError`: identical index key/value
@@ -103,7 +103,7 @@ pub(crate) fn collect_duplicate_rows_from_tikv(
 ) -> Result<()> {
     tidb_log::info(
         "collect duplicate rows from tikv",
-        &[Field::string("category", "detect-dupe"), Field::new("tasks", Value::I64(tasks.len() as i64))],
+        &[Field::string("category", "detect-dupe"), Field::int("tasks", tasks.len())],
     );
     let limit = cfg.worker_concurrency.get().max(1);
     let detection = RemoteDetection { client, cfg, min_commit_ts, region_pool: RegionPool::new(limit) };
@@ -119,12 +119,12 @@ pub(crate) fn collect_duplicate_rows_from_tikv(
                 let mut fields = vec![
                     logutil::key("startKey", &task.start_key),
                     logutil::key("endKey", &task.end_key),
-                    Field::new("tableID", Value::I64(task.table_id)),
+                    Field::int("tableID", task.table_id),
                 ];
                 if let Some(index) = &task.index_info {
                     let index = index.read();
                     fields.push(Field::string("indexName", index.name.original()));
-                    fields.push(Field::new("indexID", Value::I64(index.id)));
+                    fields.push(Field::int("indexID", index.id));
                 }
                 let logger = tidb_logutil::bg_logger().with_fields(&fields);
                 if let Err(error) = process_remote_dup_task(&ctx, &detection, &logger, task) {
@@ -155,7 +155,7 @@ fn process_remote_dup_task(
             &[
                 Field::string("category", "detect-dupe"),
                 short_error(error),
-                Field::new(name, Value::I64(remain as i64)),
+                Field::int(name, remain as i64),
             ],
         );
     };
@@ -243,7 +243,7 @@ fn process_remote_dup_task_once(
 
 fn log_region_result(logger: &Logger, range: &ScannedRegionRange, result: &std::result::Result<(), RegionFailure>) {
     let mut fields = vec![
-        Field::new("regionID", Value::U64(range.region.region.id)),
+        Field::uint("regionID", range.region.region.id),
         logutil::key("dupDetectStartKey", &range.key_range.start),
         logutil::key("dupDetectEndKey", &range.key_range.end),
         Field::string("category", "detect-dupe"),
@@ -525,10 +525,10 @@ fn new_err_found_index_conflict_records(
             tidb_log::warn(
                 "decode index key value / column value failed",
                 &[
-                    tidb_log::Field::new("index", tidb_log::Value::Str(index_name.clone())),
-                    tidb_log::Field::new("key", tidb_log::Value::Str(hex::encode(key))),
-                    tidb_log::Field::new("value", tidb_log::Value::Str(hex::encode(value))),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.into_mysql_error().to_string())),
+                    tidb_log::Field::string("index", index_name.clone()),
+                    tidb_log::Field::string("key", hex::encode(key)),
+                    tidb_log::Field::string("value", hex::encode(value)),
+                    tidb_log::Field::string("error", error.into_mysql_error().to_string()),
                 ],
             );
             return Error::Ingest(tidb_lightning_common::errors::ERR_FOUND_INDEX_CONFLICT_RECORDS.fast_gen_by_args(&[

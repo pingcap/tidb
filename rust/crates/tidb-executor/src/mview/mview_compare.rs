@@ -211,8 +211,8 @@ fn warn_output_cleanup(schema: &str, table: &str, error: &DriverError) {
     tidb_logutil::bg_logger().warn(
         "failed to cleanup compare materialized view output table",
         &[
-            tidb_log::Field::new("schema", tidb_log::Value::Str(schema.to_owned())),
-            tidb_log::Field::new("table", tidb_log::Value::Str(table.to_owned())),
+            tidb_log::Field::string("schema", schema),
+            tidb_log::Field::string("table", table),
             tidb_logutil::zap_error(super::mview_refresh::driver_message(error)),
         ],
     );

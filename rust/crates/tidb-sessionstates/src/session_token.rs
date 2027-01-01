@@ -243,13 +243,13 @@ impl SigningCert {
             return;
         }
         let paths = [
-            tidb_log::Field::new("cert path", tidb_log::Value::Str(self.cert_path.clone())),
-            tidb_log::Field::new("key path", tidb_log::Value::Str(self.key_path.clone())),
+            tidb_log::Field::string("cert path", self.cert_path.clone()),
+            tidb_log::Field::string("key path", self.key_path.clone()),
         ];
         match self.load_cert() {
             Err(error) => {
                 let mut fields = paths.to_vec();
-                fields.push(tidb_log::Field::new("error", tidb_log::Value::Str(error)));
+                fields.push(tidb_log::Field::string("error", error));
                 tidb_log::warn("loading signing cert failed", &fields);
             }
             Ok(()) => tidb_log::info("signing cert is loaded successfully", &paths),

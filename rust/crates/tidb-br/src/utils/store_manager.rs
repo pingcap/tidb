@@ -24,7 +24,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tonic::transport::Channel;
 
 use crate::errors::{self, Result, ERR_FAILED_TO_CONNECT};
@@ -112,7 +112,7 @@ impl StoreManager {
         tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/utils/hint-get-backup-client", |v| {
             tidb_log::info(
                 "failpoint hint-get-backup-client injected, process will notify the shell.",
-                &[Field::new("store", Value::U64(store_id))],
+                &[Field::uint("store", store_id)],
             );
             let file = v.string();
             if !file.is_empty() {
@@ -124,7 +124,7 @@ impl StoreManager {
         let addr = if store.peer_address.is_empty() { store.address.clone() } else { store.peer_address.clone() };
         tidb_log::info(
             "StoreManager: dialing to store.",
-            &[Field::new("address", Value::Str(addr.clone())), Field::new("store-id", Value::U64(store_id))],
+            &[Field::string("address", addr.clone()), Field::uint("store-id", store_id)],
         );
         let wrap = |err: String| -> errors::Error {
             Arc::new(
@@ -206,7 +206,7 @@ impl StoreManager {
                 Err(err) => {
                     tidb_log::warn(
                         "failed to reset grpc connection, retry it",
-                        &[Field::new("retry time", Value::U64(retry)), Field::new("error", Value::Str(err.to_string()))],
+                        &[Field::uint("retry time", retry), Field::string("error", err.to_string())],
                     );
                     tidb_goruntime::proc::sleep(Duration::from_secs(retry + 3));
                     last = Some(err);

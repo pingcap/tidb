@@ -21,7 +21,7 @@ use tidb_jemalloc as _;
 use std::time::{Duration, SystemTime};
 
 use tidb_goruntime::chan::tick;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 const MONITOR_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -42,7 +42,7 @@ where
         if now() < last {
             tidb_logutil::bg_logger().error(
                 "system time jump backward",
-                &[Field::new("last", Value::I64(unix_nanos(last)))],
+                &[Field::int("last", unix_nanos(last))],
             );
             systime_err_handler();
         }

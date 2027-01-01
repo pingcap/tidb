@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use sha2::Digest as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::{ActionType, Job};
 use tidb_proto::backup::BackupMeta;
 use tidb_vardef::tidb_vars::PD_ENABLE_FOLLOWER_HANDLE_REGION;
@@ -239,13 +239,13 @@ impl RestoreConfig {
         tidb_log::info(
             "hash of restore config",
             &[
-                Field::new("hash", Value::Str(hex::encode(hash))),
-                Field::new(
+                Field::string("hash", hex::encode(hash)),
+                Field::string(
                     "config",
-                    Value::Str(self.immutable_json(
+                    self.immutable_json(
                         cmd_name,
                         &tidb_objstore::redact_url(&self.config.storage),
-                    )),
+                    ),
                 ),
             ],
         );
@@ -356,7 +356,7 @@ pub fn is_stream_restore(cmd_name: &str) -> bool {
 }
 
 fn log_err(msg: &str, err: &errors::Error) {
-    tidb_log::warn(msg, &[Field::new("error", Value::Str(err.to_string()))]);
+    tidb_log::warn(msg, &[Field::string("error", err.to_string())]);
 }
 
 /// Go `ReadBackupMeta` (and `SnapshotStorageRef.LoadBackupMeta` for the
@@ -434,7 +434,7 @@ pub fn check_new_collation_enable(
     let enabled = new_collation_enable == "True";
     tidb_log::info(
         &format!("set {}", crate::utils::misc::TIDB_NEW_COLLATION_ENABLED),
-        &[Field::new("new_collation_enabled", Value::Bool(enabled))],
+        &[Field::bool("new_collation_enabled", enabled)],
     );
     let name = crate::utils::misc::TIDB_NEW_COLLATION_ENABLED;
     if backup_new_collation_enable.is_empty() {
@@ -614,8 +614,8 @@ fn register_restore_if_needed(
         tidb_log::info(
             "restore task already registered, skipping re-registration",
             &[
-                Field::new("restoreID", Value::U64(cfg.restore_id)),
-                Field::new("cmdName", Value::Str(cmd_name.into())),
+                Field::uint("restoreID", cfg.restore_id),
+                Field::string("cmdName", cmd_name),
             ],
         );
         return Ok(());
@@ -649,9 +649,9 @@ fn register_restore_if_needed(
         tidb_log::info(
             "registry resolved a different RestoreTS, updating config",
             &[
-                Field::new("original_restored_ts", Value::U64(cfg.restore_ts)),
-                Field::new("resolved_restored_ts", Value::U64(resolved)),
-                Field::new("restore_id", Value::U64(restore_id)),
+                Field::uint("original_restored_ts", cfg.restore_ts),
+                Field::uint("resolved_restored_ts", resolved),
+                Field::uint("restore_id", restore_id),
             ],
         );
         cfg.restore_ts = resolved;
@@ -659,8 +659,8 @@ fn register_restore_if_needed(
     tidb_log::info(
         "registered restore task",
         &[
-            Field::new("restoreID", Value::U64(restore_id)),
-            Field::new("cmdName", Value::Str(cmd_name.into())),
+            Field::uint("restoreID", restore_id),
+            Field::string("cmdName", cmd_name),
         ],
     );
     registry.start_heartbeat_manager(ctx, restore_id);
@@ -712,8 +712,8 @@ fn check_prealloc_id_reusable(
     tidb_log::info(
         "checkpoint metadata exists",
         &[
-            Field::new("hash", Value::Str(hex::encode(hash))),
-            Field::new("checkpoint hash", Value::Str(hex::encode(&meta.hash))),
+            Field::string("hash", hex::encode(hash)),
+            Field::string("checkpoint hash", hex::encode(&meta.hash)),
         ],
     );
     if meta.hash != hash {
@@ -798,9 +798,9 @@ pub fn estimate_tikv_usage(archive_size: u64, replica_cnt: u64, store_cnt: u64) 
     tidb_log::info(
         "estimate tikv usage",
         &[
-            Field::new("total size", Value::U64(archive_size)),
-            Field::new("replicaCnt", Value::U64(replica_cnt)),
-            Field::new("store count", Value::U64(store_cnt)),
+            Field::uint("total size", archive_size),
+            Field::uint("replicaCnt", replica_cnt),
+            Field::uint("store count", store_cnt),
         ],
     );
     archive_size * replica_cnt / store_cnt
@@ -826,8 +826,8 @@ pub fn estimate_tiflash_usage(tables: &[metautil::Table], store_cnt: u64) -> u64
     tidb_log::info(
         "estimate tiflash usage",
         &[
-            Field::new("total size", Value::U64(total)),
-            Field::new("store count", Value::U64(store_cnt)),
+            Field::uint("total size", total),
+            Field::uint("store count", store_cnt),
         ],
     );
     total / store_cnt
@@ -896,8 +896,8 @@ fn check_disk_space(
     tidb_log::info(
         "preserved disk space",
         &[
-            Field::new("tikv", Value::U64(tikv_usage)),
-            Field::new("tiflash", Value::U64(tiflash_usage)),
+            Field::uint("tikv", tikv_usage),
+            Field::uint("tiflash", tiflash_usage),
         ],
     );
     crate::utils::retry::with_retry(
@@ -1076,10 +1076,10 @@ pub fn pre_check_table_tiflash_replica(
             tidb_log::warn(
                 "table does not satisfy tiflash replica requirements, set tiflash replcia to unavailable",
                 &[
-                    Field::new("db", Value::Str(db)),
-                    Field::new("table", Value::Str(name)),
-                    Field::new("expect tiflash replica", Value::U64(count)),
-                    Field::new("actual tiflash store", Value::U64(tiflash_count)),
+                    Field::string("db", db),
+                    Field::string("table", name),
+                    Field::uint("expect tiflash replica", count),
+                    Field::uint("actual tiflash store", tiflash_count),
                 ],
             );
             info.tiflash_replica = None;
@@ -1097,8 +1097,8 @@ fn cluster_index_mismatch(
     tidb_log::error(
         "Clustered index option mismatch",
         &[
-            Field::new("schemaName", Value::Str(schema.into())),
-            Field::new("tableName", Value::Str(table.into())),
+            Field::string("schemaName", schema),
+            Field::string("tableName", table),
         ],
     );
     errors::annotatef(
@@ -1452,31 +1452,31 @@ fn run_restore_with_mgr(
             let persisted = has_checkpoint_persisted(c, cfg).unwrap_or_else(|e| {
                 tidb_log::error(
                     "failed to check if checkpoint is persisted",
-                    &[Field::new("error", Value::Str(e.to_string()))],
+                    &[Field::string("error", e.to_string())],
                 );
                 false
             });
-            let id = Field::new("restoreId", Value::U64(cfg.restore_id));
+            let id = Field::uint("restoreId", cfg.restore_id);
             if persisted {
                 tidb_log::info(
                     "pausing restore task from registry",
-                    &[id.clone(), Field::new("error", Value::Str(err.to_string()))],
+                    &[id.clone(), Field::string("error", err.to_string())],
                 );
                 if let Err(e) = registry.pause_task(c, cfg.restore_id) {
                     tidb_log::error(
                         "failed to pause restore task from registry",
-                        &[id, Field::new("error", Value::Str(e.to_string()))],
+                        &[id, Field::string("error", e.to_string())],
                     );
                 }
             } else {
                 tidb_log::info(
                     "unregistering restore task from registry",
-                    &[id.clone(), Field::new("error", Value::Str(err.to_string()))],
+                    &[id.clone(), Field::string("error", err.to_string())],
                 );
                 if let Err(e) = registry.unregister(c, cfg.restore_id) {
                     tidb_log::error(
                         "failed to unregister restore task from registry",
-                        &[id, Field::new("error", Value::Str(e.to_string()))],
+                        &[id, Field::string("error", e.to_string())],
                     );
                 }
             }
@@ -1489,8 +1489,8 @@ fn run_restore_with_mgr(
             tidb_log::warn(
                 "failed to unregister restore task from registry",
                 &[
-                    Field::new("restoreId", Value::U64(cfg.restore_id)),
-                    Field::new("error", Value::Str(e.to_string())),
+                    Field::uint("restoreId", cfg.restore_id),
+                    Field::string("error", e.to_string()),
                 ],
             );
         }
@@ -1671,17 +1671,14 @@ pub fn run_snapshot_restore(
             (None, _) => {
                 fallback(
                     "The cluster version from backupmeta is invalid",
-                    &[Field::new(
-                        "backupmeta cluster version",
-                        Value::Str(backup_meta.cluster_version.clone()),
-                    )],
+                    &[Field::string("backupmeta cluster version", backup_meta.cluster_version.clone())],
                 );
                 (load_stats_physical, load_sys_table_physical) = (false, false);
             }
             (_, Err(err)) => {
                 fallback(
                     "Failed to get the downstream cluster version",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 (load_stats_physical, load_sys_table_physical) = (false, false);
             }
@@ -1689,10 +1686,7 @@ pub fn run_snapshot_restore(
                 None => {
                     fallback(
                         "The downstream cluster version is invalid",
-                        &[Field::new(
-                            "downstream cluster version",
-                            Value::Str(down.clone()),
-                        )],
+                        &[Field::string("downstream cluster version", down.clone())],
                     );
                     (load_stats_physical, load_sys_table_physical) = (false, false);
                 }
@@ -1703,8 +1697,8 @@ pub fn run_snapshot_restore(
                     tidb_log::warn(
                         "Cannot set --fast-load-sys-tables when the cluster version of snapshot backup is different from that of the downstream cluster. Fallback to logically load system tables.",
                         &[
-                            Field::new("upstream version", Value::Str(format!("{}.{}", up.major, up.minor))),
-                            Field::new("downstream version", Value::Str(format!("{}.{}", down.major, down.minor))),
+                            Field::string("upstream version", format!("{}.{}", up.major, up.minor)),
+                            Field::string("downstream version", format!("{}.{}", down.major, down.minor)),
                         ],
                     );
                     load_sys_table_physical = false;
@@ -1720,10 +1714,7 @@ pub fn run_snapshot_restore(
     if cfg.config.check_requirements {
         tidb_log::info(
             "Checking incompatible TiCDC changefeeds before restoring.",
-            &[Field::new(
-                "restore-ts",
-                Value::U64(backup_meta.end_version),
-            )],
+            &[Field::uint("restore-ts", backup_meta.end_version)],
         );
         if let Some(etcd) = dom.etcd_client() {
             check_incompatible_changefeed(backup_meta.end_version, etcd.as_ref())?;
@@ -1826,8 +1817,8 @@ pub fn run_snapshot_restore(
     tidb_log::info(
         "checkpoint status in restore",
         &[
-            Field::new("enabled", Value::Bool(cfg.use_checkpoint)),
-            Field::new("exists", Value::Bool(cp_enabled_and_exists)),
+            Field::bool("enabled", cfg.use_checkpoint),
+            Field::bool("exists", cp_enabled_and_exists),
         ],
     );
     let client = cleanup.client.as_mut().expect("set above");
@@ -1837,8 +1828,8 @@ pub fn run_snapshot_restore(
     tidb_log::info(
         "found items to restore after filtering",
         &[
-            Field::new("tables", Value::U64(table_map.len() as u64)),
-            Field::new("db", Value::U64(db_map.len() as u64)),
+            Field::uint("tables", table_map.len()),
+            Field::uint("db", db_map.len()),
         ],
     );
     let mut tables: Vec<metautil::Table> = table_map.into_values().collect();
@@ -1852,8 +1843,8 @@ pub fn run_snapshot_restore(
         tidb_log::info(
             "checking ongoing conflicting restore task using restore registry",
             &[
-                Field::new("tables_count", Value::U64(tables.len() as u64)),
-                Field::new("current_restore_id", Value::U64(cfg.restore_id)),
+                Field::uint("tables_count", tables.len()),
+                Field::uint("current_restore_id", cfg.restore_id),
             ],
         );
         registry.check_tables_with_registered_tasks(ctx, cfg.restore_id, &dbs, &tables)?;
@@ -1987,11 +1978,8 @@ pub fn run_snapshot_restore(
         tidb_log::info(
             "try to reuse restore start timestamp for blocklist",
             &[
-                Field::new(
-                    "new restore start ts",
-                    Value::U64(init.new_restore_start_ts),
-                ),
-                Field::new("old restore start ts", Value::U64(cfg.restore_start_ts)),
+                Field::uint("new restore start ts", init.new_restore_start_ts),
+                Field::uint("old restore start ts", cfg.restore_start_ts),
             ],
         );
         cfg.restore_start_ts = init.new_restore_start_ts;
@@ -2081,7 +2069,7 @@ pub fn run_snapshot_restore(
         {
             tidb_log::warn(
                 "failed to create file",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
         } else {
             while std::path::Path::new(&file).exists() {
@@ -2130,7 +2118,7 @@ pub fn run_snapshot_restore(
             .inspect_err(|err| {
                 tidb_log::error(
                     "reset pd TS failed",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
             })?;
     }
@@ -2175,8 +2163,8 @@ pub fn run_snapshot_restore(
     tidb_log::info(
         "restoring system schemas",
         &[
-            Field::new("withSys", Value::Bool(cfg.with_sys_table)),
-            Field::new("filter", Value::Str(format!("{:?}", cfg.config.filter_str))),
+            Field::bool("withSys", cfg.with_sys_table),
+            Field::string("filter", format!("{:?}", cfg.config.filter_str)),
         ],
     );
     client.restore_system_schemas(

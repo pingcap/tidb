@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 use tidb_mysql::consts::{ClientInteractive, ComSleep, ServerStatusInTrans};
 
@@ -81,11 +81,11 @@ impl LoadKeyspaceController {
         bg_logger().info(
             "connection idle for too long",
             &[
-                Field::new("max-idle-seconds", Value::I64(max_idle_secs)),
-                Field::new("connection-count", Value::I64(conn_count as i64)),
-                Field::new("process-count", Value::I64(i64::from(process_count))),
-                Field::new("inTrans-count", Value::I64(i64::from(in_trans_count))),
-                Field::new("client-interactive-count", Value::I64(client_interactive_count as i64)),
+                Field::int("max-idle-seconds", max_idle_secs),
+                Field::int("connection-count", conn_count as i64),
+                Field::int("process-count", process_count),
+                Field::int("inTrans-count", in_trans_count),
+                Field::int("client-interactive-count", client_interactive_count as i64),
             ],
         );
         let idle = (conn_count == 0 || process_count == 0) && in_trans_count == 0;

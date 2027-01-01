@@ -22,7 +22,7 @@ use tidb_ddl::StartMode;
 
 use crate::bootstrap::{
     get_bootstrap_version, internal_sql_timeout, update_bootstrap_ver, UpgradeResult,
-    UpgradeSession,
+    BootstrapSession,
 };
 use tidb_kv::kv_storage::Storage;
 use crate::upgrade_def::{
@@ -149,7 +149,7 @@ pub fn init_mdl_for_bootstrap(
 
 /// Go `upgradeWithMDLMigration`: the upgrade work with the legacy MDL
 /// migration selected before the temporary upgrade domain started.
-pub fn upgrade_with_mdl_migration(s: &mut dyn UpgradeSession, migration: LegacyMdlMigration) -> UpgradeResult {
+pub fn upgrade_with_mdl_migration(s: &mut BootstrapSession<'_>, migration: LegacyMdlMigration) -> UpgradeResult {
     // Do upgrade works then update bootstrap version.
     let ver = get_bootstrap_version(s)?;
     if ver >= CURRENT_BOOTSTRAP_VERSION {
@@ -171,9 +171,9 @@ pub fn upgrade_with_mdl_migration(s: &mut dyn UpgradeSession, migration: LegacyM
             tidb_logutil::bg_logger().info(
                 "upgrade to bootstrap version.",
                 &[
-                    tidb_log::Field::new("old-start-version", tidb_log::Value::I64(ver)),
-                    tidb_log::Field::new("in-progress-version", tidb_log::Value::I64(ver_fn.version)),
-                    tidb_log::Field::new("target-version", tidb_log::Value::I64(CURRENT_BOOTSTRAP_VERSION)),
+                    tidb_log::Field::int("old-start-version", ver),
+                    tidb_log::Field::int("in-progress-version", ver_fn.version),
+                    tidb_log::Field::int("target-version", CURRENT_BOOTSTRAP_VERSION),
                 ],
             );
         }
@@ -189,10 +189,7 @@ pub fn upgrade_with_mdl_migration(s: &mut dyn UpgradeSession, migration: LegacyM
             "update bootstrap ver failed",
             &[
                 tidb_logutil::zap_error(error.error_string()),
-                tidb_log::Field::new(
-                    "sleeping time",
-                    tidb_log::Value::Duration(sleep_time.as_nanos() as i64),
-                ),
+                tidb_log::Field::duration("sleeping time", sleep_time),
             ],
         );
         tidb_goruntime::proc::sleep(sleep_time);
@@ -211,7 +208,7 @@ pub fn upgrade_with_mdl_migration(s: &mut dyn UpgradeSession, migration: LegacyM
 }
 
 /// Go `printClusterState`.
-fn print_cluster_state(s: &mut dyn UpgradeSession, ver: i64) {
+fn print_cluster_state(s: &mut BootstrapSession<'_>, ver: i64) {
     // After SupportUpgradeHTTPOpVer version, the upgrade by paused user DDL can be notified through the HTTP API.
     // We check the global state see if we are upgrading by paused the user DDL.
     if ver >= SUPPORT_UPGRADE_HTTP_OP_VER {
@@ -221,7 +218,7 @@ fn print_cluster_state(s: &mut dyn UpgradeSession, ver: i64) {
 
 /// Go `isUpgradingClusterStateWithRetry`.
 fn is_upgrading_cluster_state_with_retry(
-    s: &dyn UpgradeSession,
+    s: &BootstrapSession<'_>,
     old_ver: i64,
     new_ver: i64,
     timeout: Duration,
@@ -229,11 +226,11 @@ fn is_upgrading_cluster_state_with_retry(
     let now = Instant::now();
     let interval = Duration::from_millis(200);
     let logger = tidb_logutil::bg_logger();
-    let category = || tidb_log::Field::new("category", tidb_log::Value::Str("upgrading".to_owned()));
+    let category = || tidb_log::Field::string("category", "upgrading");
     let versions = || {
         [
-            tidb_log::Field::new("old version", tidb_log::Value::I64(old_ver)),
-            tidb_log::Field::new("latest version", tidb_log::Value::I64(new_ver)),
+            tidb_log::Field::int("old version", old_ver),
+            tidb_log::Field::int("latest version", new_ver),
         ]
     };
     for i in 0.. {
@@ -246,7 +243,7 @@ fn is_upgrading_cluster_state_with_retry(
                         category(),
                         old,
                         latest,
-                        tidb_log::Field::new("is upgrading state", tidb_log::Value::Bool(is_upgrading)),
+                        tidb_log::Field::bool("is upgrading state", is_upgrading),
                     ],
                 );
                 return;

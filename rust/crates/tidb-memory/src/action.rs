@@ -146,6 +146,11 @@ impl BaseOomAction {
     }
 }
 
+/// Go `LogOnExceed.SetLogHook`'s and `PanicOnExceed.SetLogHook`'s hook: the
+/// domain's `ExpensiveQueryHandle().LogOnQueryExceedMemQuota`, called with the
+/// connection ID instead of the action's own log line.
+pub type LogHook = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Logs a warning only once when memory usage exceeds the quota (Go
 /// `LogOnExceed`).
 #[derive(Default)]
@@ -153,28 +158,17 @@ pub struct LogOnExceed {
     base: BaseOomAction,
     /// The connection ID passed to the log hook.
     pub conn_id: u64,
-    state: Mutex<LogState>,
-}
-
-#[derive(Default)]
-struct LogState {
-    acted: bool,
-    log_hook: Option<Box<dyn Fn(u64) + Send + Sync>>,
-}
-
-impl LogOnExceed {
-    /// Sets the log hook.
-    pub fn set_log_hook(&self, hook: Box<dyn Fn(u64) + Send + Sync>) {
-        lock_unpoison(&self.state).log_hook = Some(hook);
-    }
+    /// Go `SetLogHook`.
+    pub log_hook: Option<LogHook>,
+    mutex: Mutex<()>,
+    acted: AtomicBool,
 }
 
 impl ActionOnExceed for LogOnExceed {
     fn action(&self, t: &Arc<Tracker>) {
-        let mut state = lock_unpoison(&self.state);
-        if !state.acted {
-            state.acted = true;
-            match &state.log_hook {
+        let _guard = lock_unpoison(&self.mutex);
+        if !self.acted.swap(true, SeqCst) {
+            match &self.log_hook {
                 None => tidb_logutil::bg_logger().warn(
                     "memory exceeds quota",
                     &[tidb_logutil::zap_error(mem_exceed_error(t))],
@@ -201,55 +195,58 @@ impl ActionOnExceed for LogOnExceed {
     }
 }
 
-/// Panics (with the kill error) when memory usage exceeds the quota (Go
-/// `PanicOnExceed`).
+/// Kills the statement when memory usage exceeds the quota (Go
+/// `PanicOnExceed`). Go panics with the kill error, which the executor's
+/// recover turns back into the statement's error; here [`Tracker::consume`]
+/// returns it.
 pub struct PanicOnExceed {
     base: BaseOomAction,
     /// The query killer receiving `QueryMemoryExceeded`.
     pub killer: Arc<SqlKiller>,
     /// The connection ID passed to the log hook.
     pub conn_id: u64,
-    state: Mutex<LogState>,
+    /// Go `SetLogHook`.
+    pub log_hook: Option<LogHook>,
+    mutex: Mutex<()>,
+    acted: AtomicBool,
 }
 
 impl PanicOnExceed {
     /// Creates the action around a killer.
-    pub fn new(killer: Arc<SqlKiller>) -> Self {
+    pub fn new(killer: Arc<SqlKiller>, conn_id: u64, log_hook: Option<LogHook>) -> Self {
         PanicOnExceed {
             base: BaseOomAction::default(),
             killer,
-            conn_id: 0,
-            state: Mutex::new(LogState::default()),
+            conn_id,
+            log_hook,
+            mutex: Mutex::new(()),
+            acted: AtomicBool::new(false),
         }
     }
 
-    /// Sets the log hook.
-    pub fn set_log_hook(&self, hook: Box<dyn Fn(u64) + Send + Sync>) {
-        lock_unpoison(&self.state).log_hook = Some(hook);
+    /// Whether a quota was exceeded.
+    pub fn acted(&self) -> bool {
+        self.acted.load(SeqCst)
     }
 }
 
 impl ActionOnExceed for PanicOnExceed {
     fn action(&self, t: &Arc<Tracker>) {
-        let mut state = lock_unpoison(&self.state);
-        if !state.acted {
-            match &state.log_hook {
+        let _guard = lock_unpoison(&self.mutex);
+        if !self.acted() {
+            match &self.log_hook {
                 None => tidb_logutil::bg_logger().warn(
                     "memory exceeds quota",
                     &[
-                        tidb_log::Field::new("conn", tidb_log::Value::U64(t.session_id())),
+                        tidb_log::Field::uint("conn", t.session_id()),
                         tidb_logutil::zap_error(mem_exceed_error(t)),
                     ],
                 ),
                 Some(hook) => hook(self.conn_id),
             }
         }
-        state.acted = true;
-        self.killer
-            .send_kill_signal(KillSignal::QueryMemoryExceeded);
-        if let Some(err) = self.killer.handle_signal() {
-            std::panic::panic_any(err.to_string());
-        }
+        self.acted.store(true, SeqCst);
+        self.killer.send_kill_signal(KillSignal::QueryMemoryExceeded);
     }
 
     fn set_fallback(&self, a: Option<ArcAction>) {
@@ -320,8 +317,8 @@ mod tests {
     /// before invoking the hook and releases its mutex during panic unwind.
     #[test]
     fn log_action_remains_usable_after_hook_panic() {
-        let action = LogOnExceed::default();
-        action.set_log_hook(Box::new(|_| panic!("injected log hook panic")));
+        let mut action = LogOnExceed::default();
+        action.log_hook = Some(Arc::new(|_| panic!("injected log hook panic")));
         let tracker = Tracker::new(1, 1);
 
         assert!(catch_unwind(AssertUnwindSafe(|| action.action(&tracker))).is_err());
@@ -334,20 +331,22 @@ mod tests {
     #[test]
     fn panic_action_retries_after_hook_panic() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let action = PanicOnExceed::new(Arc::new(SqlKiller::default()));
         let hook_calls = Arc::clone(&calls);
-        action.set_log_hook(Box::new(move |_| {
+        let hook = Arc::new(move |_| {
             if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("injected log hook panic");
             }
-        }));
+        });
+        let action = PanicOnExceed::new(Arc::new(SqlKiller::default()), 1, Some(hook));
         let tracker = Tracker::new(1, 1);
 
         assert!(catch_unwind(AssertUnwindSafe(|| action.action(&tracker))).is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(catch_unwind(AssertUnwindSafe(|| action.action(&tracker))).is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(catch_unwind(AssertUnwindSafe(|| action.action(&tracker))).is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!action.acted());
+        for _ in 0..2 {
+            action.action(&tracker);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(action.killer.get_kill_signal(), KillSignal::QueryMemoryExceeded);
+        }
     }
 }

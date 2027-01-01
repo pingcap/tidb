@@ -789,22 +789,6 @@ impl fmt::Display for AllocatorRuntimeStats {
     }
 }
 
-/// Table-bound single-point authority. The process owns discovery and transport.
-pub trait AutoIdService: fmt::Debug + Send + Sync {
-    /// Go Alloc, including n=0 for the authoritative next-ID query.
-    fn alloc(
-        &self,
-        call: &AutoIdCall,
-        n: u64,
-        increment: u64,
-        offset: u64,
-    ) -> Result<(u64, u64), AutoIdStoreError>;
-    /// Go Rebase/ForceRebase; the service never reserves a local window.
-    fn rebase(&self, call: &AutoIdCall, base: u64, force: bool) -> Result<(), AutoIdStoreError>;
-    /// Last completed service allocation or rebase.
-    fn base(&self) -> u64;
-}
-
 /// Go `inMemoryAllocator` (`pkg/meta/autoid/memid.go`), a temporary table's
 /// allocator. It lives with the table's rows: in the session for a local
 /// temporary table, in the transaction for a global one. It reserves no
@@ -867,7 +851,7 @@ impl InMemoryAutoId {
 #[derive(Clone, Debug)]
 enum AllocatorBackend {
     Cached(CachedAutoIdAllocator),
-    Service(Arc<dyn AutoIdService>),
+    Service(Arc<crate::cluster_auto_id::SinglePointAlloc<dyn crate::service_rpc::AutoIdServiceRpc>>),
     InMemory(Arc<InMemoryAutoId>),
 }
 
@@ -895,7 +879,7 @@ impl AutoIdAllocator {
         }
     }
     /// An allocator over the autoid service (Go `AutoIDAllocService`).
-    pub fn service(service: Arc<dyn AutoIdService>) -> Self {
+    pub fn service(service: Arc<crate::cluster_auto_id::SinglePointAlloc<dyn crate::service_rpc::AutoIdServiceRpc>>) -> Self {
         Self {
             backend: AllocatorBackend::Service(service),
             unsigned: false,
@@ -974,8 +958,9 @@ impl AutoIdAllocator {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.alloc_batch(call.allocator_stats(), n, increment, offset),
             AllocatorBackend::Service(s) => s
-                .alloc(call, n, increment, offset)
-                .map_err(AutoIdError::Store),
+                .alloc(call, n, increment as i64, offset as i64)
+                .map(|(min, max)| (min as u64, max as u64))
+                .map_err(|error| AutoIdError::Store(error.into())),
             AllocatorBackend::InMemory(m) => m.alloc(n, increment, offset, self.unsigned),
         }
     }
@@ -983,7 +968,7 @@ impl AutoIdAllocator {
     pub fn next(&self) -> u64 {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.next(),
-            AllocatorBackend::Service(s) => s.base().wrapping_add(1),
+            AllocatorBackend::Service(s) => (s.last_allocated() as u64).wrapping_add(1),
             AllocatorBackend::InMemory(m) => m.next(),
         }
     }
@@ -991,7 +976,7 @@ impl AutoIdAllocator {
     pub fn allocated_next(&self) -> u64 {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.allocated_next(),
-            AllocatorBackend::Service(s) => s.base().wrapping_add(1),
+            AllocatorBackend::Service(s) => (s.last_allocated() as u64).wrapping_add(1),
             AllocatorBackend::InMemory(m) => m.next(),
         }
     }
@@ -1018,7 +1003,8 @@ impl AutoIdAllocator {
             AllocatorBackend::Cached(c) => c.next_global(),
             AllocatorBackend::Service(s) => s
                 .alloc(&AutoIdCall::background(), 0, 1, 1)
-                .map(|(_, max)| max.wrapping_add(1)),
+                .map(|(_, max)| (max as u64).wrapping_add(1))
+                .map_err(Into::into),
             AllocatorBackend::InMemory(m) => Ok(m.next()),
         }
     }
@@ -1034,7 +1020,7 @@ impl AutoIdAllocator {
     ) -> Result<(), AutoIdStoreError> {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.rebase_allocating(call.allocator_stats(), value),
-            AllocatorBackend::Service(s) => s.rebase(call, value, false),
+            AllocatorBackend::Service(s) => Ok(s.rebase(call, value as i64, false)?),
             AllocatorBackend::InMemory(m) => {
                 m.rebase(value, self.unsigned);
                 Ok(())
@@ -1045,11 +1031,11 @@ impl AutoIdAllocator {
     pub fn rebase(&self, value: u64) -> Result<(), AutoIdStoreError> {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.rebase(value),
-            AllocatorBackend::Service(s) => s.rebase(
+            AllocatorBackend::Service(s) => Ok(s.rebase(
                 &AutoIdCall::with_timeout(Duration::from_secs(30)),
-                value,
+                value as i64,
                 false,
-            ),
+            )?),
             AllocatorBackend::InMemory(m) => {
                 m.rebase(value, self.unsigned);
                 Ok(())
@@ -1071,7 +1057,7 @@ impl AutoIdAllocator {
         match &self.backend {
             AllocatorBackend::Cached(c) => c.reset(),
             AllocatorBackend::Service(s) => {
-                s.rebase(&AutoIdCall::with_timeout(Duration::from_secs(30)), 0, true)
+                Ok(s.rebase(&AutoIdCall::with_timeout(Duration::from_secs(30)), 0, true)?)
             }
             AllocatorBackend::InMemory(m) => {
                 m.force_rebase(0);

@@ -28,7 +28,7 @@ use std::sync::{Arc, Weak};
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 use tidb_mvservice::{
     MVService, ServerInfo,
@@ -159,7 +159,7 @@ impl Domain {
                         if let Err(err) = put_etcd.put(MVS_DDL_NOTIFY_KEY.as_bytes(), b"") {
                             bg_logger().warn(
                                 "notify mvservice metadata change failed",
-                                &[Field::new("error", Value::Str(err.to_string()))],
+                                &[Field::string("error", err.to_string())],
                             );
                         }
                     }
@@ -178,7 +178,7 @@ impl Domain {
                 }
                 Err(err) => bg_logger().warn(
                     "watch MVS metadata change loop watch channel closed",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 ),
             }
         }
@@ -208,8 +208,8 @@ fn spawn_mv_service_loop(
                 bg_logger().error(
                     "panic in MVService domain loop",
                     &[
-                        Field::new("loop", Value::Str(name.to_owned())),
-                        Field::new("panic", Value::Str(tidb_logutil::panic_text(panic.as_ref()))),
+                        Field::string("loop", name),
+                        Field::string("panic", tidb_logutil::panic_text(panic.as_ref())),
                         tidb_logutil::zap_stack(),
                     ],
                 );

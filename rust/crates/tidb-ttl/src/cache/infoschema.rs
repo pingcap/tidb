@@ -94,7 +94,7 @@ impl InfoSchemaCache {
                     let info = tbl_info.read();
                     tidb_logutil::bg_logger().with_fields(&[
                         tidb_log::Field::string("schema", db_name.lowercase()),
-                        tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
+                        tidb_log::Field::int("tableID", info.id),
                         tidb_log::Field::string("tableName", info.name.lowercase()),
                     ])
                 };
@@ -126,7 +126,7 @@ impl InfoSchemaCache {
                         Err(err) => logger.warn(
                             "fail to build info schema cache",
                             &[
-                                tidb_log::Field::new("partitionID", tidb_log::Value::I64(id)),
+                                tidb_log::Field::int("partitionID", id),
                                 tidb_log::Field::string("partition", par.name.lowercase()),
                                 tidb_logutil::zap_error(&err.to_string()),
                             ],

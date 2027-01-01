@@ -47,13 +47,13 @@ impl<'a> InnerTxnAttempts<'a> {
 
     /// The attempt at `start_ts` failed with `error` and another one follows.
     fn retried(&self, start_ts: u64, error: &dyn std::fmt::Display) {
-        use tidb_log::{Field, Value};
+        use tidb_log::Field;
         tidb_logutil::bg_logger().warn(
             "RunInNewTxn",
             &[
-                Field::new("retry txn", Value::U64(start_ts)),
-                Field::new("original txn", Value::U64(self.original_start_ts.unwrap_or_default())),
-                Field::new("error", Value::Str(error.to_string())),
+                Field::uint("retry txn", start_ts),
+                Field::uint("original txn", self.original_start_ts.unwrap_or_default()),
+                Field::string("error", error.to_string()),
             ],
         );
     }
@@ -91,7 +91,7 @@ pub fn run_in_new_txn(
         let mut txn = begun.inspect_err(|error| {
             tidb_logutil::bg_logger().error(
                 "RunInNewTxn",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::string("error", error.to_string())],
             );
         })?;
         set_request_source_for_inner_txn(ctx, &mut *txn);

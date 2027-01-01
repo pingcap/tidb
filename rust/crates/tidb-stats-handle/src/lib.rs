@@ -23,6 +23,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+use tidb_stats_handle_cache::Cache;
 use tidb_stats_handle_syncload::sync_load::{StatisticsItemLoader, StatisticsLoadWorkers};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,24 +35,21 @@ type LatestVersions =
 
 pub mod bootstrap;
 pub mod catalog_statistics;
-/// The statistics sources a handle reads.
-pub mod source;
+mod handle;
 pub mod stmt_ctx;
 pub mod table_size_stats;
 
-pub use source::{StatisticsSource, StatisticsView};
+pub use handle::Handle;
 
-
-/// Go `handle.Handle`: a session's view of the node's statistics and their
-/// loading.
+/// A session's view of the node's statistics and their loading.
 #[derive(Default)]
 pub struct StatsHandle {
-    /// Go `Handle`'s statistics view over the domain's canonical cache, when
-    /// a cluster node installed one; it answers instead of `values`.
+    /// The node's statistics cache (Go `Handle.Cache()`), when a node
+    /// installed one; it answers instead of `values`.
     /// Read by every statement that plans with statistics; set once. A
     /// reader locks its thread's shard, not a count every core shares.
-    pub view: tidb_goruntime::sync::ShardedRwLock<Option<Arc<StatisticsView>>>,
-    /// The tables' statistics when no view is installed.
+    pub cache: tidb_goruntime::sync::ShardedRwLock<Option<Arc<Cache>>>,
+    /// The tables' statistics when no cache is installed.
     pub values: tidb_goruntime::sync::RwLock<HashMap<i64, Arc<tidb_stats::Table>>>,
     /// Go `statsSyncLoad`.
     pub sync_load: tidb_goruntime::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
@@ -86,9 +84,6 @@ impl std::fmt::Debug for StatsHandle {
             .finish()
     }
 }
-
-
-
 
 impl StatsHandle {
     /// Publishes one table's loaded statistics, which the access-path choice
@@ -139,12 +134,12 @@ impl StatsHandle {
             .clone()
     }
 
-    /// Uses the domain cache for cluster planning, independent of schema refresh.
-    pub fn set_statistics_view(&self, view: Arc<StatisticsView>) {
+    /// Plans from the node's statistics cache.
+    pub fn set_cache(&self, cache: Arc<Cache>) {
         *self
-            .view
+            .cache
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(view);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cache);
     }
 
     /// `version` of `statistics` (table `table_id`), computed once per
@@ -175,24 +170,18 @@ impl StatsHandle {
     }
 
     /// [`Self::table_statistics`] read in place: `f` over the table, with no
-    /// reference to the view or the table taken.
+    /// reference to the cache or the table taken.
     pub fn with_table_statistics<R>(
         &self,
         table_id: i64,
         schema: impl FnOnce() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
         f: impl FnOnce(&Arc<tidb_stats::Table>) -> R,
     ) -> Option<R> {
-        let view = self.view.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(view) = view.as_ref() {
-            let mut schema = Some(schema);
-            let mut f = Some(f);
-            let mut result = None;
-            view.with_table(table_id, &mut || schema.take().and_then(|schema| schema()), &mut |table| {
-                result = f.take().map(|f| f(table));
-            });
-            return result;
+        let cache = self.cache.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cache) = cache.as_ref() {
+            return cache.with_physical_table_stats(table_id, schema, f);
         }
-        drop(view);
+        drop(cache);
         self.values
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -202,41 +191,26 @@ impl StatsHandle {
 
     /// Go `Handle.GetPhysicalTableStats`: one table's cached statistics;
     /// `None` is Go's `PseudoTable`. `schema` supplies the `TableInfo` facts a
-    /// domain view's cache miss reads, and is not called otherwise.
+    /// cache miss reads, and is not called otherwise.
     #[must_use]
     pub fn table_statistics(
         &self,
         table_id: i64,
         schema: impl FnOnce() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
     ) -> Option<Arc<tidb_stats::Table>> {
-        let view = self
-            .view
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(view) = view {
-            let mut schema = Some(schema);
-            return view.table(table_id, &mut || schema.take().and_then(|schema| schema()));
-        }
-        self.values
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&table_id)
-            .cloned()
+        self.with_table_statistics(table_id, schema, Arc::clone)
     }
-}
 
-impl StatsHandle {
     /// The `PseudoTable` Go's `GetPhysicalTableStats` cached for
     /// `table_id`: what a statement whose [`Self::table_statistics`] is
     /// `None` plans from, instead of building another.
     #[must_use]
     pub fn cached_pseudo_table(&self, table_id: i64) -> Option<Arc<tidb_stats::Table>> {
-        self.view
+        self.cache
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .and_then(|view| view.cached_pseudo_table(table_id))
+            .and_then(|cache| cache.cached_pseudo_table(table_id))
     }
 }
 

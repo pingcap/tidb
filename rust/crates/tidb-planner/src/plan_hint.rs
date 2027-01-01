@@ -22,16 +22,8 @@ use tidb_hint::{generate_qb_name, remove_duplicated_hints, NodeType};
 
 use tidb_planner_core_base::JoinType;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_kv::store_type::StoreType;
-
-/// Table identity the physical plan does not carry itself.
-pub trait HintCatalog {
-    /// The table's own name for a physical table id.
-    fn table_name(&self, table_id: i64) -> Option<String>;
-
-    /// Go `TableInfo.PKIsHandle || TableInfo.IsCommonHandle`.
-    fn has_clustered_primary_key(&self, table_id: i64) -> bool;
-}
 
 /// Go `GenHintsFromFlatPlan`.
 ///
@@ -40,7 +32,7 @@ pub trait HintCatalog {
 #[must_use]
 pub fn gen_hints_from_physical_plan(
     plan: &PhysicalPlan,
-    catalog: &dyn HintCatalog,
+    catalog: &SessionExtendedInfoSchema,
     block_as_names: &[(String, String)],
 ) -> Vec<Hint> {
     let (select_plan, node_type) = match plan {
@@ -194,8 +186,15 @@ struct ScanNames {
     table_id: i64,
 }
 
+/// Go `TableInfo.PKIsHandle || TableInfo.IsCommonHandle`.
+fn has_clustered_primary_key(catalog: &SessionExtendedInfoSchema, table_id: i64) -> bool {
+    catalog.physical_kv_table_by_id(table_id).is_some_and(|table| {
+        table.pk_handle_offset().is_some() || !table.common_handle_offsets().is_empty()
+    })
+}
+
 struct HintContext<'a> {
-    catalog: &'a dyn HintCatalog,
+    catalog: &'a SessionExtendedInfoSchema,
     block_as_names: &'a [(String, String)],
     node_type: NodeType,
 }
@@ -225,7 +224,7 @@ impl HintContext<'_> {
     fn get_table_name(&self, table_id: i64, as_name: Option<&str>) -> Option<String> {
         match as_name {
             Some(name) if !name.is_empty() => Some(name.to_owned()),
-            _ => self.catalog.table_name(table_id),
+            _ => self.catalog.physical_kv_table_by_id(table_id).map(|table| table.name()),
         }
     }
 
@@ -271,7 +270,7 @@ impl HintContext<'_> {
                         indexes: Vec::new(),
                     },
                 ));
-                if self.catalog.has_clustered_primary_key(names.table_id) {
+                if has_clustered_primary_key(self.catalog, names.table_id) {
                     let order = if names.keep_order {
                         "ORDER_INDEX"
                     } else {

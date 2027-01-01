@@ -71,7 +71,7 @@ pub enum AnalyzeError {
 impl std::fmt::Display for AnalyzeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Execution(error) => write!(formatter, "{error}"),
+            Self::Execution(error) => formatter.write_str(&error.error_string()),
             Self::Encode(detail) => write!(formatter, "a sampled value did not encode: {detail}"),
             Self::Unsupported(detail) => formatter.write_str(detail),
         }
@@ -870,7 +870,7 @@ pub(crate) mod tests {
             )),
         ] {
             let error = AnalyzeError::from(error);
-            assert_eq!(error.to_string(), original.message);
+            assert_eq!(error.to_string(), original.error_string());
             let delivered = crate::DriverError::from(error).to_mysql_error();
             assert_eq!(delivered, original);
         }

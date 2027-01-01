@@ -131,7 +131,7 @@ impl FastCheckTableExec {
             is,
             vars: FAST_CHECK_COPIED_VARS.iter().map(|name| (*name, var(name))).collect(),
             time_zone: var("time_zone"),
-            client: crate::cop_client(crate::statement_store_ref(ctx))?,
+            client: crate::cop_client(crate::statement_store_ref(ctx).get_client())?,
             mem_tracker: Arc::clone(ctx.statement_memory().stmt_tracker()),
             report: ReportContext::of(ctx),
             zone: ctx.session_zone(),
@@ -400,7 +400,7 @@ fn handle_task(
         if times == MAX_TIMES {
             tidb_logutil::bg_logger().warn(
                 "compare checksum by group reaches time limit",
-                &[tidb_log::Field::new("times", tidb_log::Value::I64(i64::from(times)))],
+                &[tidb_log::Field::int("times", times)],
             );
             break;
         }
@@ -420,14 +420,14 @@ fn handle_task(
         tidb_logutil::bg_logger().info(
             "fast check table by group",
             &[
-                tidb_log::Field::new("table name", tidb_log::Value::Str(tbl_meta.name.original().to_owned())),
-                tidb_log::Field::new("index name", tidb_log::Value::Str(idx_name.to_owned())),
-                tidb_log::Field::new("times", tidb_log::Value::I64(i64::from(times))),
-                tidb_log::Field::new("current offset", tidb_log::Value::I64(offset)),
-                tidb_log::Field::new("current mod", tidb_log::Value::I64(modulus)),
-                tidb_log::Field::new("bucket size", tidb_log::Value::I64(bucket_size)),
-                tidb_log::Field::new("table sql", tidb_log::Value::Str(tbl_query.clone())),
-                tidb_log::Field::new("index sql", tidb_log::Value::Str(idx_query.clone())),
+                tidb_log::Field::string("table name", tbl_meta.name.original()),
+                tidb_log::Field::string("index name", idx_name),
+                tidb_log::Field::int("times", times),
+                tidb_log::Field::int("current offset", offset),
+                tidb_log::Field::int("current mod", modulus),
+                tidb_log::Field::int("bucket size", bucket_size),
+                tidb_log::Field::string("table sql", tbl_query.clone()),
+                tidb_log::Field::string("index sql", idx_query.clone()),
             ],
         );
 
@@ -451,7 +451,7 @@ fn handle_task(
                 (None, Some(_)) => "found bucket only exists in index side",
                 _ => continue,
             };
-            tidb_logutil::bg_logger().info(message, &[tidb_log::Field::new("bucket", tidb_log::Value::U64(bkt_idx))]);
+            tidb_logutil::bg_logger().info(message, &[tidb_log::Field::uint("bucket", bkt_idx)]);
         }
 
         let mut current_offset = 0_i64;
@@ -492,9 +492,9 @@ fn handle_task(
                 tidb_logutil::bg_logger().error(
                     "unexpected result, no error detected in this round, but an error is detected in the previous round",
                     &[
-                        tidb_log::Field::new("times", tidb_log::Value::I64(i64::from(times))),
-                        tidb_log::Field::new("offset", tidb_log::Value::I64(offset)),
-                        tidb_log::Field::new("mod", tidb_log::Value::I64(modulus)),
+                        tidb_log::Field::int("times", times),
+                        tidb_log::Field::int("offset", offset),
+                        tidb_log::Field::int("mod", modulus),
                     ],
                 );
             }

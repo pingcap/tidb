@@ -25,7 +25,7 @@ use std::time::Duration;
 use tidb_dxf::TaskBase;
 use tidb_dxf_scheduler::{run_periodic, Daemon, DaemonParam};
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::proto::TaskMeta;
 
@@ -162,7 +162,7 @@ impl GcBarrierDaemon {
                 Err(err) => {
                     self.warn(
                         "read query snapshot metadata failed",
-                        &[Field::new("task-id", Value::I64(*task_id)), tidb_logutil::zap_error(err)],
+                        &[Field::int("task-id", *task_id), tidb_logutil::zap_error(err)],
                     );
                     Ok(QuerySnapshotTarget::default())
                 }
@@ -182,8 +182,8 @@ impl GcBarrierDaemon {
             self.warn(
                 "metadata fetch phase timed out, deferring remaining tasks",
                 &[
-                    Field::new("total", Value::I64(unknown.len() as i64)),
-                    Field::new("next-task-id", Value::I64(self.next_fetch_id)),
+                    Field::int("total", unknown.len()),
+                    Field::int("next-task-id", self.next_fetch_id),
                 ],
             );
         }
@@ -230,9 +230,9 @@ impl GcBarrierDaemon {
                         self.warn(
                             "keep query snapshot failed",
                             &[
-                                Field::new("keyspace", Value::Str(target.keyspace.clone())),
-                                Field::new("task-id", Value::I64(target.task_id)),
-                                Field::new("read-ts", Value::U64(target.read_ts)),
+                                Field::string("keyspace", target.keyspace.clone()),
+                                Field::int("task-id", target.task_id),
+                                Field::uint("read-ts", target.read_ts),
                                 tidb_logutil::zap_error(err),
                             ],
                         );

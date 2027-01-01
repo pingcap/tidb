@@ -2193,7 +2193,7 @@ fn a_published_table_replaces_one_still_being_admitted() {
         let (first, second) = (copy(), copy());
         session.update_stats_cache_with(vec![first]);
         session.update_stats_cache_with(vec![Arc::clone(&second)]);
-        session.node().domain().stats.wait_for_async_updates();
+        session.node().domain().stats_handle().cache().wait_for_async_updates();
         assert!(
             Arc::ptr_eq(&session.stats_table_for_test(key).expect("published"), &second),
             "round {round}: the cache kept the first table"
@@ -8184,6 +8184,9 @@ fn an_index_lookup_charges_its_tasks_like_go() {
         assert_eq!(row[7], memory, "{sql}: {rows:?}");
     }
     let mut session = fresh("FROM t ");
+    // As in the Go run: the statements share this session, whose allocator
+    // would hand a lookup a larger chunk of an earlier statement.
+    session.run("SET tidb_enable_reuse_chunk = OFF").unwrap();
     session.run("SET GLOBAL tidb_mem_oom_action = 'CANCEL'").unwrap();
     for (quota, point_cancelled, range_cancelled) in
         [("2440", true, true), ("2500", false, true), ("2601", false, true), ("2602", false, false)]

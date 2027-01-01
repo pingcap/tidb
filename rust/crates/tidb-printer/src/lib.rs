@@ -82,47 +82,26 @@ pub fn print_tidb_info() {
 fn tidb_info_fields() -> Vec<Field> {
     let (release_version, component_version) = release_versions_for_display();
     let mut fields = vec![
-        Field::new("Release Version", Value::Str(release_version)),
-        Field::new("Edition", Value::Str(tidb_versioninfo::tidb_edition())),
-        Field::new(
-            "Git Commit Hash",
-            Value::Str(tidb_versioninfo::TIDB_GIT_HASH.to_owned()),
-        ),
-        Field::new(
-            "Git Branch",
-            Value::Str(tidb_versioninfo::TIDB_GIT_BRANCH.to_owned()),
-        ),
-        Field::new(
-            "UTC Build Time",
-            Value::Str(tidb_versioninfo::TIDB_BUILD_TS.to_owned()),
-        ),
-        Field::new("GoVersion", Value::Str(RUST_VERSION.to_owned())),
-        Field::new("Race Enabled", Value::Bool(tidb_israce::RACE_ENABLED)),
-        Field::new(
-            "Check Table Before Drop",
-            Value::Bool(tidb_config::config_tree::config::check_table_before_drop()),
-        ),
+        Field::string("Release Version", release_version),
+        Field::string("Edition", tidb_versioninfo::tidb_edition()),
+        Field::string("Git Commit Hash", tidb_versioninfo::TIDB_GIT_HASH),
+        Field::string("Git Branch", tidb_versioninfo::TIDB_GIT_BRANCH),
+        Field::string("UTC Build Time", tidb_versioninfo::TIDB_BUILD_TS),
+        Field::string("GoVersion", RUST_VERSION),
+        Field::bool("Race Enabled", tidb_israce::RACE_ENABLED),
+        Field::bool("Check Table Before Drop", tidb_config::config_tree::config::check_table_before_drop()),
     ];
     if let Some(component_version) = component_version {
-        fields.push(Field::new(
-            "TiDB Component Version",
-            Value::Str(component_version),
-        ));
+        fields.push(Field::string("TiDB Component Version", component_version));
     }
     if tidb_config_kerneltype::is_next_gen() {
-        fields.push(Field::new(
-            "Deploy Mode",
-            Value::Str(tidb_config_deploymode::get().to_string()),
-        ));
+        fields.push(Field::string("Deploy Mode", tidb_config_deploymode::get().to_string()));
     }
-    fields.push(Field::new(
-        "Kernel Type",
-        Value::Str(tidb_config_kerneltype::name().to_owned()),
-    ));
+    fields.push(Field::string("Kernel Type", tidb_config_kerneltype::name()));
     if !tidb_versioninfo::TIDB_ENTERPRISE_EXTENSION_GIT_HASH.is_empty() {
-        fields.push(Field::new(
+        fields.push(Field::string(
             "Enterprise Extension Commit Hash",
-            Value::Str(tidb_versioninfo::TIDB_ENTERPRISE_EXTENSION_GIT_HASH.to_owned()),
+            tidb_versioninfo::TIDB_ENTERPRISE_EXTENSION_GIT_HASH,
         ));
     }
     fields

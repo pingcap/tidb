@@ -22,13 +22,16 @@ use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use tidb_stats::{Column, CopyIntent, Index};
+use tidb_stats_handle_cache::Cache;
+use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_stats_handle_types::stats_cache::StatsCache;
 
 /// Storage half of Go's statistics sync/async load worker.
 pub trait StatisticsItemLoader: Send + Sync {
     /// Loads the requested items and returns refreshed planner tables for
-    /// publication into the in-process cache. Cluster loaders publish directly
-    /// to the domain source read by `StatisticsView` and return no copies.
+    /// publication into the in-process cache. The domain's loader installs them
+    /// in the node's cache itself and returns none.
     fn load_items(
         &self,
         items: &[tidb_model::StatsLoadItem],
@@ -134,7 +137,7 @@ impl StatisticsLoadWorkers {
         }
         tidb_logutil::bg_logger().info(
             "start load stats sub workers",
-            &[tidb_log::Field::new("workerCount", tidb_log::Value::I64(i64::try_from(concurrency).unwrap_or(i64::MAX)))],
+            &[tidb_log::Field::int("workerCount", concurrency)],
         );
         Arc::new(Self {
             needed_items: needed_tx,
@@ -386,6 +389,71 @@ fn wait_for_task_result(
     }
 }
 
+/// The column or index [`update_cached_item`] installs: Go's `colHist` and
+/// `idxHist` arguments, one of which is nil.
+pub enum LoadedItem {
+    /// Go `colHist`.
+    Column(Column),
+    /// Go `idxHist`.
+    Index(Index),
+}
+
+impl LoadedItem {
+    /// The statistics read from storage as an object of `table_info`; `None`
+    /// when the table no longer has the column or index.
+    #[must_use]
+    pub fn new(item: &ClusterStatsItem, table_id: i64, table_info: &tidb_model::table_info::TableInfo) -> Option<Self> {
+        if item.is_index {
+            item.to_index(table_id, table_info).map(Self::Index)
+        } else {
+            item.to_column(table_id, table_info).map(Self::Column)
+        }
+    }
+}
+
+/// Go `statsSyncLoad.updateCachedItem`: installs one loaded item in the
+/// cached copy of the table. A fully loaded item is never downgraded, and
+/// a request for the metadata alone does not replace an item already there.
+pub fn update_cached_item(cache: &Cache, table_id: i64, item: LoadedItem, full_loaded: bool) -> bool {
+    match item {
+        LoadedItem::Column(column) => cache.update_table(table_id, CopyIntent::ColumnMapWritable, |table| {
+            let id = column.histogram.id;
+            if table.hist_coll.get_column(id).is_some_and(|c| c.is_full_load() || !full_loaded) {
+                return Err(false);
+            }
+            // All the objects share the same stats version.
+            if tidb_stats::is_analyzed(column.stats_version) {
+                table.hist_coll.stats_version = i32::try_from(column.stats_version).unwrap_or(i32::MAX);
+            }
+            if let Some(existence) = &table.existence_map {
+                existence
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert_column(id, column.stats_available());
+            }
+            table.hist_coll.set_column(id, column);
+            Ok(())
+        }),
+        LoadedItem::Index(index) => cache.update_table(table_id, CopyIntent::IndexMapWritable, |table| {
+            let id = index.histogram.id;
+            if table.hist_coll.get_index(id).is_some_and(|i| i.is_full_load() || !full_loaded) {
+                return Err(true);
+            }
+            if index.is_analyzed() {
+                if let Some(existence) = &table.existence_map {
+                    existence
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert_index(id, true);
+                }
+                table.hist_coll.stats_version = i32::try_from(index.stats_version).unwrap_or(i32::MAX);
+            }
+            table.hist_coll.set_index(id, index);
+            Ok(())
+        }),
+    }
+}
+
 fn worker_loop(
     needed_rx: tidb_goruntime::chan::Receiver<NeededItemTask>,
     timeout_rx: tidb_goruntime::chan::Receiver<NeededItemTask>,
@@ -461,8 +529,8 @@ fn handle_task(task: NeededItemTask, retry_backoff: Duration) {
                         "SubLoadWorker: failed to handle one task",
                         &[
                             tidb_logutil::zap_error(&load_error),
-                            tidb_log::Field::new("task", tidb_log::Value::Str(task.item.key())),
-                            tidb_log::Field::new("retry", tidb_log::Value::I64(retry as i64 + 1)),
+                            tidb_log::Field::string("task", task.item.key()),
+                            tidb_log::Field::int("retry", retry as i64 + 1),
                         ],
                     );
                 }
@@ -750,5 +818,133 @@ mod tests {
             SyncLoadOutcome::TransportError(error)
                 if error == "sync load took too long to return"
         ));
+    }
+}
+
+#[cfg(test)]
+mod update_cached_item_tests {
+    use tidb_goruntime::sync::RwLock;
+    use tidb_stats::histogram::Histogram;
+    use tidb_stats::{ColAndIdxExistenceMap, HistColl, StatsLoadedStatus, Table};
+    use tidb_stats_handle_cache::CacheUpdate;
+
+    use super::*;
+
+    /// A cache holding table 1, with `change` made to it.
+    fn cache_with(change: impl FnOnce(&Table, &mut ColAndIdxExistenceMap)) -> Cache {
+        let existence = Arc::new(RwLock::new(ColAndIdxExistenceMap::new(0, 0)));
+        let table = Table {
+            existence_map: Some(Arc::clone(&existence)),
+            hist_coll: HistColl::new(1, 0, 0, 0, 0),
+            version: 42,
+            ..Table::default()
+        };
+        change(&table, &mut existence.write().unwrap());
+        let cache = Cache::new().unwrap();
+        cache.update_stats_cache(CacheUpdate { updated: vec![Arc::new(table)], ..CacheUpdate::default() });
+        cache
+    }
+
+    fn read(cache: &Cache) -> Arc<Table> {
+        cache.with_loaded_table(1, Arc::clone).unwrap()
+    }
+
+    fn item(id: i64, status: StatsLoadedStatus) -> ClusterStatsItem {
+        ClusterStatsItem {
+            id,
+            is_index: false,
+            stats_ver: 2,
+            flag: 0,
+            load_status: status,
+            histogram: Histogram {
+                id,
+                ndv: 10,
+                last_update_version: 42,
+                ..Histogram::default()
+            },
+            topn: None,
+            cms: None,
+            fm_sketch: None,
+        }
+    }
+
+    fn table_info() -> tidb_model::table_info::TableInfo {
+        tidb_model::table_info::TableInfo {
+            id: 1,
+            columns: tidb_model::GoSharedPointerSlice::from_handles(vec![Some(
+                tidb_model::GoShared::new(tidb_model::column::ColumnInfo {
+                    id: 1,
+                    name: tidb_ast::CiString::new("a"),
+                    field_type: tidb_datatype::FieldType::new(
+                        tidb_datatype::FieldTypeCode::LongLong,
+                    ),
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::column::ColumnInfo::default()
+                }),
+            )]),
+            indices: vec![tidb_model::index::IndexInfo {
+                id: 2,
+                name: tidb_ast::CiString::new("idx_a"),
+                state: tidb_model::SchemaState::PUBLIC,
+                columns: vec![tidb_model::index::IndexColumn {
+                    name: tidb_ast::CiString::new("a"),
+                    offset: 0,
+                    ..tidb_model::index::IndexColumn::default()
+                }]
+                .into(),
+                ..tidb_model::index::IndexInfo::default()
+            }]
+            .into(),
+            ..tidb_model::table_info::TableInfo::default()
+        }
+    }
+
+    fn update(cache: &Cache, item: &ClusterStatsItem) -> bool {
+        let full_loaded = item.load_status.is_full_load();
+        update_cached_item(cache, 1, LoadedItem::new(item, 1, &table_info()).unwrap(), full_loaded)
+    }
+
+    #[test]
+    fn a_load_replaces_only_the_evicted_item_and_no_table_a_statement_holds() {
+        let evicted = item(1, StatsLoadedStatus::all_evicted());
+        let cache = cache_with(|table, _| {
+            table.hist_coll.set_column(1, evicted.to_column(1, &table_info()).unwrap());
+        });
+        let held = read(&cache);
+        assert!(update(&cache, &item(1, StatsLoadedStatus::full_load())));
+        assert!(held.hist_coll.get_column(1).unwrap().is_all_evicted());
+        assert!(read(&cache).hist_coll.get_column(1).unwrap().is_full_load());
+        assert!(!update(&cache, &evicted));
+        assert!(read(&cache).hist_coll.get_column(1).unwrap().is_full_load());
+    }
+
+    #[test]
+    fn a_column_known_but_never_analyzed_gets_go_empty_column() {
+        let cache = cache_with(|_, existence| {
+            existence.insert_column(1, false);
+        });
+        let table_info = table_info();
+        let info = table_info.find_column_by_id(1).unwrap();
+        let empty = tidb_stats::empty_column(1, table_info.pk_is_handle, info);
+        assert!(update_cached_item(&cache, 1, LoadedItem::Column(empty), true));
+        let current = read(&cache);
+        assert!(current.hist_coll.get_column(1).is_some());
+        let (column, load_needed, analyzed) = current.column_load_needed(1, true);
+        assert!(column.is_none() && !load_needed && !analyzed);
+    }
+
+    #[test]
+    fn an_analyzed_column_or_index_the_table_does_not_hold_is_added() {
+        let cache = cache_with(|_, existence| {
+            existence.insert_column(1, true);
+            existence.insert_index(2, true);
+        });
+        assert!(update(&cache, &item(1, StatsLoadedStatus::full_load())));
+        assert!(update(&cache, &ClusterStatsItem { is_index: true, ..item(2, StatsLoadedStatus::full_load()) }));
+        let current = read(&cache);
+        let (column, load_needed, analyzed) = current.column_load_needed(1, true);
+        assert!(column.unwrap().is_full_load() && !load_needed && analyzed);
+        let (index, load_needed) = current.index_load_needed(2);
+        assert!(index.unwrap().is_full_load() && !load_needed);
     }
 }

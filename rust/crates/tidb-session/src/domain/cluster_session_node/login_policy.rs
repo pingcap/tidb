@@ -13,13 +13,13 @@
 
 use super::*;
 use crate::domain::configured_user_store::{
-    AuthenticationFailure, ConfiguredUserStore, LoginPolicyStorage,
+    AuthenticationFailure, ConfiguredUserStore,
 };
 use tidb_privilege::account_policy::ParseJsonError;
 use tidb_privilege::{LoginPolicyAction, PasswordLocking};
 use tidb_sqlescape::SqlArg;
 
-struct LoginStorage(Weak<Domain>);
+pub(crate) struct LoginStorage(Weak<Domain>);
 
 /// Go's login-failure accounting (`FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME`), run on the domain's internal sessions.
 pub trait DomainLoginPolicy {
@@ -33,8 +33,9 @@ impl DomainLoginPolicy for Domain {
     }
 }
 
-impl LoginPolicyStorage for LoginStorage {
-    fn apply(
+impl LoginStorage {
+    /// Records `action` for `user`@`host`.
+    pub(crate) fn apply(
         &self,
         user: &str,
         host: &str,
@@ -49,7 +50,9 @@ impl LoginPolicyStorage for LoginStorage {
         .map_err(AuthenticationFailure::Storage)?
     }
 
-    fn password_locking(&self, user: &str, host: &str) -> Result<Option<PasswordLocking>, MysqlError> {
+    /// The committed `Password_locking` of `user`@`host`, read without
+    /// locking the row; `None` when the account or its attributes are gone.
+    pub(crate) fn password_locking(&self, user: &str, host: &str) -> Result<Option<PasswordLocking>, MysqlError> {
         with_login_session(&self.domain()?, |session| {
             let result = escaped(
                 "SELECT user_attributes FROM mysql.user WHERE User = %? AND Host = %?",

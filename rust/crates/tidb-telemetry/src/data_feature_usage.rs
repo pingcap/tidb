@@ -20,7 +20,7 @@ use std::sync::PoisonError;
 use tidb_goruntime::sync::Mutex;
 
 use serde::Serialize;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tikv_client::metrics::{get_txn_commit_counter, TxnCommitCounter};
 use tidb_metrics::telemetry as m;
 use tidb_model::{TableCacheStatusType, TempTableType};
@@ -139,7 +139,7 @@ pub fn get_feature_usage(sctx: &mut dyn Session) -> Result<FeatureUsage, String>
         Err(error) => {
             tidb_logutil::bg_logger().info(
                 "Failed to get feature usage",
-                &[Field::new("error", Value::Str(error.clone()))],
+                &[Field::string("error", error.clone())],
             );
             return Err(error);
         }

@@ -385,7 +385,7 @@ fn an_explicit_transaction_publishes_once_at_commit() {
 fn table_delta_follows_commit_rollback_and_savepoint_lifecycle() {
     let node = MockNode::start();
     let mut session = open_session_on(&node);
-    let usage = Arc::clone(&node.factory().stats_usage);
+    let usage = Arc::clone(node.factory().stats_handle().usage());
     let table_id = table_id(&session, "t");
 
     session
@@ -413,15 +413,15 @@ fn table_delta_follows_commit_rollback_and_savepoint_lifecycle() {
         .control_transaction("COMMIT")
         .expect("commit");
 
-    let committed = usage
-        .session_stats_list()
-        .begin_table_delta_dump()
-        .get(table_id)
-        .expect("committed delta is collected");
-    assert_eq!(committed.delta, 1);
-    assert_eq!(committed.count, 1);
+    let stored = || {
+        usage.dump_stats_delta_to_kv(true, &[]).expect("the deltas are written");
+        let sql = format!("SELECT modify_count, count FROM mysql.stats_meta WHERE table_id = {table_id}");
+        rows(&mut open_session_on(&node), &sql)
+    };
+    let committed = stored();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0], [Datum::Int(1), Datum::UInt(1)]);
 
-    usage.session_stats_list().session_table_delta().reset();
     session
         .node_conn()
         .control_transaction("BEGIN")
@@ -434,11 +434,7 @@ fn table_delta_follows_commit_rollback_and_savepoint_lifecycle() {
         .node_conn()
         .control_transaction("ROLLBACK")
         .expect("rollback");
-    assert!(usage
-        .session_stats_list()
-        .begin_table_delta_dump()
-        .get(table_id)
-        .is_none());
+    assert_eq!(stored(), committed);
 }
 
 /// One `BEGIN` takes one timestamp, and every statement until `COMMIT`

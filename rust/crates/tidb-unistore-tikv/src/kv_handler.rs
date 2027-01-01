@@ -1047,10 +1047,7 @@ impl KvHandler {
         if let Err(err) = self.store.delete_range(&req.start_key, &req.end_key) {
             tidb_log::error(
                 "delete range failed",
-                &[tidb_log::Field::new(
-                    "error",
-                    tidb_log::Value::Str(format!("{err:?}")),
-                )],
+                &[tidb_log::Field::string("error", format!("{err:?}"))],
             );
         }
         kvrpcpb::DeleteRangeResponse::default()

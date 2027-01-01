@@ -175,20 +175,17 @@ fn do_submit_task(
     tidb_dxf_handle::notify_task_change();
     let task = dxf_task_mgr.get_task_base_by_id(&ctx, task_id).map_err(|e| Arc::new(e) as Error)?;
     let mut fields = vec![
-        tidb_log::Field::new("job-id", tidb_log::Value::I64(job_id)),
-        tidb_log::Field::new("task-key", tidb_log::Value::Str(task.key.clone())),
-        tidb_log::Field::new("task-id", tidb_log::Value::I64(task.id)),
-        tidb_log::Field::new("global-sort", tidb_log::Value::Bool(plan.is_global_sort())),
-        tidb_log::Field::new("async-prepare", tidb_log::Value::Bool(async_prepare)),
+        tidb_log::Field::int("job-id", job_id),
+        tidb_log::Field::string("task-key", task.key.clone()),
+        tidb_log::Field::int("task-id", task.id),
+        tidb_log::Field::bool("global-sort", plan.is_global_sort()),
+        tidb_log::Field::bool("async-prepare", async_prepare),
     ];
     if !async_prepare {
         fields.extend([
-            tidb_log::Field::new(
-                "data-size",
-                tidb_log::Value::Str(tidb_config_configtypes::bytes_size(plan.total_file_size as f64)),
-            ),
-            tidb_log::Field::new("thread-cnt", tidb_log::Value::I64(plan.thread_cnt as i64)),
-            tidb_log::Field::new("max-node-cnt", tidb_log::Value::I64(plan.max_node_cnt as i64)),
+            tidb_log::Field::string("data-size", tidb_config_configtypes::bytes_size(plan.total_file_size as f64)),
+            tidb_log::Field::int("thread-cnt", plan.thread_cnt as i64),
+            tidb_log::Field::int("max-node-cnt", plan.max_node_cnt as i64),
         ]);
     }
     tidb_logutil::bg_logger().info("job submitted to task queue", &fields);
@@ -227,8 +224,8 @@ pub fn cancel_and_wait_import_job(ctx: &Context, job_id: i64) -> Result<(), Erro
             tidb_logutil::bg_logger().info(
                 "cancel import job directly after initial dxf task lookup found no task",
                 &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
-                    tidb_log::Field::new("taskKey", tidb_log::Value::Str(key.clone())),
+                    tidb_log::Field::int("jobID", job_id),
+                    tidb_log::Field::string("taskKey", key.clone()),
                 ],
             );
             let mut dangling_job_id = job_id;

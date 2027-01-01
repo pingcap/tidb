@@ -8,6 +8,11 @@ repository.workspace = true
 description = "TiDB statistics handle: Go pkg/statistics/handle as the planner reads it (Rust rewrite)."
 
 [dependencies]
+tidb-terror = { path = "../tidb-terror" }
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-stats-handle-autoanalyze = { path = "../tidb-stats-handle-autoanalyze" }
+tidb-stats-handle-analyze = { path = "../tidb-stats-handle-analyze" }
+tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
 hashbrown.workspace = true
 foldhash.workspace = true
 tidb-goruntime = { path = "../tidb-goruntime" }
@@ -55,7 +60,7 @@ tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

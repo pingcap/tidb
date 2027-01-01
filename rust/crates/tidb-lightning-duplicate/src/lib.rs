@@ -27,7 +27,7 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use tidb_goruntime::chan::{Receiver, Sender, TrySendError};
-use tidb_log::{Field, Level, Value};
+use tidb_log::{Field, Level};
 
 use tidb_extsort::{ExternalSorter, Writer as ExternalWriter};
 use tidb_lightning_log::Logger;
@@ -198,10 +198,7 @@ impl Detector {
     pub fn new(sorter: Arc<dyn ExternalSorter>, logger: Logger) -> Self {
         Self {
             sorter,
-            logger: logger.with(&[Field::new(
-                "component",
-                Value::Str("duplicate.Detector".to_owned()),
-            )]),
+            logger: logger.with(&[Field::string("component", "duplicate.Detector")]),
         }
     }
 
@@ -486,8 +483,8 @@ impl Worker {
         let log_task = self
             .logger
             .with(&[
-                Field::new("startKey", Value::Str(task.start_key.to_string())),
-                Field::new("initialEndKey", Value::Str(task.end_key.to_string())),
+                Field::string("startKey", task.start_key.to_string()),
+                Field::string("initialEndKey", task.end_key.to_string()),
             ])
             .begin(Level::Info, "run task");
         let mut processed_keys = 0_i64;
@@ -499,8 +496,8 @@ impl Worker {
             Level::Error,
             result.as_ref().err().map(|error| error as &dyn StdError),
             &[
-                Field::new("endKey", Value::Str(task.end_key.to_string())),
-                Field::new("processedKeys", Value::I64(processed_keys)),
+                Field::string("endKey", task.end_key.to_string()),
+                Field::int("processedKeys", processed_keys),
             ],
         );
         result

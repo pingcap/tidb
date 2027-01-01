@@ -122,7 +122,7 @@ impl DeleteExec<'_> {
             |catalog, mut row, _| {
                 if schema_columns != row.len() {
                     let count = |key: &str, count: usize| {
-                        tidb_log::Field::new(key, tidb_log::Value::I64(i64::try_from(count).unwrap_or(i64::MAX)))
+                        tidb_log::Field::int(key, count)
                     };
                     tidb_logutil::bg_logger().error(
                         "schema columns and fields mismatch",

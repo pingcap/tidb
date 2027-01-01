@@ -322,7 +322,7 @@ fn memory_only_setting<E: std::fmt::Display>(
         "POST" => {
             let value = parse_value(&form(r)).map_err(bad_request)?;
             set(value).map_err(bad_request)?;
-            bg_logger().info(message, &[Field::new(field, Value::I64(value as i64))]);
+            bg_logger().info(message, &[Field::int(field, value as i64)]);
         }
         _ => return Err(bad_request("This api only support GET and POST method")),
     }
@@ -378,9 +378,9 @@ pub(crate) fn dxf_task_max_runtime_slots(r: &Request<'_>) -> Answer {
         bg_logger().info(
             "set DXF task max runtime slots",
             &[
-                Field::new("taskID", Value::I64(task_id)),
+                Field::int("taskID", task_id),
                 Field::string("taskKey", task.key.clone()),
-                Field::new("maxRuntimeSlots", Value::I64(max_runtime_slots as i64)),
+                Field::int("maxRuntimeSlots", max_runtime_slots as i64),
                 Field::new("targetSteps", Value::Reflect(serde_json::to_string(&step_ids).unwrap_or_default())),
             ],
         );

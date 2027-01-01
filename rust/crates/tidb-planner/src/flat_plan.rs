@@ -1180,25 +1180,6 @@ pub fn normalize_flat_plan(
     (walk.output.into(), digest)
 }
 
-/// The table facts Go's hint generation reads off a plan's `TableInfo`.
-pub struct CatalogHints<'a>(pub &'a SessionExtendedInfoSchema);
-
-impl crate::plan_hint::HintCatalog for CatalogHints<'_> {
-    fn table_name(&self, table_id: i64) -> Option<String> {
-        self.0
-            .physical_kv_table_by_id(table_id)
-            .map(|table| table.name())
-    }
-
-    fn has_clustered_primary_key(&self, table_id: i64) -> bool {
-        self.0
-            .physical_kv_table_by_id(table_id)
-            .is_some_and(|table| {
-                table.pk_handle_offset().is_some() || !table.common_handle_offsets().is_empty()
-            })
-    }
-}
-
 /// Go `Explain.explainOpRecursivelyInJSONFormat` over one operator: the
 /// full (suffixed) explain id plus its label, and the runtime columns only
 /// under ANALYZE (`prepareOperatorInfoForJSONFormat`).

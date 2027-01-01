@@ -586,7 +586,7 @@ fn get_uncommitted_txn_ids(
     tidb_ddl_logutil::ddl_logger().info(
         "get uncommitted txn id",
         &[
-            tidb_log::Field::new("txn count", tidb_log::Value::I64(ids.len() as i64)),
+            tidb_log::Field::int("txn count", ids.len()),
             tidb_log::Field::duration("query time", query_dur),
             tidb_log::Field::duration("parse time", started.elapsed().saturating_sub(query_dur)),
         ],
@@ -705,8 +705,8 @@ pub(super) fn on_modify_schema_read_only(
                             tidb_ddl_logutil::ddl_logger().info(
                                 "uncommitted txn block read only ddl",
                                 &[
-                                    tidb_log::Field::new("txn ID", tidb_log::Value::I64(*txn_id)),
-                                    tidb_log::Field::new("job ID", tidb_log::Value::I64(job_id)),
+                                    tidb_log::Field::int("txn ID", *txn_id),
+                                    tidb_log::Field::int("job ID", job_id),
                                 ],
                             );
                         }
@@ -937,8 +937,8 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
         tidb_ddl_logutil::ddl_logger().warn(
             "drop schema: failed to delete materialized view refresh alerts",
             &[
-                tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                tidb_log::Field::string("schemaName", active.job.schema_name.to_string()),
+                tidb_log::Field::string("error", error.to_string()),
             ],
         );
     }

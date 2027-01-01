@@ -100,7 +100,7 @@ pub(super) fn preload_masking_policies(schema: &tidb_infoschema::SessionExtended
         recv(loaded) -> _ => {}
         recv(budget) -> _ => tidb_logutil::bg_logger().warn(
             "failed to preload masking policies",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str("context deadline exceeded".to_owned()))],
+            &[tidb_log::Field::string("error", "context deadline exceeded")],
         ),
     }
 }

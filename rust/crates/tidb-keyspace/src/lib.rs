@@ -37,7 +37,7 @@ use tidb_config_deploymode as deploymode;
 use tidb_config_kerneltype as kerneltype;
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 /// Go `System`: the SYSTEM keyspace name.
 pub const SYSTEM: &str = "SYSTEM";
@@ -119,7 +119,7 @@ pub fn keyspace_name_log_field() -> Option<Field> {
     if is_keyspace_name_empty(&keyspace_name) {
         return None;
     }
-    Some(Field::new("keyspaceName", Value::Str(keyspace_name)))
+    Some(Field::string("keyspaceName", keyspace_name))
 }
 
 /// Go `pd.APIContext`, as [`build_api_context`] constructs it.

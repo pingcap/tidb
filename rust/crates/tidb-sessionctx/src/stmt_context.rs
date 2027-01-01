@@ -7392,6 +7392,12 @@ impl StmtContext {
         self.runaway.checker()
     }
 
+    /// Go `StatementContext.OriginalSQL`.
+    #[must_use]
+    pub fn original_sql(&self) -> Option<&Arc<str>> {
+        self.runaway.source.as_ref().map(|source| &source.text)
+    }
+
     /// Go `StatementContext.SQLDigest`'s digest, in hex.
     #[must_use]
     pub fn sql_digest(&self) -> &str {
@@ -8957,12 +8963,6 @@ impl Columns for StmtContext {
         if name.eq_ignore_ascii_case("group_concat_max_len") {
             return Some(Datum::UInt(self.vars.group_concat_max_len));
         }
-        if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_STEP) {
-            return Some(Datum::Int(self.vars.metric_schema_step));
-        }
-        if name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_METRIC_SCHEMA_RANGE_DURATION) {
-            return Some(Datum::Int(self.vars.metric_schema_range_duration));
-        }
         if name.eq_ignore_ascii_case("default_collation_for_utf8mb4") {
             return Some(Datum::Bytes(
                 self.scope.default_collation_for_utf8mb4.as_bytes().to_vec(),
@@ -9998,11 +9998,6 @@ fn static_or_owned(value: &str, statics: &[&'static str]) -> std::borrow::Cow<'s
         .map_or_else(|| std::borrow::Cow::Owned(value.to_owned()), |known| std::borrow::Cow::Borrowed(*known))
 }
 
-/// The empty shared string, reused rather than allocated per statement.
-fn empty_arc_str() -> Arc<str> {
-    tidb_hack::shared::empty_str()
-}
-
 /// The `default` resource group's name, shared rather than allocated per
 /// statement.
 #[must_use]
@@ -10145,7 +10140,7 @@ fn build_statement_default_vars() -> Arc<StmtVars> {
             tiflash_fine_grained_shuffle_batch_size: tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
             enable_parallel_hashagg_spill: tidb_vardef::defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
             track_aggregate_memory_usage: tidb_vardef::defaults::DEF_TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
-            slow_query_file: empty_arc_str(),
+            slow_query_file: Arc::from("tidb-slow.log"),
             enable_stable_result_mode: false,
             enable_tikv_short_circuit_expression: tidb_vardef::defaults::DEF_TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION,
                         parser_config: tidb_parser::ParserConfig::default(),

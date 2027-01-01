@@ -27,7 +27,9 @@ mod tikv_rpc_contract;
 pub use cop_config::CopRuntimeConfig;
 pub use cop_iterator::{set_lite_worker_fallback_hook_for_test, CopIterator};
 pub(crate) use native_transport::killed_error;
-pub use native_transport::{NativeCopResponse, NativeCopTransport};
+pub(crate) use cop_iterator::start_concurrent;
+pub use log_fields::lock_info_text;
+pub use native_transport::NativeCopResponse;
 
 use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
 

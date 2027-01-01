@@ -341,11 +341,8 @@ fn log_file_failure(msg: &str, error: impl std::fmt::Display, path: &Path) {
     tidb_logutil::bg_logger().warn(
         msg,
         &[
-            tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-            tidb_log::Field::new(
-                "path",
-                tidb_log::Value::Str(path.to_string_lossy().into_owned()),
-            ),
+            tidb_log::Field::string("error", error.to_string()),
+            tidb_log::Field::string("path", path.to_string_lossy().into_owned()),
         ],
     );
 }

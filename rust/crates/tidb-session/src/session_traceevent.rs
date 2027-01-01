@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_traceevent::{
     check_client_dump_trigger, flight_recorder_started, is_enabled, trace_client_event, SuspiciousEventConfig, UserCommandConfig,
 };
@@ -90,7 +90,7 @@ impl Session {
     }
 
     fn conn_id_field(&self) -> Field {
-        Field::new("conn_id", Value::U64(self.connection_id()))
+        Field::uint("conn_id", self.connection_id())
     }
 
     /// Go `session.Parse`'s `dump_trigger.user_command.sql_regexp` check.
@@ -132,14 +132,14 @@ impl Session {
         let digest = if observation.source.normalized.is_empty() { "" } else { observation.source.digest.as_str() };
         if is_enabled(TraceCategory::STMT_LIFECYCLE) {
             let mut fields = vec![
-                Field::new("sql_digest", Value::Str(digest.to_owned())),
-                Field::new("autocommit", Value::Bool(self.is_autocommit())),
+                Field::string("sql_digest", digest),
+                Field::bool("autocommit", self.is_autocommit()),
                 self.conn_id_field(),
             ];
             if !self.stmt_trace_ids.previous.is_empty() {
-                fields.push(Field::new(
+                fields.push(Field::string(
                     "prev_trace_id",
-                    Value::Str(tidb_redact::key(&self.stmt_trace_ids.previous).into_owned()),
+                    tidb_redact::key(&self.stmt_trace_ids.previous).into_owned(),
                 ));
             }
             trace_client_event(&ctx, TraceCategory::STMT_LIFECYCLE, "stmt.start", fields);
@@ -175,14 +175,14 @@ impl Session {
             return;
         }
         let mut fields = vec![
-            Field::new("plan_digest", Value::Str(digest.to_string())),
-            Field::new("stmt_type", Value::Str(label.to_owned())),
+            Field::string("plan_digest", digest.to_string()),
+            Field::string("stmt_type", label),
             self.conn_id_field(),
         ];
         if !normalized.is_empty() {
-            fields.push(Field::new(
+            fields.push(Field::string(
                 "normalized_plan",
-                Value::Str(tidb_redact::string(self.vars.enable_redact_log(), &normalized)),
+                tidb_redact::string(self.vars.enable_redact_log(), &normalized),
             ));
         }
         trace_client_event(ctx, TraceCategory::STMT_PLAN, "stmt.plan.digest", fields);
@@ -202,11 +202,11 @@ impl Session {
                 plan.facts().plan_digest.to_string()
             };
             let mut fields = vec![
-                Field::new("sql_digest", Value::Str(sql_digest.to_owned())),
-                Field::new("plan_digest", Value::Str(plan_digest)),
-                Field::new("autocommit", Value::Bool(self.is_autocommit())),
+                Field::string("sql_digest", sql_digest),
+                Field::string("plan_digest", plan_digest),
+                Field::bool("autocommit", self.is_autocommit()),
                 self.conn_id_field(),
-                Field::new("retry_count", Value::I64(self.txn_statement_count.get().cast_signed())),
+                Field::int("retry_count", self.txn_statement_count.get().cast_signed()),
             ];
             if let Some(error) = error {
                 fields.push(tidb_logutil::zap_error(error));
@@ -226,13 +226,13 @@ impl Session {
             return;
         }
         let mut fields = vec![
-            Field::new("type", Value::I64(tp as i64)),
+            Field::int("type", tp as i64),
             self.conn_id_field(),
-            Field::new("explicit", Value::Bool(tp == tidb_sessiontxn::EnterNewTxnType::WithBeginStmt)),
+            Field::bool("explicit", tp == tidb_sessiontxn::EnterNewTxnType::WithBeginStmt),
         ];
         let start_ts = self.txn_ctx_start_ts();
         if start_ts > 0 {
-            fields.push(Field::new("start_ts", Value::U64(start_ts)));
+            fields.push(Field::uint("start_ts", start_ts));
         }
         trace_client_event(&self.trace_ctx(), TraceCategory::TXN_LIFECYCLE, "txn.enter", fields);
     }
@@ -244,8 +244,8 @@ impl Session {
         }
         let fields = vec![
             Field::duration("duration", duration),
-            Field::new("stmt_count", Value::U64(self.txn_statement_count.get())),
-            Field::new("slow", Value::Bool(slow)),
+            Field::uint("stmt_count", self.txn_statement_count.get()),
+            Field::bool("slow", slow),
             self.conn_id_field(),
         ];
         trace_client_event(&TraceContext::new(), TraceCategory::TXN_LIFECYCLE, "txn.end", fields);
@@ -257,8 +257,8 @@ impl Session {
             return;
         }
         let fields = vec![
-            Field::new("start_ts", Value::U64(self.txn_ctx_start_ts())),
-            Field::new("stmt_count", Value::U64(self.txn_statement_count.get())),
+            Field::uint("start_ts", self.txn_ctx_start_ts()),
+            Field::uint("stmt_count", self.txn_statement_count.get()),
         ];
         trace_client_event(&self.trace_ctx(), TraceCategory::TXN_LIFECYCLE, "txn.rollback", fields);
     }
@@ -285,14 +285,14 @@ impl CommitTrace {
             return None;
         }
         let fields = vec![
-            Field::new("start_ts", Value::U64(session.txn_ctx_start_ts())),
-            Field::new("pessimistic", Value::Bool(transaction.is_pessimistic())),
-            Field::new("pipelined", Value::Bool(pipelined)),
+            Field::uint("start_ts", session.txn_ctx_start_ts()),
+            Field::bool("pessimistic", transaction.is_pessimistic()),
+            Field::bool("pipelined", pipelined),
             session.conn_id_field(),
         ];
         let ctx = session.trace_ctx();
         let mut started = fields.clone();
-        started.insert(3, Field::new("txn_size", Value::I64(txn_size as i64)));
+        started.insert(3, Field::int("txn_size", txn_size as i64));
         trace_client_event(&ctx, TraceCategory::TXN_LIFECYCLE, "txn.commit.start", started);
         Some(Self { ctx, fields, last_commit_ts: session.vars.last_commit_ts })
     }
@@ -302,7 +302,7 @@ impl CommitTrace {
         let Self { ctx, mut fields, last_commit_ts } = self;
         let commit_ts = session.vars.last_commit_ts;
         if commit_ts != last_commit_ts {
-            fields.push(Field::new("commit_ts", Value::U64(commit_ts)));
+            fields.push(Field::uint("commit_ts", commit_ts));
         }
         if let Err(error) = result {
             fields.push(tidb_logutil::zap_error(&error.error_string()));
@@ -330,7 +330,7 @@ pub(crate) fn with_internal_trace<R>(context: Option<&TraceContext>, sql: &str, 
             &ctx,
             TraceCategory::DEV_DEBUG,
             "ExecuteInternal missing trace ctx",
-            vec![Field::new("sql", Value::Str(sql.to_owned())), tidb_logutil::zap_stack()],
+            vec![Field::string("sql", sql), tidb_logutil::zap_stack()],
         );
         check_client_dump_trigger(&ctx, "dump_trigger.suspicious_event.dev_debug", |config| {
             event_is(config, |event| {

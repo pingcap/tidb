@@ -21,7 +21,7 @@
 //! The session owns no transaction. The store transaction is the store
 //! session's ([`crate::txn_manager::TxnManager`], Go `LazyTxn` behind
 //! `sessiontxn.TxnManager`), which the transaction statements reach through
-//! [`TxnManagerOps`] as Go's executors reach `sessiontxn.GetTxnManager(sctx)`.
+//! [`crate::store_session::StoreTxnOps`] as Go's executors reach `sessiontxn.GetTxnManager(sctx)`.
 
 use tidb_goruntime::sync::MutexGuard;
 
@@ -34,7 +34,7 @@ use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
 use tidb_infoschema::SessionExtendedInfoSchema;
 
 use crate::txn_mode_for_begin;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_metrics::ttl::TTL_INSERT_ROWS_COUNT;
 use crate::{Session, SessionTxnMode};
 
@@ -107,34 +107,6 @@ impl TxnCtx {
     pub(crate) const fn is_stale_read(&self) -> bool {
         self.stale.is_some()
     }
-}
-
-/// The store half of the transaction statements: Go
-/// `sessiontxn.GetTxnManager(sctx)` as the `SimpleExec` arms reach it. The
-/// store session implements it over its `TxnManager`.
-pub trait TxnManagerOps {
-    /// Go `CommitTxn` of the store transaction (`session.go:982`), under its
-    /// `session.CommitTxn` / `doCommitWithRetry` regions.
-    fn commit_txn(&mut self, session: &mut Session) -> Result<(), DriverError>;
-    /// Go `RollbackTxn` (`session.go:1022`): the store transaction, entered
-    /// or pending, and every write it staged are dropped.
-    fn rollback_txn(&mut self, session: &mut Session) -> Result<(), DriverError>;
-    /// Go `EnterNewTxn(EnterNewTxnWithBeginStmt)`: the transaction activates
-    /// at once (`OnInitialize`'s `activeNow`, `isolation/base.go:88`), with
-    /// the latest schema (`GetSnapshotInfoSchema(startTS)`).
-    fn enter_new_txn_with_begin(&mut self, session: &mut Session) -> Result<(), DriverError>;
-    /// Go `executeSavepoint`'s `Txn(true)` and `GetMemBuffer().Checkpoint()`:
-    /// activates a pending `autocommit = 0` transaction and marks its
-    /// membuffer. `None` when no transaction is open (autocommit).
-    fn savepoint_checkpoint(
-        &mut self,
-        session: &mut Session,
-    ) -> Result<Option<BufferCheckpoint>, DriverError>;
-    /// Go `RollbackMemDBToCheckpoint`.
-    fn rollback_to_checkpoint(&mut self, checkpoint: &BufferCheckpoint);
-    /// Go `txn.Valid()` in `executeRollback`: whether the open transaction
-    /// is active, whether it is pessimistic and when it was created.
-    fn valid_txn(&self) -> Option<(bool, std::time::Instant)>;
 }
 
 /// One entry of a transaction's savepoint stack: Go `SavepointRecord`.
@@ -958,7 +930,7 @@ impl Session {
     /// in a fresh transaction context. The caller asks only when the store
     /// holds a transaction; a commit that fails -- an undetermined one
     /// included -- is the statement's error.
-    pub(crate) fn new_txn_in_stmt(&mut self, txn: &mut dyn TxnManagerOps) -> Result<(), DriverError> {
+    pub(crate) fn new_txn_in_stmt(&mut self, txn: &mut crate::store_session::StoreTxnOps<'_>) -> Result<(), DriverError> {
         self.reset_transaction_scope();
         self.leave_txn_ctx_for_commit();
         self.uncount_running_statement();
@@ -975,7 +947,7 @@ impl Session {
     /// dropped, not committed (`txn.Valid()` is false for them).
     fn commit_before_enter_new_txn(
         &mut self,
-        txn: &mut dyn TxnManagerOps,
+        txn: &mut crate::store_session::StoreTxnOps<'_>,
     ) -> Result<(), DriverError> {
         if self.in_transaction() {
             let (start_ts, _) = self.txn_start_and_for_update_ts();
@@ -991,8 +963,8 @@ impl Session {
                 self.logger().info(
                     "Try to create a new txn inside a transaction auto commit",
                     &[
-                        Field::new("schemaVersion", Value::I64(self.info_schema_version().unwrap_or(0))),
-                        Field::new("txnStartTS", Value::U64(start_ts)),
+                        Field::int("schemaVersion", self.info_schema_version().unwrap_or(0)),
+                        Field::uint("txnStartTS", start_ts),
                         Field::string("txnScope", tidb_kv::GLOBAL_TXN_SCOPE),
                     ],
                 );
@@ -1352,7 +1324,7 @@ impl InTransAfterBuild {
 
 /// Go `SimpleExec`'s transaction statements' `sctx`
 /// (`tidb_executor::simple::txn_control`): `sessiontxn` and `TxnCtx`.
-impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps + 'a> for Session {
+impl<'a> tidb_executor::simple::txn_control::TxnControlSession<crate::store_session::StoreTxnOps<'a>> for Session {
     fn gate_noop_clause(&mut self, clause: &'static str, global: bool) -> Result<(), DriverError> {
         Session::gate_noop_clause(self, clause, global)
     }
@@ -1365,7 +1337,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         &mut self,
         begin: &tidb_ast::BeginStmt,
         stale_read_ts: u64,
-        txn: &mut (dyn TxnManagerOps + 'a),
+        txn: &mut crate::store_session::StoreTxnOps<'a>,
     ) -> Result<(), DriverError> {
         // Go's `NewTxn` gives the transaction a fresh `TxnCtx`, so the
         // statement's own (`origTxnCtx`) is not the one it opens. Its GLOBAL
@@ -1400,7 +1372,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         Session::leave_txn_ctx_for_commit(self);
     }
 
-    fn rollback_txn(&mut self, txn: &mut (dyn TxnManagerOps + 'a)) -> Result<(), DriverError> {
+    fn rollback_txn(&mut self, txn: &mut crate::store_session::StoreTxnOps<'a>) -> Result<(), DriverError> {
         // Go `finishStmt`: the statement ends outside a transaction, so
         // `CommitTxn` counts its `TxnCtx`'s rows.
         TTL_INSERT_ROWS_COUNT.inc_by(self.txn_writes.take_insert_ttl_rows_count() as f64);
@@ -1431,7 +1403,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
 
     /// Redefining an existing name is `AddSavepoint`: DELETE the old entry,
     /// then APPEND the new one, which moves the name to the END of the stack.
-    fn add_savepoint(&mut self, name: &str, txn: &mut (dyn TxnManagerOps + 'a)) -> Result<(), DriverError> {
+    fn add_savepoint(&mut self, name: &str, txn: &mut crate::store_session::StoreTxnOps<'a>) -> Result<(), DriverError> {
         let buffer = txn.savepoint_checkpoint(self)?;
         let txn_writes = self.txn_writes_savepoint();
         let Some(ctx) = &mut self.txn_ctx else {
@@ -1444,7 +1416,7 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
     /// Restores the transaction's data to the savepoint (Go
     /// `RollbackMemDBToCheckpoint`) and truncates the stack to `[:idx+1]`;
     /// the transaction stays OPEN.
-    fn rollback_to_savepoint(&mut self, name: &str, txn: &mut (dyn TxnManagerOps + 'a)) -> bool {
+    fn rollback_to_savepoint(&mut self, name: &str, txn: &mut crate::store_session::StoreTxnOps<'a>) -> bool {
         let found = self.txn_ctx.as_mut().and_then(|ctx| {
             ctx.savepoints
                 .rollback_to_savepoint(name)

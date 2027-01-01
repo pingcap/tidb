@@ -67,7 +67,7 @@ pub mod table;
 
 pub use analysis_policy::AUTO_ANALYZE_MIN_CNT;
 pub use analyze_jobs::{
-    go_zero_time, AnalyzeJob, AnalyzeProgress, AnalyzeStatusJob, JobType, ANALYZE_FAILED,
+    go_zero_time, AnalyzeJob, AnalyzeProgress, JobType, ANALYZE_FAILED,
     ANALYZE_FINISHED, ANALYZE_PENDING, ANALYZE_RUNNING, DUMP_TIME_INTERVAL, MAX_DELTA,
 };
 pub use analyze_version_policy::analyze_version_matches;

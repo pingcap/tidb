@@ -23,7 +23,7 @@ use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::{bg_logger, with_category, Logger};
 
 use crate::SchemaChangeEvent;
@@ -225,7 +225,7 @@ impl DdlNotifier {
         if handlers.contains_key(&id) {
             bg_logger().error(
                 "HandlerID already registered",
-                &[Field::new("id", Value::I64(i64::from(id.0)))],
+                &[Field::int("id", id.0)],
             );
             return;
         }
@@ -335,9 +335,9 @@ fn process_events(
                             notifier_logger().error(
                                 "Error processing change",
                                 &[
-                                    Field::new("ddlJobID", Value::I64(change.ddl_job_id)),
-                                    Field::new("subJobID", Value::I64(change.sub_job_id)),
-                                    Field::new("handler", Value::Str(id.to_string())),
+                                    Field::int("ddlJobID", change.ddl_job_id),
+                                    Field::int("subJobID", change.sub_job_id),
+                                    Field::string("handler", id.to_string()),
                                     zap_error(&error),
                                 ],
                             );
@@ -356,8 +356,8 @@ fn process_events(
                         notifier_logger().error(
                             "Error deleting change",
                             &[
-                                Field::new("ddlJobID", Value::I64(change.ddl_job_id)),
-                                Field::new("subJobID", Value::I64(change.sub_job_id)),
+                                Field::int("ddlJobID", change.ddl_job_id),
+                                Field::int("subJobID", change.sub_job_id),
                                 zap_error(&error),
                             ],
                         );

@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use tidb_dxf::schstatus::{Flag, TtlFlag, PAUSE_SCALE_IN_FLAG};
 use tidb_dxf::{TaskBase, IMPORT_INTO, IMPORT_STEP_COLLECT_CONFLICTS, IMPORT_STEP_CONFLICT_RESOLUTION, IMPORT_STEP_POST_PROCESS};
 use tidb_dxf_storage::{get_dxf_cpu_count, get_dxf_svc_task_mgr, get_task_manager, ActiveTaskSummary, HistoryTaskPage, TaskManager};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::{HandleError, Result};
 
@@ -123,7 +123,7 @@ pub fn get_nodes_info(ctx: &tidb_gocontext::Context, manager: &TaskManager) -> R
             let cpu_count = get_dxf_cpu_count();
             tidb_logutil::bg_logger().warn(
                 "no managed nodes found, use local usable CPU count instead",
-                &[Field::new("usableCPUCount", Value::I64(cpu_count as i64))],
+                &[Field::int("usableCPUCount", cpu_count as i64)],
             );
             cpu_count
         }

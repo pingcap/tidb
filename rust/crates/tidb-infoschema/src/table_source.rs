@@ -65,7 +65,6 @@
 
 use tidb_model::TableInfoHolder;
 use std::collections::BTreeMap;
-use tidb_mysql::PrivilegeType;
 use tidb_model::{DBInfo, GoShared, GoSharedPointerSlice, SchemaState, TableInfo};
 
 /// Go `table.Column`: the shared `*model.ColumnInfo` and its parsed
@@ -431,7 +430,7 @@ pub trait TableSource {
     /// Go `privilege.GetPrivilegeManager(b.ctx)`, which the planner asks for a
     /// `SQL SECURITY DEFINER` view's definer. `None` is Go's nil manager: no
     /// privilege is enforced, so nothing is verified.
-    fn privilege_verifier(&self) -> Option<&dyn PrivilegeVerifier> {
+    fn privilege_verifier(&self) -> Option<&crate::planner_view::DefinerVerifier> {
         None
     }
 
@@ -570,31 +569,6 @@ mod tests {
         assert_eq!(tbl.column_at(1).map(|c| c.read().name.original().to_owned()).as_deref(), Some("b"));
         assert!(tbl.column_at(9).is_none());
     }
-}
-
-/// Go `privilege.Manager.RequestVerificationWithUser`, which the planner asks
-/// while it expands a `SQL SECURITY DEFINER` view (`pm.RequestVerificationWithUser`).
-pub trait PrivilegeVerifier {
-    /// Whether `user` holds `privilege` on `column` of `database`.`table`.
-    fn request_verification_with_user(
-        &self,
-        database: &str,
-        table: &str,
-        column: &str,
-        privilege: PrivilegeType,
-        user: &tidb_parser::auth::UserIdentity,
-    ) -> bool;
-
-    /// Go `privilege.Manager.RequestVerification(activeRoles, ...)`: whether
-    /// the session's own account, with its active roles, holds `privilege`
-    /// on `database`.`table`.
-    fn request_verification(
-        &self,
-        database: &str,
-        table: &str,
-        column: &str,
-        privilege: PrivilegeType,
-    ) -> bool;
 }
 
 /// The latest domain infoschema (Go `sctx.GetLatestInfoSchema()`) as one

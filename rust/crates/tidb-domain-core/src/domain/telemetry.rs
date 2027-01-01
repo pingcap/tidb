@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use tidb_datatype::Datum;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use super::{Domain, DomainWorker, UsageWorkerStop};
 use crate::sys_session::DomainSysSession;
@@ -87,7 +87,7 @@ impl TelemetryWorker {
             Err(error) => {
                 tidb_logutil::bg_logger().warn(
                     "Initial telemetry run failed",
-                    &[Field::new("error", Value::Str(error.to_string()))],
+                    &[Field::string("error", error.to_string())],
                 );
                 return None;
             }
@@ -104,7 +104,7 @@ impl TelemetryWorker {
                 if let Err(error) = tidb_telemetry::initial_run(&mut session) {
                     tidb_logutil::bg_logger().warn(
                         "Initial telemetry run failed",
-                        &[Field::new("error", Value::Str(error))],
+                        &[Field::string("error", error)],
                     );
                 }
                 let mut next_report = Instant::now() + tidb_telemetry::REPORT_INTERVAL;
@@ -121,7 +121,7 @@ impl TelemetryWorker {
                         if let Err(error) = tidb_telemetry::report_usage_data(&mut session) {
                             tidb_logutil::bg_logger().warn(
                                 "TelemetryLoop retports usaged data failed",
-                                &[Field::new("error", Value::Str(error))],
+                                &[Field::string("error", error)],
                             );
                         }
                     }

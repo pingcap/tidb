@@ -534,7 +534,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         let store = ctx
             .txn_store()
             .ok_or_else(|| DriverError::unsupported("ADMIN CHECK INDEX reads through the statement's store"))?;
-        let client = crate::cop_client(store.as_ref())?;
+        let client = crate::cop_client(store.get_client())?;
         let start_ts = store.start_ts();
         let (init_cap, max_chunk_size) = ctx.executor_chunk_sizes();
         // Go `newBaseExecutor`: the session's `AllocPool`.
@@ -575,7 +575,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     fn admin_index_context(&mut self, database: String) -> Result<crate::admin_index_exec::AdminIndexContext, DriverError> {
         let ctx = self.statement_context(true);
         let store = crate::statement_store(&ctx);
-        let client = crate::cop_client(store.as_ref())?;
+        let client = crate::cop_client(store.get_client())?;
         let kv_storage = store
             .kv_storage()
             .ok_or_else(|| DriverError::unsupported("the store begins no new transaction"))?;
@@ -1154,7 +1154,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             }
             Ok((_, true)) => {
                 const TRUNCATED: &str = "Kill failed: Received a 32bits truncated ConnectionID, expect 64bits. Please execute 'KILL [CONNECTION | QUERY] ConnectionID' to send a Kill without truncating ConnectionID.";
-                tidb_logutil::bg_logger().warn(TRUNCATED, &[tidb_log::Field::new("conn", tidb_log::Value::U64(target))]);
+                tidb_logutil::bg_logger().warn(TRUNCATED, &[tidb_log::Field::uint("conn", target)]);
                 self.append_sql_warning(tidb_context::SqlWarn::with_code(
                     tidb_context::WarningLevel::Warning,
                     1105,
@@ -1203,9 +1203,9 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         tidb_logutil::bg_logger().info(
             "Killed remote connection",
             &[
-                tidb_log::Field::new("serverID", tidb_log::Value::U64(id.server_id)),
-                tidb_log::Field::new("conn", tidb_log::Value::U64(id.to_conn_id())),
-                tidb_log::Field::new("query", tidb_log::Value::Bool(query)),
+                tidb_log::Field::uint("serverID", id.server_id),
+                tidb_log::Field::uint("conn", id.to_conn_id()),
+                tidb_log::Field::bool("query", query),
             ],
         );
         Ok(())
@@ -1652,7 +1652,7 @@ pub fn kill_by_sql_stmt(
 pub(crate) fn execute_shutdown(connection_id: u64) {
     tidb_logutil::bg_logger().info(
         "execute shutdown statement",
-        &[tidb_log::Field::new("conn", tidb_log::Value::U64(connection_id))],
+        &[tidb_log::Field::uint("conn", connection_id)],
     );
     tidb_goruntime::go::spawn_os_thread(|| async_delay_shutdown(std::time::Duration::from_secs(1)));
 }
@@ -1673,8 +1673,8 @@ fn async_delay_shutdown(delay: std::time::Duration) {
     tidb_logutil::bg_logger().info(
         "Killing process as grace period is over",
         &[
-            tidb_log::Field::new("pid", tidb_log::Value::I64(i64::from(std::process::id()))),
-            tidb_log::Field::new("graceTime", tidb_log::Value::I64(config.graceful_wait_before_shutdown)),
+            tidb_log::Field::int("pid", std::process::id()),
+            tidb_log::Field::int("graceTime", config.graceful_wait_before_shutdown),
         ],
     );
     signal_hook::low_level::raise(signal_hook::consts::SIGKILL).expect("SIGKILL this process");

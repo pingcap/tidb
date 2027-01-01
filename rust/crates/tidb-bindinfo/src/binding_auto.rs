@@ -18,7 +18,7 @@
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_sqlescape::SqlArg;
 
 use crate::binding::Binding;
@@ -206,7 +206,7 @@ fn get_binding_plan_info(
                 Err(error) => {
                     binding_logger().error(
                         "get plan digest failed",
-                        &[Field::new("bind_sql", Value::Str(binding.bind_sql)), tidb_logutil::zap_error(error)],
+                        &[Field::string("bind_sql", binding.bind_sql), tidb_logutil::zap_error(error)],
                     );
                     continue;
                 }
@@ -217,7 +217,7 @@ fn get_binding_plan_info(
             Err(error) => {
                 binding_logger().error(
                     "get plan execution info failed",
-                    &[Field::new("plan_digest", Value::Str(binding.plan_digest)), tidb_logutil::zap_error(error)],
+                    &[Field::string("plan_digest", binding.plan_digest), tidb_logutil::zap_error(error)],
                 );
                 continue;
             }
@@ -260,7 +260,7 @@ fn get_binding_plan_digest(sctx: &dyn BindingSessionContext, schema: &str, bindi
                 binding_logger().error(
                     "panic when filling plan digest for binding",
                     &[
-                        Field::new("binding_sql", Value::Str(binding_sql.to_owned())),
+                        Field::string("binding_sql", binding_sql),
                         tidb_logutil::panic_field("panic", &*panic),
                     ],
                 );

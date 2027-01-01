@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup::{CipherInfo, File, StorageBackend};
 use tidb_proto::{import_sstpb, kvrpcpb, metapb};
 
@@ -102,19 +102,13 @@ fn build_worker_token_channel(size: usize) -> TokenCh {
     let size = if size == 0 {
         tidb_log::warn(
             "build worker token channel: size is 0, set to default value",
-            &[Field::new(
-                "new size",
-                Value::I64(DEFAULT_WORKER_TOKEN_CHANNEL_SIZE as i64),
-            )],
+            &[Field::int("new size", DEFAULT_WORKER_TOKEN_CHANNEL_SIZE as i64)],
         );
         DEFAULT_WORKER_TOKEN_CHANNEL_SIZE
     } else if size > MAX_WORKER_TOKEN_CHANNEL_SIZE {
         tidb_log::warn(
             "build worker token channel: size is greater than max value, set to max value",
-            &[Field::new(
-                "new size",
-                Value::I64(MAX_WORKER_TOKEN_CHANNEL_SIZE as i64),
-            )],
+            &[Field::int("new size", MAX_WORKER_TOKEN_CHANNEL_SIZE as i64)],
         );
         MAX_WORKER_TOKEN_CHANNEL_SIZE
     } else {
@@ -412,7 +406,7 @@ impl SnapFileImporter {
             Err(err) => {
                 tidb_log::warn(
                     "failed to check peer download retry support, fallback to legacy download retry",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 false
             }
@@ -491,7 +485,7 @@ impl SnapFileImporter {
                     let msg = v.string();
                     tidb_log::debug(
                         "failpoint restore-storage-error injected.",
-                        &[Field::new("msg", Value::Str(msg.clone()))],
+                        &[Field::string("msg", msg.clone())],
                     );
                     res = res.and_then(|_| Err(errors::errorf(msg)));
                 }
@@ -537,10 +531,7 @@ impl SnapFileImporter {
                 "download file skipped",
                 &[
                     region_field(&region.region),
-                    Field::new(
-                        "error",
-                        Value::Str(errors::ERR_KV_REWRITE_RULE_NOT_FOUND.to_string()),
-                    ),
+                    Field::string("error", errors::ERR_KV_REWRITE_RULE_NOT_FOUND.to_string()),
                 ],
             );
             return Ok(None);
@@ -696,12 +687,9 @@ impl SnapFileImporter {
                 tidb_log::warn(
                     "download file skipped",
                     &[
-                        Field::new("filename", Value::Str(file_name.clone())),
+                        Field::string("filename", file_name.clone()),
                         region_field(&region.region),
-                        Field::new(
-                            "error",
-                            Value::Str(errors::ERR_KV_RANGE_IS_EMPTY.to_string()),
-                        ),
+                        Field::string("error", errors::ERR_KV_RANGE_IS_EMPTY.to_string()),
                     ],
                 );
                 continue;
@@ -722,14 +710,11 @@ impl SnapFileImporter {
             tidb_log::debug(
                 "download from peer",
                 &[
-                    Field::new("filename", Value::Str(file_name.clone())),
+                    Field::string("filename", file_name.clone()),
                     region_field(&region.region),
-                    Field::new(
-                        "peer",
-                        Value::Str(format!("{{id:{} store_id:{}}}", peer.id, peer.store_id)),
-                    ),
-                    Field::new("resp-isempty", Value::Bool(resp.is_empty)),
-                    Field::new("resp-crc32", Value::U64(u64::from(resp.crc32))),
+                    Field::string("peer", format!("{{id:{} store_id:{}}}", peer.id, peer.store_id)),
+                    Field::bool("resp-isempty", resp.is_empty),
+                    Field::uint("resp-crc32", resp.crc32),
                 ],
             );
         }
@@ -770,7 +755,7 @@ impl SnapFileImporter {
                     "finish ingesting into a region.",
                     &[
                         region_field(&info.region),
-                        Field::new("sst", Value::I64(download_metas.len() as i64)),
+                        Field::int("sst", download_metas.len()),
                     ],
                 );
                 return Ok(());
@@ -809,7 +794,7 @@ impl SnapFileImporter {
                     "ingest sst returns not leader error, retry it",
                     &[
                         region_field(&info.region),
-                        Field::new("newLeader", Value::Str(format!("{:?}", new_info.leader))),
+                        Field::string("newLeader", format!("{:?}", new_info.leader)),
                     ],
                 );
                 info = new_info;
@@ -885,14 +870,14 @@ fn up_store_ids(stores: &[metapb::Store]) -> Vec<u64> {
 }
 
 fn region_field(region: &metapb::Region) -> Field {
-    Field::new(
+    Field::string(
         "region",
-        Value::Str(format!(
+        format!(
             "{{ID: {}, startKey: {}, endKey: {}}}",
             region.id,
             tidb_redact::key(&region.start_key),
             tidb_redact::key(&region.end_key)
-        )),
+        ),
     )
 }
 
@@ -1024,10 +1009,10 @@ impl FileImporter for SnapFileImporter {
                 tidb_log::debug(
                     "scan regions",
                     &[
-                        Field::new("start key", Value::Str(tidb_redact::key_owned(&start_key))),
-                        Field::new("end key", Value::Str(tidb_redact::key_owned(&end_key))),
-                        Field::new("count", Value::I64(regions.len() as i64)),
-                        Field::new("pool size", Value::I64(1)),
+                        Field::string("start key", tidb_redact::key_owned(&start_key)),
+                        Field::string("end key", tidb_redact::key_owned(&end_key)),
+                        Field::int("count", regions.len()),
+                        Field::int("pool size", 1),
                     ],
                 );
                 for info in &regions {
@@ -1038,7 +1023,7 @@ impl FileImporter for SnapFileImporter {
                                 "download file failed, retry later",
                                 &[
                                     region_field(&info.region),
-                                    Field::new("error", Value::Str(err.to_string())),
+                                    Field::string("error", err.to_string()),
                                 ],
                             );
                         })?;
@@ -1047,7 +1032,7 @@ impl FileImporter for SnapFileImporter {
                             "ingest file failed, retry later",
                             &[
                                 region_field(&info.region),
-                                Field::new("error", Value::Str(err.to_string())),
+                                Field::string("error", err.to_string()),
                             ],
                         );
                     })?;
@@ -1061,17 +1046,14 @@ impl FileImporter for SnapFileImporter {
                 "import sst file failed after retry, stop the whole progress",
                 &[
                     zap_batch_backup_file_set(backup_file_sets),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::string("error", err.to_string()),
                 ],
             );
             return Err(err);
         }
         tidb_log::debug(
             "import files done",
-            &[Field::new(
-                "take",
-                Value::Duration(import_begin.elapsed().as_nanos() as i64),
-            )],
+            &[Field::duration("take", import_begin.elapsed())],
         );
         for (i, cb) in delay_cbs.into_iter().enumerate() {
             cb().map_err(|err| {
@@ -1103,7 +1085,7 @@ impl FileImporter for SnapFileImporter {
             if let Err(err) = f(self) {
                 tidb_log::warn(
                     "failed on close snap importer",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
             }
         }

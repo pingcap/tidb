@@ -449,9 +449,9 @@ fn load_columns(table: &TableInfo, columns: &[GoShared<tidb_model::ColumnInfo>])
                 &[
                     tidb_log::Field::string("table", table.name.original()),
                     tidb_log::Field::string("column", column.name.original()),
-                    tidb_log::Field::new("index", tidb_log::Value::I64(i as i64)),
-                    tidb_log::Field::new("offset", tidb_log::Value::I64(column.offset)),
-                    tidb_log::Field::new("columnNumber", tidb_log::Value::I64(table.columns.len() as i64)),
+                    tidb_log::Field::int("index", i as i64),
+                    tidb_log::Field::int("offset", column.offset),
+                    tidb_log::Field::int("columnNumber", table.columns.len()),
                 ],
             );
         }

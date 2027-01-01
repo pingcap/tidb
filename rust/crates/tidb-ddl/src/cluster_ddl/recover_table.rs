@@ -206,7 +206,7 @@ fn set_recover_gc_barrier(
             tidb_ddl_logutil::ddl_logger().warn(
                 "PD does not support SetGCBarrier, skip setting recover GC barrier",
                 &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
+                    tidb_log::Field::int("jobID", job_id),
                     tidb_logutil::zap_error(&error),
                 ],
             );

@@ -212,7 +212,7 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
             }),
             tidb_ast::Stmt::Dml(dml) => match &**dml {
                 tidb_ast::DmlStmt::Insert(_) => Err(advisor_error(
-                    "runtime error: invalid memory address or nil pointer dereference",
+                    tidb_goruntime::go_runtime::NIL_POINTER_DEREFERENCE,
                 )),
                 tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_) => {
                     let (verb, table) = match &**dml {
@@ -229,7 +229,7 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
             tidb_ast::Stmt::Admin(admin) => Err(advisor_error(match &**admin {
                 tidb_ast::AdminStmt::Explain(_) => "plan is not a physical plan: *core.Explain",
                 tidb_ast::AdminStmt::AnalyzeTable(_) => {
-                    "runtime error: invalid memory address or nil pointer dereference"
+                    tidb_goruntime::go_runtime::NIL_POINTER_DEREFERENCE
                 }
                 _ => "plan is not a physical plan: *core.Simple",
             })),

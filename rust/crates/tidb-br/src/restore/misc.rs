@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::TableInfo;
 
 use crate::errors::{self, Result};
@@ -146,8 +146,8 @@ pub fn get_ts_with_retry(ctx: &Context, pd_client: &dyn PdClient) -> Result<u64>
                     tidb_log::warn(
                         "failed to get TS, retry it",
                         &[
-                            Field::new("retry time", Value::U64(u64::from(retry))),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::uint("retry time", retry),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     Err(err)
@@ -159,7 +159,7 @@ pub fn get_ts_with_retry(ctx: &Context, pd_client: &dyn PdClient) -> Result<u64>
     if let Err(err) = &res {
         tidb_log::error(
             "failed to get TS",
-            &[Field::new("error", Value::Str(err.to_string()))],
+            &[Field::string("error", err.to_string())],
         );
     }
     res.map(|()| start_ts)

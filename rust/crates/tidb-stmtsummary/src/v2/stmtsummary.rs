@@ -871,8 +871,8 @@ impl StmtSummary {
             tidb_logutil::bg_logger().warn(
                 "stmt summary evicted log dropped records",
                 &[
-                    tidb_log::Field::new("dropped_total", tidb_log::Value::U64(current)),
-                    tidb_log::Field::new("since_last_report", tidb_log::Value::U64(current - last)),
+                    tidb_log::Field::uint("dropped_total", current),
+                    tidb_log::Field::uint("since_last_report", current - last),
                 ],
             );
             current

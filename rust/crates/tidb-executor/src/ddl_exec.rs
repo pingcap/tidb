@@ -14,7 +14,7 @@ use tidb_sessionctx::StmtContext;
 
 use tidb_ast::{DdlStmt, Stmt};
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_terror::MysqlError;
 
 use crate::{DriverError, StmtOutput};
@@ -430,22 +430,22 @@ pub trait DdlExec: Sized {
         let mut columnar_gate_checked = false;
         let (mut origin_version, mut pending_count, mut force_check) = (0_i64, 0_u32, false);
         let logger = tidb_ddl_logutil::ddl_logger();
-        let schema_id = Field::new("schemaID", Value::I64(database_id));
+        let schema_id = Field::int("schemaID", database_id);
         logger.info(
             "start batch add TiFlash replicas",
-            &[Field::new("total", Value::I64(total as i64)), schema_id.clone()],
+            &[Field::int("total", total as i64), schema_id.clone()],
         );
         let abort = |killed: u32| {
             logger.info(
                 "abort batch add TiFlash replica",
-                &[schema_id.clone(), Field::new("isKilled", Value::U64(killed.into()))],
+                &[schema_id.clone(), Field::uint("isKilled", killed)],
             );
         };
         for table in tables {
             let table = table.read();
             let table_fields = || {
                 vec![
-                    Field::new("tableID", Value::I64(table.id)),
+                    Field::int("tableID", table.id),
                     schema_id.clone(),
                     Field::string("tableName", table.name.original()),
                     Field::string("schemaName", schema.as_str()),
@@ -557,14 +557,14 @@ pub trait DdlExec: Sized {
             wait = std::time::Duration::from_millis(200);
         });
         let logger = tidb_ddl_logutil::ddl_logger();
-        let schema_id = Field::new("schemaID", Value::I64(schema_id));
-        let table_id = Field::new("tableID", Value::I64(table_id));
+        let schema_id = Field::int("schemaID", schema_id);
+        let table_id = Field::int("tableID", table_id);
         for _ in 0..retry {
             let (done, killed) = tidb_ddl_build::ddl_executor::is_session_done(killer);
             if done {
                 logger.info(
                     "abort batch add TiFlash replica",
-                    &[schema_id.clone(), Field::new("isKilled", Value::U64(killed.into()))],
+                    &[schema_id.clone(), Field::uint("isKilled", killed)],
                 );
                 return (true, origin_version, pending_count, false, killed);
             }
@@ -580,8 +580,8 @@ pub trait DdlExec: Sized {
             logger.info(
                 "too many unavailable tables, wait",
                 &[
-                    Field::new("threshold", Value::U64(threshold.into())),
-                    Field::new("currentPendingCount", Value::U64(pending_count.into())),
+                    Field::uint("threshold", threshold),
+                    Field::uint("currentPendingCount", pending_count),
                     schema_id.clone(),
                     table_id.clone(),
                     Field::duration("time", wait),

@@ -401,14 +401,14 @@ impl TaskExecutor {
                 bg_logger().warn(
                     "task timed out, continue in background",
                     &[
-                        Field::new("task", Value::Str(name)),
-                        Field::new("exec_start", Value::Str(task_start.format_date_time())),
+                        Field::string("task", name),
+                        Field::string("exec_start", task_start.format_date_time()),
                         Field::new("timeout", Value::Duration(timeout)),
-                        Field::new("running_count", Value::I64(self.metrics.gauges.running_count.load(Ordering::SeqCst))),
-                        Field::new("waiting_count", Value::I64(self.metrics.gauges.waiting_count.load(Ordering::SeqCst))),
-                        Field::new(
+                        Field::int("running_count", self.metrics.gauges.running_count.load(Ordering::SeqCst)),
+                        Field::int("waiting_count", self.metrics.gauges.waiting_count.load(Ordering::SeqCst)),
+                        Field::int(
                             "timed_out_running_count",
-                            Value::I64(self.metrics.gauges.timed_out_running_count.load(Ordering::SeqCst)),
+                            self.metrics.gauges.timed_out_running_count.load(Ordering::SeqCst),
                         ),
                     ],
                 );
@@ -443,7 +443,7 @@ fn safe_execute(task_name: &str, task: TaskFn) -> Result<(), String> {
             let message = tidb_logutil::panic_text(&*panic);
             bg_logger().error(
                 "task panicked in executor",
-                &[Field::new("task", Value::Str(task_name.to_owned())), Field::new("panic", Value::Str(message.clone())), tidb_logutil::zap_stack()],
+                &[Field::string("task", task_name), Field::string("panic", message.clone()), tidb_logutil::zap_stack()],
             );
             Err(format!("task panicked, task={task_name}, panic={message}"))
         }

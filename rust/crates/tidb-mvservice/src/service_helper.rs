@@ -112,9 +112,9 @@ fn exec_rc_restricted_sql_with_session(sctx: &dyn MVServiceSessionContext, sql: 
         bg_logger().warn(
             "execute restricted SQL failed",
             &[
-                Field::new("sql", Value::Str(sql.to_owned())),
-                Field::new("param_count", Value::I64(args.len() as i64)),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::string("sql", sql),
+                Field::int("param_count", args.len()),
+                Field::string("error", err.to_string()),
             ],
         );
     })
@@ -357,7 +357,7 @@ pub(crate) fn get_global_system_var_best_effort(sctx: &dyn MVServiceSessionConte
         Err(err) => {
             bg_logger().warn(
                 "mv service: failed to read global session var, fallback to current session value",
-                &[Field::new("var", Value::Str(name.to_owned())), Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("var", name), Field::string("error", err.to_string())],
             );
             None
         }
@@ -381,9 +381,9 @@ fn apply_mv_maintenance_session_var_best_effort(
         Err(err) => bg_logger().warn(
             "mv service: failed to apply session var from global setting, fallback to current session value",
             &[
-                Field::new("var", Value::Str(name.to_owned())),
-                Field::new("value", Value::Str(target)),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::string("var", name),
+                Field::string("value", target),
+                Field::string("error", err.to_string()),
             ],
         ),
     }
@@ -395,9 +395,9 @@ fn restore_session_vars(sctx: &dyn MVServiceSessionContext, restores: Vec<(Strin
             bg_logger().warn(
                 "mv service: failed to restore session var after maintenance",
                 &[
-                    Field::new("var", Value::Str(name)),
-                    Field::new("origin", Value::Str(origin)),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::string("var", name),
+                    Field::string("origin", origin),
+                    Field::string("error", err.to_string()),
                 ],
             );
         }
@@ -492,7 +492,7 @@ impl ServiceHelper {
             Err(err) => {
                 bg_logger().warn(
                     "mv service: failed to parse mlog auto analyze window",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 return false;
             }
@@ -624,7 +624,7 @@ pub(crate) fn try_backoff_mv_task_manual_cancel(
                 Ok((_, false)) => {}
                 Err(err) => bg_logger().warn(
                     "derive materialized view task next schedule after manual cancel failed, fallback to cooldown",
-                    &[Field::new("object_id", Value::I64(object_id)), Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::int("object_id", object_id), Field::string("error", err.to_string())],
                 ),
             }
             exec_rc_restricted_sql_with_session(sctx, update_sql, &[applied_next_arg, SqlArg::Signed(object_id)])?;
@@ -669,9 +669,9 @@ fn derive_mv_refresh_manual_cancel_next_time(
         bg_logger().error(
             "refresh MV manual cancel backoff: automatic refresh schedule disabled because NEXT expression evaluated to NULL, updating NEXT_REFRESH_UNIX_SECONDS to NULL",
             &[
-                Field::new("schemaName", Value::Str(sctx.schema_name_by_id(meta.db_id).unwrap_or_default())),
-                Field::new("tableName", Value::Str(meta.name.original().to_owned())),
-                Field::new("refreshNext", Value::Str(info.refresh_next.clone())),
+                Field::string("schemaName", sctx.schema_name_by_id(meta.db_id).unwrap_or_default()),
+                Field::string("tableName", meta.name.original()),
+                Field::string("refreshNext", info.refresh_next.clone()),
             ],
         );
     }
@@ -694,9 +694,9 @@ fn derive_mlog_purge_manual_cancel_next_time(
         bg_logger().error(
             "purge MV log manual cancel backoff: automatic purge schedule disabled because NEXT expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
             &[
-                Field::new("schemaName", Value::Str(sctx.schema_name_by_id(meta.db_id).unwrap_or_default())),
-                Field::new("tableName", Value::Str(meta.name.original().to_owned())),
-                Field::new("purgeNext", Value::Str(info.purge_next.clone())),
+                Field::string("schemaName", sctx.schema_name_by_id(meta.db_id).unwrap_or_default()),
+                Field::string("tableName", meta.name.original()),
+                Field::string("purgeNext", info.purge_next.clone()),
             ],
         );
     }
@@ -785,11 +785,11 @@ impl MVTaskHandler for ServiceHelper {
             bg_logger().warn(
                 "refresh materialized view failed",
                 &[
-                    Field::new("mview_id", Value::I64(mview_id)),
-                    Field::new("schema", Value::Str(names.0)),
-                    Field::new("mview", Value::Str(names.1)),
+                    Field::int("mview_id", mview_id),
+                    Field::string("schema", names.0),
+                    Field::string("mview", names.1),
                     Field::new("elapsed", Value::Duration(mvs_since(&start_at))),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::string("error", err.to_string()),
                 ],
             );
         }
@@ -847,11 +847,11 @@ impl MVTaskHandler for ServiceHelper {
             bg_logger().warn(
                 "purge materialized view log failed",
                 &[
-                    Field::new("mvlog_id", Value::I64(mlog_id)),
-                    Field::new("base_table_schema", Value::Str(names.0)),
-                    Field::new("base_table_name", Value::Str(names.1)),
+                    Field::int("mvlog_id", mlog_id),
+                    Field::string("base_table_schema", names.0),
+                    Field::string("base_table_name", names.1),
                     Field::new("elapsed", Value::Duration(mvs_since(&start_at))),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::string("error", err.to_string()),
                 ],
             );
         }
@@ -1398,9 +1398,9 @@ pub fn read_mlog_auto_analyze_ratio(sctx: &dyn MVServiceSessionContext) -> f64 {
             bg_logger().warn(
                 "mv service: failed to parse mlog auto analyze ratio, fallback to default",
                 &[
-                    Field::new("var", Value::Str(tidb_vardef::tidb_vars::TIDB_MLOG_AUTO_ANALYZE_RATIO.to_owned())),
-                    Field::new("value", Value::Str(text)),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::string("var", tidb_vardef::tidb_vars::TIDB_MLOG_AUTO_ANALYZE_RATIO),
+                    Field::string("value", text),
+                    Field::string("error", err.to_string()),
                 ],
             );
             default

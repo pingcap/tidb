@@ -22,7 +22,7 @@ use tidb_dxf::{step_2_str, Modification, Step, Task, TaskBase, STEP_DONE, STEP_I
 use tidb_dxf_scheduler::{BaseScheduler, CleanUpRoutine, Error, Extension, Param, Scheduler};
 use tidb_dxf_storage::TaskHandle;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::proto::{SubtaskMeta, TaskMeta};
 
@@ -42,7 +42,7 @@ pub fn new_scheduler(ctx: &Context, task: Task, param: Param) -> Arc<SchedulerIm
     let task_id = task.base.id;
     Arc::new_cyclic(|this| SchedulerImpl {
         base: BaseScheduler::new(ctx, task, param),
-        logger: tidb_logutil::bg_logger().with_fields(&[Field::new("taskID", Value::I64(task_id))]),
+        logger: tidb_logutil::bg_logger().with_fields(&[Field::int("taskID", task_id)]),
         subtask_count: AtomicIsize::new(0),
         this: this.clone(),
     })
@@ -149,7 +149,7 @@ pub struct PostCleanupImpl;
 
 impl CleanUpRoutine for PostCleanupImpl {
     fn clean_up(&self, _: &Context, task: &mut Task) -> Result<(), Error> {
-        tidb_logutil::bg_logger().info("clean up task", &[Field::new("taskID", Value::I64(task.base.id))]);
+        tidb_logutil::bg_logger().info("clean up task", &[Field::int("taskID", task.base.id)]);
         Ok(())
     }
 }

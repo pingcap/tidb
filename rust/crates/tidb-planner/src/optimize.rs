@@ -22,7 +22,7 @@
 //!
 //! One round -- Go's `buildLogicalPlan`, `CheckPrivilege` /
 //! `CheckTableLock` and `core.DoOptimize` with the plan's cost -- is the
-//! caller's [`LogicalPlanRounds::build_and_optimize`], over the statement's
+//! caller's [`QueryRounds::build_and_optimize`], over the statement's
 //! catalog and its subquery evaluation.
 //!
 //! Go `pkg/planner/optimize.go`'s statement planning over a query:
@@ -44,27 +44,6 @@ use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_sessionctx::StmtContext;
-
-/// The statement's rounds as Go's `optimize` runs them.
-pub trait LogicalPlanRounds {
-    /// One build of the statement's plan under `ctx` with Go `adjustFlag`
-    /// applied to the builder's optimization flag: Go `buildLogicalPlan`,
-    /// the statement's privilege check (once), and `core.DoOptimize`, with
-    /// the physical plan's cost.
-    fn build_and_optimize(
-        &mut self,
-        ctx: &StmtContext,
-        opt_flag_adjust: fn(u64) -> u64,
-    ) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError>;
-
-    /// Go `buildLogicalPlan` starts every round's `PlanID`, `PlanColumnID`
-    /// and `MapScalarSubQ` where the first round started: remembers them.
-    fn save_round_start(&mut self);
-
-    /// Puts the plan and column ids and the scalar subqueries back where the
-    /// first round started.
-    fn restore_round_start(&mut self);
-}
 
 /// Go `alternativeRound`: one more build of the statement's plan that
 /// `optimize` costs against the first.
@@ -230,7 +209,7 @@ struct BestPlan {
 /// kept in `best_plan` when it is the first or the cheapest so far.
 fn keep_cheapest_round(
     ctx: &StmtContext,
-    rounds: &mut dyn LogicalPlanRounds,
+    rounds: &mut QueryRounds<'_, '_>,
     best_plan: &mut Option<BestPlan>,
     opt_flag_adjust: fn(u64) -> u64,
 ) -> Result<(), PlanError> {
@@ -269,16 +248,16 @@ fn recover_planner_panic<T>(operation: impl FnOnce() -> Result<T, PlanError>) ->
 /// Go `optimize`'s logical-plan rounds: the first round, then each enabled
 /// alternative round, the cheapest plan winning. Every alternative round is
 /// off without `tidb_opt_enable_alternative_logical_plans`.
-pub fn optimize(
+pub(crate) fn optimize(
     ctx: &StmtContext,
-    rounds: &mut dyn LogicalPlanRounds,
+    rounds: &mut QueryRounds<'_, '_>,
 ) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
     recover_planner_panic(|| optimize_rounds(ctx, rounds))
 }
 
 fn optimize_rounds(
     ctx: &StmtContext,
-    rounds: &mut dyn LogicalPlanRounds,
+    rounds: &mut QueryRounds<'_, '_>,
 ) -> Result<(LogicalPlan, PhysicalPlan), PlanError> {
     if !ctx.enable_alternative_logical_plans() {
         return rounds
@@ -969,7 +948,7 @@ pub fn build_and_optimize_logical_plan_round(
 /// One statement's planning rounds over its builder parts (Go
 /// `buildAndOptimizeLogicalPlanRound`, which
 /// [`crate::optimize::optimize`] runs once per round).
-struct QueryRounds<'q, 'v> {
+pub(crate) struct QueryRounds<'q, 'v> {
     parts: &'q BuilderParts<'q>,
     query: &'q tidb_ast::QueryStmt,
     visits: BuildVisits<'v>,
@@ -980,7 +959,11 @@ struct QueryRounds<'q, 'v> {
     round_start: (i32, i64, usize),
 }
 
-impl crate::optimize::LogicalPlanRounds for QueryRounds<'_, '_> {
+impl QueryRounds<'_, '_> {
+    /// One build of the statement's plan under `ctx` with Go `adjustFlag`
+    /// applied to the builder's optimization flag: Go `buildLogicalPlan`,
+    /// the statement's privilege check (once), and `core.DoOptimize`, with
+    /// the physical plan's cost.
     fn build_and_optimize(
         &mut self,
         ctx: &StmtContext,
@@ -997,6 +980,8 @@ impl crate::optimize::LogicalPlanRounds for QueryRounds<'_, '_> {
         )
     }
 
+    /// Go `buildLogicalPlan` starts every round's `PlanID`, `PlanColumnID`
+    /// and `MapScalarSubQ` where the first round started: remembers them.
     fn save_round_start(&mut self) {
         self.round_start = (
             self.parts.plan_ids.current(),
@@ -1005,6 +990,8 @@ impl crate::optimize::LogicalPlanRounds for QueryRounds<'_, '_> {
         );
     }
 
+    /// Puts the plan and column ids and the scalar subqueries back where the
+    /// first round started.
     fn restore_round_start(&mut self) {
         let (plan_id, column_id, scalar_subqueries) = self.round_start;
         self.parts.plan_ids.store(plan_id);
@@ -1927,7 +1914,7 @@ pub fn gen_brief_plan(
     let digest = crate::flat_plan::normalize_flat_plan(ctx, &physical, catalog).1.to_string();
     let hints = crate::plan_hint::gen_hints_from_physical_plan(
         &physical,
-        &crate::flat_plan::CatalogHints(catalog),
+        catalog,
         &ctx.block_as_names(),
     );
     // Go `ExplainFlatPlanInRowFormat(FlattenPhysicalPlan(p, false), brief)`

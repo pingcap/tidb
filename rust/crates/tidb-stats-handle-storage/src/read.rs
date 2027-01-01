@@ -966,8 +966,8 @@ fn convert_bound_from_blob(blob: Vec<u8>, tp: &FieldType) -> Result<Datum, SqlEx
             tidb_logutil::bg_logger().warn(
                 "bound in stats exceeds the bit length",
                 &[
-                    tidb_log::Field::new("bound", tidb_log::Value::U64(uint_value)),
-                    tidb_log::Field::new("flen", tidb_log::Value::I64(i64::from(flen))),
+                    tidb_log::Field::uint("bound", uint_value),
+                    tidb_log::Field::int("flen", flen),
                 ],
             );
             too_long = Some(format!("Data Too Long, field len {flen}"));

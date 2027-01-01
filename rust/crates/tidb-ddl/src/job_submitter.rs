@@ -267,7 +267,7 @@ impl<S: StoreClient> SubmitLoop<S> {
                 Err((error, unmerged)) => {
                     tidb_ddl_logutil::ddl_logger().warn(
                         "failed to merge create table jobs",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(format!("{error:?}")))],
+                        &[tidb_log::Field::string("error", format!("{error:?}"))],
                     );
                     job_ws = unmerged;
                 }
@@ -293,9 +293,9 @@ impl<S: StoreClient> SubmitLoop<S> {
             Ok(()) => tidb_ddl_logutil::ddl_logger().info(
                 "add DDL jobs",
                 &[
-                    tidb_log::Field::new("batch count", tidb_log::Value::I64(job_ws.len() as i64)),
+                    tidb_log::Field::int("batch count", job_ws.len()),
                     jobs,
-                    tidb_log::Field::new("fast_create", tidb_log::Value::Bool(fast_create)),
+                    tidb_log::Field::bool("fast_create", fast_create),
                 ],
             ),
         }
@@ -387,9 +387,9 @@ fn merge_create_table_jobs(
                     tidb_ddl_logutil::ddl_logger().info(
                         "merge create table jobs",
                         &[
-                            tidb_log::Field::new("schema", tidb_log::Value::Str(schema.clone())),
-                            tidb_log::Field::new("total", tidb_log::Value::I64(total as i64)),
-                            tidb_log::Field::new("batch_size", tidb_log::Value::I64(batch_size as i64)),
+                            tidb_log::Field::string("schema", schema.clone()),
+                            tidb_log::Field::int("total", total as i64),
+                            tidb_log::Field::int("batch_size", batch_size as i64),
                         ],
                     );
                     res_job_ws.push(merged);

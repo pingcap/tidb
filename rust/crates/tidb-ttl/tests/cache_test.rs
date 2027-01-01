@@ -1705,12 +1705,15 @@ impl tidb_syssession::SessionVarsProvider for GlobalTimeZoneContext {
     }
 }
 
+impl tidb_infoschema::LatestInfoSchema for GlobalTimeZoneContext {
+    fn get_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        unimplemented!()
+    }
+}
+
 impl tidb_ttl::session::SessionContext for GlobalTimeZoneContext {
     fn get_store(&self) -> tidb_ttl::session::Store {
         None
-    }
-    fn get_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
-        unimplemented!()
     }
     fn get_txn_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema> {
         unimplemented!()

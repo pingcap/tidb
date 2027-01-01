@@ -137,9 +137,9 @@ impl ServerConsistentHash {
                     bg_logger().warn(
                         "get local TiDB server info failed, retrying after backoff",
                         &[
-                            Field::new("attempt", Value::I64(attempt)),
+                            Field::int("attempt", attempt),
                             Field::new("backoff", Value::Duration(wait_dur)),
-                            Field::new("error", Value::Str(err)),
+                            Field::string("error", err),
                         ],
                     );
                     tidb_goruntime::select! {
@@ -147,10 +147,10 @@ impl ServerConsistentHash {
                             bg_logger().warn(
                                 "stop initializing server consistent hash because context is done",
                                 &[
-                                    Field::new("attempt", Value::I64(attempt)),
-                                    Field::new(
+                                    Field::int("attempt", attempt),
+                                    Field::string(
                                         "context_error",
-                                        Value::Str(self.ctx.err().map(|err| err.to_string()).unwrap_or_default()),
+                                        self.ctx.err().map(|err| err.to_string()).unwrap_or_default(),
                                     ),
                                 ],
                             );
@@ -173,12 +173,12 @@ impl ServerConsistentHash {
                 bg_logger().warn(
                     "get available TiDB nodes failed",
                     &[
-                        Field::new("old_server_count", Value::I64(old_srv_cnt as i64)),
-                        Field::new(
+                        Field::int("old_server_count", old_srv_cnt as i64),
+                        Field::string(
                             "context_error",
-                            Value::Str(self.ctx.err().map(|err| err.to_string()).unwrap_or_default()),
+                            self.ctx.err().map(|err| err.to_string()).unwrap_or_default(),
                         ),
-                        Field::new("error", Value::Str(err.clone())),
+                        Field::string("error", err.clone()),
                     ],
                 );
                 return Err(err);

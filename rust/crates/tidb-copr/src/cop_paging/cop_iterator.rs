@@ -192,7 +192,7 @@ impl tidb_memory::ActionOnExceed for RateLimitAction {
             self.set_enabled(false);
             tidb_logutil::bg_logger().info(
                 "memory exceeds quota, rateLimitAction delegate to fallback action",
-                &[tidb_log::Field::new("total token count", tidb_log::Value::U64(self.total_token_num as u64))],
+                &[tidb_log::Field::uint("total token count", self.total_token_num as u64)],
             );
             drop(cond);
             self.base.trigger_fall_back_action(tracker);
@@ -207,10 +207,10 @@ impl tidb_memory::ActionOnExceed for RateLimitAction {
         tidb_logutil::bg_logger().info(
             "memory exceeds quota, destroy one token now.",
             &[
-                tidb_log::Field::new("consumed", tidb_log::Value::I64(tracker.bytes_consumed())),
-                tidb_log::Field::new("quota", tidb_log::Value::I64(tracker.get_bytes_limit())),
-                tidb_log::Field::new("total token count", tidb_log::Value::U64(self.total_token_num as u64)),
-                tidb_log::Field::new("remaining token count", tidb_log::Value::U64(cond.remaining_token_num as u64)),
+                tidb_log::Field::int("consumed", tracker.bytes_consumed()),
+                tidb_log::Field::int("quota", tracker.get_bytes_limit()),
+                tidb_log::Field::uint("total token count", self.total_token_num as u64),
+                tidb_log::Field::uint("remaining token count", cond.remaining_token_num as u64),
             ],
         );
         cond.exceeded = true;

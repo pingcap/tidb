@@ -22,7 +22,7 @@ use tidb_kv::driver::tikv_store::block_on_pd;
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::Mutex;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tikv_client::pd_http;
 
 /// Go `TiFlashReplicaManager`, the operations this node calls.
@@ -450,7 +450,7 @@ impl MockTiFlash {
                 tidb_goruntime::proc::sleep(delay);
                 info(
                     "TiFlash replica is available after delay",
-                    &[Field::new("duration", Value::Str(format!("{delay:?}")))],
+                    &[Field::string("duration", format!("{delay:?}"))],
                 );
                 synced(&mut state.lock().unwrap_or_else(PoisonError::into_inner));
             });
@@ -929,8 +929,8 @@ pub fn collect_columnar_status(
         info(
             "columnar status not ready",
             &[
-                Field::new("ready", Value::U64(columnar_status.ready)),
-                Field::new("total", Value::U64(columnar_status.total)),
+                Field::uint("ready", columnar_status.ready),
+                Field::uint("total", columnar_status.total),
             ],
         );
     }
@@ -957,8 +957,8 @@ fn columnar_progress(
             tidb_logutil::bg_logger().error(
                 "Fail to get columnar status from TiKV.",
                 &[
-                    Field::new("tableID", Value::I64(table_id)),
-                    Field::new("addr", Value::Str(addr.clone())),
+                    Field::int("tableID", table_id),
+                    Field::string("addr", addr.clone()),
                 ],
             );
             // If the store is not tombstone, return error
@@ -1036,8 +1036,8 @@ pub fn compute_tiflash_status(body: &str) -> Result<Vec<i64>, String> {
         tidb_logutil::bg_logger().warn(
             "ComputeTiFlashStatus count check failed",
             &[
-                Field::new("claim", Value::I64(expected)),
-                Field::new("real", Value::I64(regions.len() as i64)),
+                Field::int("claim", expected),
+                Field::int("real", regions.len()),
             ],
         );
     }
@@ -1087,13 +1087,13 @@ pub fn calculate_tiflash_progress(
     let region_count = region_count.inspect_err(|_| {
         tidb_logutil::bg_logger().warn(
             "Fail to get regionCount from PD.",
-            &[Field::new("tableID", Value::I64(table_id))],
+            &[Field::int("tableID", table_id)],
         );
     })?;
     if region_count <= 0 {
         tidb_logutil::bg_logger().warn(
             "region count getting from PD is 0.",
-            &[Field::new("tableID", Value::I64(table_id))],
+            &[Field::int("tableID", table_id)],
         );
         return Err("region count getting from PD is 0".to_owned());
     }
@@ -1120,9 +1120,9 @@ pub fn calculate_tiflash_progress(
                 tidb_logutil::bg_logger().warn(
                     "Fail to get peer count from TiFlash.",
                     &[
-                        Field::new("tableID", Value::I64(table_id)),
-                        Field::new("storeAddr", Value::Str(store.store.status_address.clone())),
-                        Field::new("error", Value::Str(error.clone())),
+                        Field::int("tableID", table_id),
+                        Field::string("storeAddr", store.store.status_address.clone()),
+                        Field::string("error", error.clone()),
                     ],
                 );
                 return Err(error);
@@ -1274,7 +1274,7 @@ pub fn configure_tiflash_pd_for_table(id: i64, count: u64, location_labels: &[St
     }
     info(
         "ConfigureTiFlashPDForTable",
-        &[Field::new("tableID", Value::I64(id)), Field::new("count", Value::U64(count))],
+        &[Field::int("tableID", id), Field::uint("count", count)],
     );
     tiflash_replica_manager().set_placement_rule(&make_new_rule(id, count, location_labels))
 }
@@ -1297,10 +1297,10 @@ pub fn configure_tiflash_pd_for_partitions(
             info(
                 "ConfigureTiFlashPDForPartitions",
                 &[
-                    Field::new("tableID", Value::I64(table_id)),
-                    Field::new("partID", Value::I64(id)),
-                    Field::new("accel", Value::Bool(accel)),
-                    Field::new("count", Value::U64(count)),
+                    Field::int("tableID", table_id),
+                    Field::int("partID", id),
+                    Field::bool("accel", accel),
+                    Field::uint("count", count),
                 ],
             );
             make_new_rule(id, count, location_labels)

@@ -20,6 +20,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use prost::Message;
 use tidb_chunk::chunk::Chunk as DecodedChunk;
@@ -29,11 +30,8 @@ use tidb_datatype::{parse_datetime, Datum, FieldType, FieldTypeCode, SessionTime
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 use tidb_distsql::select_response::SelectResult;
-use tidb_distsql::InjectedQueryRuntime;
 use tidb_distsql::KvRequestBuilder;
-use tidb_copr::query_transport::QueryOperation;
 use tidb_distsql::QueryResultContext;
-use tidb_copr::query_transport::QueryTransport;
 use tidb_copr::response_channel::ResponseChannel;
 use tidb_distsql::SelectInput;
 use tidb_distsql::DAG_RESULT_LABEL;
@@ -142,39 +140,40 @@ impl tidb_kv::Response for MockSelectResponse {
 }
 
 
-struct MockSelectTransport(Option<MockSelectResponse>);
-
-impl QueryTransport for MockSelectTransport {
-    type Response = MockSelectResponse;
-
-    fn send(
-        &mut self,
-        _request: &TransportRequest,
-        operation: QueryOperation,
-    ) -> Result<Option<Self::Response>, String> {
-        assert_eq!(operation, QueryOperation::Select);
-        Ok(self
-            .0
-            .take()
-            .map(|response| Some(response))
-            .expect("one mock response owner per select send"))
-    }
+/// Go `sctx.Store = &mock.Store{Client: &mock.Client{MockResponse: response}}`:
+/// one request answers `response`.
+pub(crate) fn mock_client(response: impl tidb_kv::Response + Send + 'static) -> impl tidb_kv::Client {
+    let response = Mutex::new(Some(response));
+    tidb_kv::mock::Client(move |_: &TransportRequest| -> Box<dyn tidb_kv::Response + Send> {
+        Box::new(response.lock().unwrap().take().expect("one request"))
+    })
 }
 
-fn mock_runtime(
-    chunk_rpc: bool,
-    batch: usize,
-    total: usize,
-) -> (InjectedQueryRuntime<MockSelectTransport>, Arc<AtomicBool>) {
+fn mock_runtime(chunk_rpc: bool, batch: usize, total: usize) -> (impl tidb_kv::Client, Arc<AtomicBool>) {
     let closed = Arc::new(AtomicBool::new(false));
-    let runtime = InjectedQueryRuntime::new(MockSelectTransport(Some(MockSelectResponse {
+    let client = mock_client(MockSelectResponse {
         chunk_rpc,
         batch,
         remaining: total,
         closed: Arc::clone(&closed),
         close_error: None,
-    })));
-    (runtime, closed)
+    });
+    (client, closed)
+}
+
+/// Go `createSelectNormal`'s `Select` of its four columns.
+fn select_four(client: &dyn tidb_kv::Client) -> tidb_distsql::QuerySelectResult {
+    tidb_distsql::select(
+        client,
+        &transport_request(),
+        SelectInput {
+            store_type: StoreType::TiKv,
+            mem_tracker_bound: true,
+            dist_sql_concurrency: 15,
+            ..SelectInput::default()
+        },
+        QueryResultContext::new(four_longlong_columns(), WarningCollector::new()),
+    )
 }
 
 /// Go `selectResult.Close` answers `r.resp.Close()`'s error, on every call
@@ -183,26 +182,14 @@ fn mock_runtime(
 #[test]
 fn a_responses_close_error_is_the_select_results() {
     let iter = |total| {
-        let mut runtime = InjectedQueryRuntime::new(MockSelectTransport(Some(MockSelectResponse {
+        select_four(&mock_client(MockSelectResponse {
             chunk_rpc: true,
             batch: 1,
             remaining: total,
             closed: Arc::default(),
             close_error: Some(QueryResponseError::Source("close".to_owned())),
-        })));
-        runtime
-            .select(
-                &transport_request(),
-                SelectInput {
-                    store_type: StoreType::TiKv,
-                    mem_tracker_bound: true,
-                    dist_sql_concurrency: 15,
-                    ..SelectInput::default()
-                },
-                QueryResultContext::new(four_longlong_columns(), WarningCollector::new()),
-            )
-            .expect("select result")
-            .into_select_iter(Vec::new())
+        }))
+        .into_select_iter(Vec::new())
     };
     let error = tidb_copr::response_channel::ResponseChannelError::Source("close".to_owned());
     let mut abandoned = iter(2);
@@ -225,19 +212,8 @@ fn a_responses_close_error_is_the_select_results() {
 /// with the unported tracker boundary.
 #[test]
 fn select_normal_reads_the_mock_response_rows_before_close() {
-    let (mut runtime, closed) = mock_runtime(true, 1, 2);
-    let result = runtime
-        .select(
-            &transport_request(),
-            SelectInput {
-                store_type: StoreType::TiKv,
-                mem_tracker_bound: true,
-                dist_sql_concurrency: 15,
-                ..SelectInput::default()
-            },
-            QueryResultContext::new(four_longlong_columns(), WarningCollector::new()),
-        )
-        .expect("select result");
+    let (client, closed) = mock_runtime(true, 1, 2);
+    let result = select_four(&client);
     // createSelectNormal pins label/sqlType/rowLen on the built result.
     let metadata = result.result_metadata();
     assert_eq!(metadata.label, DAG_RESULT_LABEL);
@@ -269,19 +245,8 @@ fn select_normal_reads_the_mock_response_rows_before_close() {
 /// each underlying response only carries two rows.
 #[test]
 fn select_mem_tracker_fills_a_smaller_required_chunk_across_responses() {
-    let (mut runtime, closed) = mock_runtime(true, 2, 6);
-    let result = runtime
-        .select(
-            &transport_request(),
-            SelectInput {
-                store_type: StoreType::TiKv,
-                mem_tracker_bound: true,
-                dist_sql_concurrency: 15,
-                ..SelectInput::default()
-            },
-            QueryResultContext::new(four_longlong_columns(), WarningCollector::new()),
-        )
-        .expect("select result");
+    let (client, closed) = mock_runtime(true, 2, 6);
+    let result = select_four(&client);
     // createSelectNormal pins label/sqlType/rowLen on the built result.
     let metadata = result.result_metadata();
     assert_eq!(metadata.label, DAG_RESULT_LABEL);
@@ -313,19 +278,8 @@ fn select_mem_tracker_fills_a_smaller_required_chunk_across_responses() {
 /// response stays buffered until the next smaller budget arrives.
 #[test]
 fn select_normal_chunk_size_honors_the_go_required_rows_ladder() {
-    let (mut runtime, closed) = mock_runtime(false, 100, 400);
-    let result = runtime
-        .select(
-            &transport_request(),
-            SelectInput {
-                store_type: StoreType::TiKv,
-                mem_tracker_bound: true,
-                dist_sql_concurrency: 15,
-                ..SelectInput::default()
-            },
-            QueryResultContext::new(four_longlong_columns(), WarningCollector::new()),
-        )
-        .expect("select result");
+    let (client, closed) = mock_runtime(false, 100, 400);
+    let result = select_four(&client);
     // createSelectNormal pins label/sqlType/rowLen on the built result.
     let metadata = result.result_metadata();
     assert_eq!(metadata.label, DAG_RESULT_LABEL);

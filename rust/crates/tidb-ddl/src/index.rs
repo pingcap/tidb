@@ -85,7 +85,7 @@ pub fn should_auto_pause_existing_kv_disk_full_task(job: &Job, task: &tidb_dxf::
         && !job.has_resume_reason(JOB_RESUME_REASON_KV_DISK_FULL)
 }
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 /// Go `UpdateDDLJobReorgCfgInterval` (a `var` tests shorten), in
 /// milliseconds.
@@ -121,8 +121,8 @@ pub fn modify_task_param_loop(
     mut last_max_write_speed: i64,
 ) {
     let logger = tidb_ddl_logutil::ddl_logger().with_fields(&[
-        Field::new("jobID", Value::I64(job_id)),
-        Field::new("taskID", Value::I64(task_id)),
+        Field::int("jobID", job_id),
+        Field::int("taskID", task_id),
     ]);
     loop {
         let interval = std::time::Duration::from_millis(
@@ -194,7 +194,7 @@ pub fn modify_task_param_loop(
             // user might modify param again while another modify is ongoing.
             logger.info(
                 "task state is not suitable for modifying, will retry later",
-                &[Field::new("state", Value::Str(curr_task.base.state.to_string()))],
+                &[Field::string("state", curr_task.base.state.to_string())],
             );
             continue;
         }
@@ -209,12 +209,12 @@ pub fn modify_task_param_loop(
         logger.info(
             "modify task success",
             &[
-                Field::new("oldRequiredSlots", Value::I64(last_required_slots)),
-                Field::new("newRequiredSlots", Value::I64(required_slots)),
-                Field::new("oldBatchSize", Value::I64(last_batch_size)),
-                Field::new("newBatchSize", Value::I64(batch_size)),
-                Field::new("oldMaxWriteSpeed", Value::Str(tidb_config_configtypes::human_size(last_max_write_speed as f64))),
-                Field::new("newMaxWriteSpeed", Value::Str(tidb_config_configtypes::human_size(max_write_speed as f64))),
+                Field::int("oldRequiredSlots", last_required_slots),
+                Field::int("newRequiredSlots", required_slots),
+                Field::int("oldBatchSize", last_batch_size),
+                Field::int("newBatchSize", batch_size),
+                Field::string("oldMaxWriteSpeed", tidb_config_configtypes::human_size(last_max_write_speed as f64)),
+                Field::string("newMaxWriteSpeed", tidb_config_configtypes::human_size(max_write_speed as f64)),
             ],
         );
         last_required_slots = required_slots;
@@ -256,8 +256,8 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
         Err(panic) => (0, None, Some(panic)),
     };
     let mut fields = vec![
-        Field::new("tableID", Value::I64(table_id)),
-        Field::new("size", Value::I64(size)),
+        Field::int("tableID", table_id),
+        Field::int("size", size),
     ];
     if let Some(error) = error {
         fields.push(zap_error(&error));

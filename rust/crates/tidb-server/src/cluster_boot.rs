@@ -111,7 +111,7 @@ fn setup_auto_id_service(
         Ok(service) => {
             tidb_logutil::bg_logger().info(
                 "register auto service at",
-                &[tidb_log::Field::new("addr", tidb_log::Value::Str(self_addr))],
+                &[tidb_log::Field::string("addr", self_addr)],
             );
             Some(service)
         }
@@ -120,7 +120,7 @@ fn setup_auto_id_service(
         // which this synchronous boot never does.
         Err(error) => tidb_logutil::bg_logger().fatal(
             "initialize auto ID service failed",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+            &[tidb_log::Field::string("error", error)],
         ),
     }
 }
@@ -187,7 +187,7 @@ pub(crate) fn run_cluster_session_node(
             store: "tikv",
             schema_version: stack.schema_version,
             skipped_tables: &stack.skipped,
-            stats: &stack.factory.stats,
+            stats: stack.factory.stats_handle().cache(),
             init_stats_done: stack.init_stats_done.clone(),
             // Go registers the region routes only for a TiKV store, which
             // this node always is.

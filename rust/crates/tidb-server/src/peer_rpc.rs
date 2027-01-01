@@ -17,7 +17,7 @@ use prost::Message;
 use std::{pin::Pin, sync::Arc};
 use tidb_datatype::SessionTimeZone;
 use tidb_proto::{coprocessor, tikvpb, tipb};
-use tidb_session::{Session};
+use tidb_session::Session;
 use tidb_privilege::PrivilegeRegistry;
 use tidb_sessmgr::ProcessRegistry;
 
@@ -99,9 +99,9 @@ impl PeerService {
                     "panic when RPC server handing coprocessor",
                     &[
                         tidb_logutil::panic_field("r", &*panic),
-                        tidb_log::Field::new(
+                        tidb_log::Field::string(
                             "stack trace",
-                            tidb_log::Value::Str(std::backtrace::Backtrace::force_capture().to_string()),
+                            std::backtrace::Backtrace::force_capture().to_string(),
                         ),
                     ],
                 );
@@ -171,9 +171,9 @@ impl PeerService {
                         tidb_logutil::bg_logger().info(
                             "Killing connection in current instance redirected from remote TiDB",
                             &[
-                                tidb_log::Field::new("conn", tidb_log::Value::U64(connection)),
-                                tidb_log::Field::new("query", tidb_log::Value::Bool(query)),
-                                tidb_log::Field::new("sourceAddr", tidb_log::Value::Str(source_addr.to_owned())),
+                                tidb_log::Field::uint("conn", connection),
+                                tidb_log::Field::bool("query", query),
+                                tidb_log::Field::string("sourceAddr", source_addr),
                             ],
                         );
                     }

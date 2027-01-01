@@ -102,7 +102,7 @@ pub fn must_reload_schemas(
             Ok(()) => return,
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "reload schema failed, will retry later",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                &[tidb_log::Field::string("error", error)],
             ),
         }
         match cancelled.recv_timeout(retry_interval) {

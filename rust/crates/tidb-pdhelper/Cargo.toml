@@ -11,6 +11,13 @@ description = "TiDB pkg/executor/internal/pdhelper: the approximate table-count 
 workspace = true
 
 [dependencies]
+tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
+tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
+tidb-sqlescape = { path = "../tidb-sqlescape" }
+tidb-kv = { path = "../tidb-kv" }
+tidb-infoschema = { path = "../tidb-infoschema" }
+tidb-failpoint = { path = "../tidb-failpoint" }
+tidb-datatype = { path = "../tidb-datatype" }
 tidb-store-helper = { path = "../tidb-store-helper" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
@@ -31,7 +38,7 @@ tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }
@@ -47,6 +54,7 @@ tidb-sessionstates = { path = "../tidb-sessionstates", features = ["failpoints"]
 tidb-spill-storage = { path = "../tidb-spill-storage", features = ["failpoints", "intest"] }
 tidb-sqlexec = { path = "../tidb-sqlexec", features = ["mock"] }
 tidb-sqlkiller = { path = "../tidb-sqlkiller", features = ["failpoints", "intest"] }
+tidb-syssession = { path = "../tidb-syssession", features = ["mock"] }
 tidb-table = { path = "../tidb-table", features = ["test-util"] }
 tidb-traceevent = { path = "../tidb-traceevent", features = ["intest"] }
 tidb-tracing = { path = "../tidb-tracing", features = ["intest"] }

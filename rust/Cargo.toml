@@ -298,6 +298,7 @@ members = [
     "crates/tidb-stats-handle-usage-collector",
     "crates/tidb-stats-handle-usage-indexusage",
     "crates/tidb-stats-handle-usage",
+    "crates/tidb-stats-handle-analyze",
     "crates/tidb-codec",
     "crates/tidb-rowcodec",
     "crates/tidb-kv",

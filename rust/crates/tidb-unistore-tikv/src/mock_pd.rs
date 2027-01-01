@@ -301,18 +301,9 @@ impl GcInternalController<'_> {
                 tidb_log::info(
                     "txn safe point blocked",
                     &[
-                        tidb_log::Field::new(
-                            "oldTxnSafePoint",
-                            tidb_log::Value::U64(res.old_txn_safe_point),
-                        ),
-                        tidb_log::Field::new(
-                            "newTxnSafePoint",
-                            tidb_log::Value::U64(res.new_txn_safe_point),
-                        ),
-                        tidb_log::Field::new(
-                            "blocker",
-                            tidb_log::Value::Str(res.blocker_description.clone()),
-                        ),
+                        tidb_log::Field::uint("oldTxnSafePoint", res.old_txn_safe_point),
+                        tidb_log::Field::uint("newTxnSafePoint", res.new_txn_safe_point),
+                        tidb_log::Field::string("blocker", res.blocker_description.clone()),
                     ],
                 );
             }
@@ -322,18 +313,9 @@ impl GcInternalController<'_> {
             tidb_log::info(
                 "txn safe point unable to be blocked",
                 &[
-                    tidb_log::Field::new(
-                        "oldTxnSafePoint",
-                        tidb_log::Value::U64(res.old_txn_safe_point),
-                    ),
-                    tidb_log::Field::new(
-                        "newTxnSafePoint",
-                        tidb_log::Value::U64(res.new_txn_safe_point),
-                    ),
-                    tidb_log::Field::new(
-                        "blocker",
-                        tidb_log::Value::Str(res.blocker_description.clone()),
-                    ),
+                    tidb_log::Field::uint("oldTxnSafePoint", res.old_txn_safe_point),
+                    tidb_log::Field::uint("newTxnSafePoint", res.new_txn_safe_point),
+                    tidb_log::Field::string("blocker", res.blocker_description.clone()),
                 ],
             );
         }

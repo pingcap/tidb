@@ -149,9 +149,9 @@ impl KvChecksum {
     /// Go `KVChecksum.MarshalLogObject`.
     pub fn marshal_log_object(&self) -> Value {
         Value::Object(vec![
-            Field::new("cksum", Value::U64(self.checksum)),
-            Field::new("size", Value::U64(self.bytes)),
-            Field::new("kvs", Value::U64(self.kvs)),
+            Field::uint("cksum", self.checksum),
+            Field::uint("size", self.bytes),
+            Field::uint("kvs", self.kvs),
         ])
     }
 }

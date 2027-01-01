@@ -130,7 +130,7 @@ impl SingleTargetDataSink {
                 Err(panic) => tidb_logutil::bg_logger().error(
                     "panic in SingleTargetDataSink, rerun",
                     &[
-                        tidb_log::Field::new("r", tidb_log::Value::Str(tidb_goruntime::recovered::sprint(&*panic))),
+                        tidb_log::Field::string("r", tidb_goruntime::recovered::sprint(&*panic)),
                         tidb_logutil::zap_stack(),
                     ],
                 ),

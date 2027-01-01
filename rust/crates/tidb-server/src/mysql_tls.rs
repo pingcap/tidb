@@ -217,10 +217,7 @@ impl MysqlServerTls {
         if !matches!(min_version, "" | "TLSv1.2" | "TLSv1.3") {
             tidb_logutil::bg_logger().warn(
                 "Invalid TLS version, using default instead",
-                &[tidb_log::Field::new(
-                    "tls-version",
-                    tidb_log::Value::Str(min_version.to_owned()),
-                )],
+                &[tidb_log::Field::string("tls-version", min_version)],
             );
         }
         let mut context = SslContext::builder(SslMethod::tls_server())?;
@@ -404,15 +401,15 @@ fn create_certificates(cert: &Path, key: &Path, rsa_bits: i64) -> Result<(), Mys
         .write_all(&private.private_key_to_pem_pkcs8()?)
         .map_err(|error| path_error("write", key, &error))?;
     let path_field = |name: &'static str, path: &Path| {
-        tidb_log::Field::new(name, tidb_log::Value::Str(path.display().to_string()))
+        tidb_log::Field::string(name, path.display().to_string())
     };
     tidb_logutil::bg_logger().info(
         "TLS Certificates created",
         &[
             path_field("cert", cert),
             path_field("key", key),
-            tidb_log::Field::new("validity", tidb_log::Value::Duration(VALIDITY.as_nanos() as i64)),
-            tidb_log::Field::new("rsaKeySize", tidb_log::Value::I64(rsa_bits)),
+            tidb_log::Field::duration("validity", VALIDITY),
+            tidb_log::Field::int("rsaKeySize", rsa_bits),
         ],
     );
     Ok(())

@@ -21,7 +21,7 @@ use tidb_dxf::{Subtask, Task};
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor};
 use tidb_dxf_taskexecutor::{BaseStepExecutor, BaseTaskExecutor, Error, Extension, Param, TaskExecutor};
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::proto::SubtaskMeta;
 
@@ -76,7 +76,7 @@ impl StepExecutor for StepExecutorImpl {
         let st_meta: SubtaskMeta = serde_json::from_slice(&subtask.meta)?;
         tidb_logutil::bg_logger().info(
             "RunSubtask",
-            &[Field::new("subtaskID", Value::I64(subtask.base.id)), Field::new("message", Value::Str(st_meta.message))],
+            &[Field::int("subtaskID", subtask.base.id), Field::string("message", st_meta.message)],
         );
         Ok(())
     }

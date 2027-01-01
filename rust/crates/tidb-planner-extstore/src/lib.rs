@@ -64,9 +64,9 @@ fn create_global_ext_storage(ctx: &Context) -> Result<ExtStorage, String> {
         tidb_logutil::bg_logger().warn(
             "using default local storage",
             &[
-                tidb_log::Field::new("category", tidb_log::Value::Str("extstore".to_owned())),
-                tidb_log::Field::new("localPath", tidb_log::Value::Str(local_path.display().to_string())),
-                tidb_log::Field::new("keyspaceName", tidb_log::Value::Str(keyspace_name.clone())),
+                tidb_log::Field::string("category", "extstore"),
+                tidb_log::Field::string("localPath", local_path.display().to_string()),
+                tidb_log::Field::string("keyspaceName", keyspace_name.clone()),
             ],
         );
         uri = format!("file://{}", local_path.display());
@@ -76,17 +76,17 @@ fn create_global_ext_storage(ctx: &Context) -> Result<ExtStorage, String> {
         tidb_logutil::bg_logger().warn(
             "failed to create global ext storage",
             &[
-                tidb_log::Field::new("category", tidb_log::Value::Str("extstore".to_owned())),
-                tidb_log::Field::new("uri", tidb_log::Value::Str(tidb_ast::redact_url(&uri))),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
+                tidb_log::Field::string("category", "extstore"),
+                tidb_log::Field::string("uri", tidb_ast::redact_url(&uri)),
+                tidb_log::Field::string("error", error.clone()),
             ],
         );
     })?;
     tidb_logutil::bg_logger().info(
         "initialized global ext storage",
         &[
-            tidb_log::Field::new("category", tidb_log::Value::Str("extstore".to_owned())),
-            tidb_log::Field::new("storage", tidb_log::Value::Str(storage.uri())),
+            tidb_log::Field::string("category", "extstore"),
+            tidb_log::Field::string("storage", storage.uri()),
         ],
     );
     Ok(storage)
@@ -119,13 +119,13 @@ pub fn get_local_path_dir_name() -> PathBuf {
     if can_write_to_replayer_dir_file(&log_dir) {
         tidb_logutil::bg_logger().info(
             "use log dir as local path",
-            &[tidb_log::Field::new("dir", tidb_log::Value::Str(log_dir.display().to_string()))],
+            &[tidb_log::Field::string("dir", log_dir.display().to_string())],
         );
         return log_dir;
     }
     tidb_logutil::bg_logger().info(
         "use temp dir as local path",
-        &[tidb_log::Field::new("dir", tidb_log::Value::Str(config.temp_dir.clone()))],
+        &[tidb_log::Field::string("dir", config.temp_dir.clone())],
     );
     PathBuf::from(&config.temp_dir)
 }
@@ -145,7 +145,7 @@ fn can_write_to_replayer_dir_file(dir: &Path) -> bool {
     if written.is_err() {
         tidb_logutil::bg_logger().warn(
             "cannot write to file",
-            &[tidb_log::Field::new("path", tidb_log::Value::Str(path.display().to_string()))],
+            &[tidb_log::Field::string("path", path.display().to_string())],
         );
     }
     let _ = std::fs::remove_file(&path);

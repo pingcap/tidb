@@ -187,7 +187,7 @@ fn keepalive_loop(
                 if let Err(e) = client.lease_revoke(lease) {
                     tidb_log::warn(
                         "brie-task-register-keepalive-stop",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))],
+                        &[tidb_log::Field::string("error", e.to_string())],
                     );
                 }
             });
@@ -227,7 +227,7 @@ fn keepalive_loop(
                         if stopped(stop) {
                             return lease;
                         }
-                        tidb_log::warn("failed to grant lease", &[tidb_log::Field::new("error", tidb_log::Value::Str(e))]);
+                        tidb_log::warn("failed to grant lease", &[tidb_log::Field::string("error", e)]);
                         sleep_retry_interval();
                         continue;
                     }
@@ -247,7 +247,7 @@ fn keepalive_loop(
                     if stopped(stop) {
                         return lease;
                     }
-                    tidb_log::warn("failed to put new kv", &[tidb_log::Field::new("error", tidb_log::Value::Str(e))]);
+                    tidb_log::warn("failed to put new kv", &[tidb_log::Field::string("error", e)]);
                     sleep_retry_interval();
                     continue;
                 }

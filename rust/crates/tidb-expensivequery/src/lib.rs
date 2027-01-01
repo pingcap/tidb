@@ -132,7 +132,7 @@ impl Handle {
         let Some(sm) = sm else {
             tidb_logutil::bg_logger().info(
                 "expensive_query during bootstrap phase",
-                &[Field::new("conn", Value::U64(conn_id))],
+                &[Field::uint("conn", conn_id)],
             );
             return;
         };
@@ -240,7 +240,7 @@ fn check_processes(
                         "maxExecutionTime",
                         duration_value(Duration::from_millis(info.max_execution_time)),
                     ),
-                    Field::new("processInfo", Value::Str(process_info_text(info))),
+                    Field::string("processInfo", process_info_text(info)),
                 ],
             );
             sm.kill(info.id, true, true, false);
@@ -261,7 +261,7 @@ fn check_processes(
                                 max_auto_analyze_time.unsigned_abs(),
                             )),
                         ),
-                        Field::new("processInfo", Value::Str(process_info_text(info))),
+                        Field::string("processInfo", process_info_text(info)),
                     ],
                 );
                 sm.kill(info.id, true, false, false);
@@ -273,9 +273,9 @@ fn check_processes(
                     "runaway query timeout",
                     &[
                         Field::new("costTime", duration_value(cost_time)),
-                        Field::new("groupName", Value::Str(info.resource_group_name.clone())),
-                        Field::new("exceedCause", Value::Str(cause)),
-                        Field::new("processInfo", Value::Str(process_info_text(info))),
+                        Field::string("groupName", info.resource_group_name.clone()),
+                        Field::string("exceedCause", cause),
+                        Field::string("processInfo", process_info_text(info)),
                     ],
                 );
                 sm.kill(info.id, true, false, true);

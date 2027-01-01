@@ -11,7 +11,7 @@ use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::chan::{bounded, tick, Receiver, Sender};
 use tidb_goruntime::goroutine::GoHandle;
 use tidb_goruntime::sync::Mutex;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::{zap_error, Logger};
 
 /// Go `CheckpointStorage`.
@@ -115,7 +115,7 @@ impl CheckpointManager {
         oracle: Arc<dyn TimestampOracle>,
     ) -> Result<Self> {
         let logger = tidb_ddl_logutil::ddl_ingest_logger()
-            .with_fields(&[Field::new("physicalID", Value::I64(physical_id))]);
+            .with_fields(&[Field::int("physicalID", physical_id)]);
         let (ctx, cancel) = Context::with_cancel(ctx);
         let inner = Arc::new(Inner {
             ctx,
@@ -194,7 +194,7 @@ impl CheckpointManager {
         let mut s = self.inner.state.lock().unwrap();
         let Some(cp) = s.checkpoints.get_mut(&task_id) else {
             drop(s);
-            self.inner.logger.warn("finish chunk for unknown task", &[Field::new("taskID", Value::I64(task_id as i64))]);
+            self.inner.logger.warn("finish chunk for unknown task", &[Field::int("taskID", task_id as i64)]);
             return;
         };
         cp.written_keys += delta;
@@ -205,9 +205,9 @@ impl CheckpointManager {
             self.inner.logger.info(
                 "finish a index ingest task",
                 &[
-                    Field::new("id", Value::I64(task_id as i64)),
-                    Field::new("totalKeys", Value::I64(total_keys)),
-                    Field::new("writtenKeys", Value::I64(written_keys)),
+                    Field::int("id", task_id as i64),
+                    Field::int("totalKeys", total_keys),
+                    Field::int("writtenKeys", written_keys),
                 ],
             );
         }
@@ -338,7 +338,7 @@ impl Inner {
             drop(s);
             self.logger.info(
                 "checkpoint physical table ID mismatch",
-                &[Field::new("current", Value::I64(current)), Field::new("get", Value::I64(cp.physical_id))],
+                &[Field::int("current", current), Field::int("get", cp.physical_id)],
             );
             return Ok(());
         }
@@ -366,11 +366,11 @@ impl Inner {
             &[
                 Field::string("flushed key low watermark", hex::encode(&current.local_sync_key)),
                 Field::string("imported key low watermark", hex::encode(&current.global_sync_key)),
-                Field::new("physical table ID", Value::I64(cp.physical_id)),
+                Field::int("physical table ID", cp.physical_id),
                 Field::string("previous instance", cp.instance_addr),
                 Field::string("current instance", current.instance_addr),
-                Field::new("allow local resume", Value::Bool(allow_local_resume)),
-                Field::new("folder is empty", Value::Bool(!folder_not_empty)),
+                Field::bool("allow local resume", allow_local_resume),
+                Field::bool("folder is empty", !folder_not_empty),
             ],
         );
         Ok(())
@@ -383,10 +383,10 @@ impl Inner {
         let mut fields = vec![
             Field::string("local checkpoint", hex::encode(&checkpoint.local_sync_key)),
             Field::string("global checkpoint", hex::encode(&checkpoint.global_sync_key)),
-            Field::new("flushed keys", Value::I64(checkpoint.local_key_count)),
-            Field::new("imported keys", Value::I64(checkpoint.global_key_count)),
-            Field::new("global physical ID", Value::I64(checkpoint.physical_id)),
-            Field::new("ts", Value::U64(checkpoint.ts)),
+            Field::int("flushed keys", checkpoint.local_key_count),
+            Field::int("imported keys", checkpoint.global_key_count),
+            Field::int("global physical ID", checkpoint.physical_id),
+            Field::uint("ts", checkpoint.ts),
         ];
         match &saved {
             Ok(()) => {

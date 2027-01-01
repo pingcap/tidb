@@ -18,7 +18,6 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-context = { path = "../tidb-context" }
 tikv-client.workspace = true
 tidb-stats-util = { path = "../tidb-stats-util" }
-tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-worker-stack = { path = "../tidb-worker-stack" }
 serde_json = { workspace = true }
@@ -28,9 +27,8 @@ tidb-config = { path = "../tidb-config" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-infoschema = { path = "../tidb-infoschema" }
-tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
+tidb-intest = { path = "../tidb-intest" }
 tidb-model = { path = "../tidb-model" }
-tidb-parser = { path = "../tidb-parser" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-table = { path = "../tidb-table" }
@@ -68,7 +66,7 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

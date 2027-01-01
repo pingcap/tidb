@@ -29,7 +29,7 @@ use tidb_dxf_execute::StepExecutor;
 use tidb_dxf_storage::StorageError;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelCauseFunc, CancelFunc, Context};
-use tidb_log::{Field, Level, Value};
+use tidb_log::{Field, Level};
 
 use crate::interface::is_err;
 use crate::manager::{max_subtask_check_interval, subtask_check_interval, MAX_CHECKS_WHEN_NO_SUBTASK};
@@ -58,10 +58,6 @@ pub(crate) fn read(duration: &RwLock<Duration>) -> Duration {
 /// Go `time.Duration` in `pkg/util/backoff`'s nanoseconds.
 pub(crate) fn nanos(duration: Duration) -> tidb_backoff::Duration {
     duration.as_nanos() as tidb_backoff::Duration
-}
-
-pub(crate) fn i64_field(name: &str, value: i64) -> Field {
-    Field::new(name, Value::I64(value))
 }
 
 /// A message-only error (Go `errors.New` / `errors.Errorf`).
@@ -184,7 +180,7 @@ impl BaseTaskExecutor {
     /// whole task, as add-index's `Init` still needs it.
     #[must_use]
     pub fn new(ctx: &Context, task: Task, param: Param) -> Self {
-        let mut fields = vec![i64_field("task-id", task.base.id), tidb_log::Field::string("task-key", task.base.key.clone())];
+        let mut fields = vec![tidb_log::Field::int("task-id", task.base.id), tidb_log::Field::string("task-key", task.base.key.clone())];
         if tidb_intest::in_test() {
             fields.push(tidb_log::Field::string("server-id", param.exec_id.clone()));
         }
@@ -277,7 +273,7 @@ impl BaseTaskExecutor {
                 start = Instant::now();
                 self.logger.info(
                     "subtask running for too long",
-                    &[i64_field("subtaskID", self.curr_subtask_id.load(Ordering::SeqCst))],
+                    &[tidb_log::Field::int("subtaskID", self.curr_subtask_id.load(Ordering::SeqCst))],
                 );
                 tidb_dxf_dxfmetric::EXECUTE_EVENT_COUNTER
                     .with_label_values(&[&task.base.id.to_string(), tidb_dxf_dxfmetric::EVENT_SUBTASK_SLOW])
@@ -299,7 +295,7 @@ impl BaseTaskExecutor {
             if subtasks.is_empty() {
                 self.logger.info(
                     "subtask is scheduled away, cancel running",
-                    &[i64_field("subtaskID", self.curr_subtask_id.load(Ordering::SeqCst))],
+                    &[tidb_log::Field::int("subtaskID", self.curr_subtask_id.load(Ordering::SeqCst))],
                 );
                 // cancels runStep, but leave the subtask state unchanged.
                 tidb_dxf_dxfmetric::EXECUTE_EVENT_COUNTER
@@ -470,8 +466,8 @@ impl BaseTaskExecutor {
                     self.logger.info(
                         "task required slots modified, but not enough slots, executor exit",
                         &[
-                            i64_field("old", old_task.base.required_slots as i64),
-                            i64_field("new", new_task.base.required_slots as i64),
+                            tidb_log::Field::int("old", old_task.base.required_slots as i64),
+                            tidb_log::Field::int("new", new_task.base.required_slots as i64),
                         ],
                     );
                     return;
@@ -479,9 +475,9 @@ impl BaseTaskExecutor {
                 self.logger.info(
                     "task required slots modification applied",
                     &[
-                        i64_field("old", old_task.base.required_slots as i64),
-                        i64_field("new", new_task.base.required_slots as i64),
-                        i64_field("availableSlots", self.param.slot_mgr.available_slots() as i64),
+                        tidb_log::Field::int("old", old_task.base.required_slots as i64),
+                        tidb_log::Field::int("new", new_task.base.required_slots as i64),
+                        tidb_log::Field::int("availableSlots", self.param.slot_mgr.available_slots() as i64),
                     ],
                 );
                 let new_resource = self.param.node_rc.get_step_resource(&new_task.base);
@@ -658,7 +654,7 @@ impl BaseTaskExecutor {
             if !self.ext().is_idempotent(&subtask) {
                 self.logger.info(
                     "subtask in running state and is not idempotent, fail it",
-                    &[i64_field("subtask-id", subtask.base.id)],
+                    &[tidb_log::Field::int("subtask-id", subtask.base.id)],
                 );
                 self.update_subtask_state_and_error_impl(
                     &step_ctx,
@@ -672,7 +668,7 @@ impl BaseTaskExecutor {
             tidb_dxf_dxfmetric::EXECUTE_EVENT_COUNTER
                 .with_label_values(&[&subtask.base.task_id.to_string(), tidb_dxf_dxfmetric::EVENT_SUBTASK_RERUN])
                 .inc();
-            self.logger.info("subtask in running state and is idempotent", &[i64_field("subtask-id", subtask.base.id)]);
+            self.logger.info("subtask in running state and is idempotent", &[tidb_log::Field::int("subtask-id", subtask.base.id)]);
         } else {
             // subtask.State == proto.SubtaskStatePending
             if let Err(err) = self.start_subtask(&step_ctx, subtask.base.id) {
@@ -686,7 +682,7 @@ impl BaseTaskExecutor {
         }
 
         let logger = self.logger.with_fields(&[
-            i64_field("subtaskID", subtask.base.id),
+            tidb_log::Field::int("subtaskID", subtask.base.id),
             tidb_log::Field::string("step", step_2_str(&subtask.base.tp, subtask.base.step)),
         ]);
         let log_task = tidb_lightning_log::begin_logutil_task(logger.clone(), "run subtask");
@@ -755,7 +751,7 @@ impl BaseTaskExecutor {
                 }
                 self.logger.warn(
                     "failed to detect and handle param modification",
-                    &[i64_field("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)), tidb_logutil::zap_error(&err)],
+                    &[tidb_log::Field::int("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)), tidb_logutil::zap_error(&err)],
                 );
             }
         }
@@ -774,10 +770,10 @@ impl BaseTaskExecutor {
         self.logger.info(
             "task param modification detected",
             &[
-                i64_field("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)),
-                Field::new("metaModified", Value::Bool(meta_modified)),
-                i64_field("oldRequiredSlots", old_task.base.required_slots as i64),
-                i64_field("newRequiredSlots", latest_task.base.required_slots as i64),
+                tidb_log::Field::int("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)),
+                Field::bool("metaModified", meta_modified),
+                tidb_log::Field::int("oldRequiredSlots", old_task.base.required_slots as i64),
+                tidb_log::Field::int("newRequiredSlots", latest_task.base.required_slots as i64),
             ],
         );
 
@@ -798,9 +794,9 @@ impl BaseTaskExecutor {
     /// Go `tryModifyTaskRequiredSlots`.
     fn try_modify_task_required_slots(&self, ctx: &Context, old_task: &Task, latest_task: &Task) {
         let logger = self.logger.with_fields(&[
-            i64_field("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)),
-            i64_field("old", old_task.base.required_slots as i64),
-            i64_field("new", latest_task.base.required_slots as i64),
+            tidb_log::Field::int("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)),
+            tidb_log::Field::int("old", old_task.base.required_slots as i64),
+            tidb_log::Field::int("new", latest_task.base.required_slots as i64),
         ]);
         if latest_task.base.required_slots < old_task.base.required_slots {
             // we need try to release the resource first, then free slots, to avoid
@@ -826,7 +822,7 @@ impl BaseTaskExecutor {
             if !self.param.slot_mgr.exchange(&latest_task.base) {
                 logger.info(
                     "failed to exchange slots",
-                    &[i64_field("availableSlots", self.param.slot_mgr.available_slots() as i64)],
+                    &[tidb_log::Field::int("availableSlots", self.param.slot_mgr.available_slots() as i64)],
                 );
                 return;
             }
@@ -839,8 +835,8 @@ impl BaseTaskExecutor {
                     "failed to increase resource usage, return slots back",
                     &[
                         tidb_logutil::zap_error(&err),
-                        i64_field("availableSlots", self.param.slot_mgr.available_slots() as i64),
-                        Field::new("exchanged", Value::Bool(exchanged)),
+                        tidb_log::Field::int("availableSlots", self.param.slot_mgr.available_slots() as i64),
+                        Field::bool("exchanged", exchanged),
                     ],
                 );
                 return;
@@ -857,10 +853,10 @@ impl BaseTaskExecutor {
         self.logger.info(
             "task required slots modification applied",
             &[
-                i64_field("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)),
-                i64_field("old", clone.base.required_slots as i64),
-                i64_field("new", new_slots as i64),
-                i64_field("availableSlots", self.param.slot_mgr.available_slots() as i64),
+                tidb_log::Field::int("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst)),
+                tidb_log::Field::int("old", clone.base.required_slots as i64),
+                tidb_log::Field::int("new", new_slots as i64),
+                tidb_log::Field::int("availableSlots", self.param.slot_mgr.available_slots() as i64),
             ],
         );
         clone.base.required_slots = new_slots;
@@ -871,7 +867,7 @@ impl BaseTaskExecutor {
     fn meta_modify_applied(&self, new_meta: Vec<u8>) {
         self.logger.info(
             "task meta modification applied",
-            &[i64_field("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst))],
+            &[tidb_log::Field::int("currSubtaskID", self.curr_subtask_id.load(Ordering::SeqCst))],
         );
         let mut clone = self.get_task().as_ref().clone();
         clone.meta = new_meta;
@@ -918,10 +914,10 @@ impl BaseTaskExecutor {
             self.logger.error(
                 "failed to update subtask state",
                 &[
-                    i64_field("subtaskID", subtask_id),
+                    tidb_log::Field::int("subtaskID", subtask_id),
                     tidb_log::Field::string("targetState", state.to_string()),
                     tidb_log::Field::string("subtaskErr", sub_task_err.map(ToString::to_string).unwrap_or_default()),
-                    Field::new("takes", Value::Duration(start.elapsed().as_nanos() as i64)),
+                    Field::duration("takes", start.elapsed()),
                     tidb_logutil::zap_error(&err),
                 ],
             );
@@ -982,8 +978,8 @@ impl BaseTaskExecutor {
                 self.logger.error(
                     "failed to start subtask",
                     &[
-                        i64_field("subtaskID", subtask_id),
-                        Field::new("takes", Value::Duration(start.elapsed().as_nanos() as i64)),
+                        tidb_log::Field::int("subtaskID", subtask_id),
+                        Field::duration("takes", start.elapsed()),
                         tidb_logutil::zap_error(&err),
                     ],
                 );
@@ -1004,8 +1000,8 @@ impl BaseTaskExecutor {
             self.logger.error(
                 "failed to finish subtask",
                 &[
-                    i64_field("subtaskID", subtask.base.id),
-                    Field::new("takes", Value::Duration(start.elapsed().as_nanos() as i64)),
+                    tidb_log::Field::int("subtaskID", subtask.base.id),
+                    Field::duration("takes", start.elapsed()),
                     tidb_logutil::zap_error(&err),
                 ],
             );
@@ -1065,7 +1061,7 @@ impl BaseTaskExecutor {
                 "fail one subtask failed",
                 &[
                     tidb_log::Field::string("subtaskErr", subtask_err.to_string()),
-                    Field::new("takes", Value::Duration(start.elapsed().as_nanos() as i64)),
+                    Field::duration("takes", start.elapsed()),
                     tidb_logutil::zap_error(&err1),
                 ],
             );

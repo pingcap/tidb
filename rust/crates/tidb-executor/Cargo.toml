@@ -19,6 +19,7 @@ test-util = [
 ]
 
 [dependencies]
+tidb-stats-handle-analyze = { path = "../tidb-stats-handle-analyze" }
 tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-size = { path = "../tidb-size" }
 tidb-go-httpproxy = { path = "../tidb-go-httpproxy" }
@@ -133,7 +134,6 @@ tidb-ranger = { path = "../tidb-ranger" }
 tidb-fixcontrol = { path = "../tidb-fixcontrol" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-stats-handle-usage-predicatecolumn = { path = "../tidb-stats-handle-usage-predicatecolumn" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
@@ -144,6 +144,7 @@ tidb-stats-handle-syncload = { path = "../tidb-stats-handle-syncload" }
 tidb-syssession = { path = "../tidb-syssession" }
 tidb-stats-handle-lockstats = { path = "../tidb-stats-handle-lockstats" }
 tidb-copr = { path = "../tidb-copr" }
+tidb-trxevents = { path = "../tidb-trxevents" }
 tidb-murmur3 = { path = "../tidb-murmur3" }
 tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-sessionstates = { path = "../tidb-sessionstates" }
@@ -219,7 +220,6 @@ tidb-resolve = { path = "../tidb-resolve" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
 tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
-tidb-stats-handle-autoanalyze = { path = "../tidb-stats-handle-autoanalyze" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-timeutil = { path = "../tidb-timeutil" }
@@ -271,7 +271,7 @@ tidb-expression-aggregation = { path = "../tidb-expression-aggregation", feature
 tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

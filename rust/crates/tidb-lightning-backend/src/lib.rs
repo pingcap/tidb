@@ -11,7 +11,7 @@ use std::time::Duration;
 use tidb_gocontext::Context;
 use tidb_lightning_log::Logger;
 use tidb_lightning_verification::KvPair;
-use tidb_log::{Field, Level, Value};
+use tidb_log::{Field, Level};
 use uuid::Uuid;
 
 /// Go `importMaxRetryTimes`.
@@ -333,7 +333,7 @@ impl<'a> ClosedEngine<'a> {
     pub fn import(&self, ctx: &Context, region_split_size: i64, region_split_keys: i64) -> Result<()> {
         let mut last = None;
         for i in 0..IMPORT_MAX_RETRY_TIMES {
-            let task = self.engine.logger.with(&[Field::new("retryCnt", Value::I64(i as i64))]).begin(Level::Info, "import");
+            let task = self.engine.logger.with(&[Field::int("retryCnt", i as i64)]).begin(Level::Info, "import");
             match self.engine.backend.import_engine(ctx, self.engine.uuid, region_split_size, region_split_keys) {
                 Ok(()) => {
                     task.end(Level::Error, None, &[]);

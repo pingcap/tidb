@@ -24,7 +24,7 @@ use tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error;
 use tidb_terror::MysqlError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tidb_log::{Field, Level, Value};
+use tidb_log::{Field, Level};
 use tikv_client::DeadlockError;
 
 /// Go `PessimisticRRTxnContextProvider`: reads at the start timestamp; a DML
@@ -202,7 +202,7 @@ pub(crate) fn prepare_lock_error_retry(
     cx: &dyn TxnContext,
     lock_err: &MysqlError,
 ) -> Result<(), MysqlError> {
-    let start_ts = Field::new("txn", Value::U64(txn.start_ts()));
+    let start_ts = Field::uint("txn", txn.start_ts());
     if let Some(deadlock) = deadlock_of(lock_err) {
         let deadlock = &deadlock.deadlock;
         let lock_key = tidb_kv::Key::from_bytes(deadlock.lock_key.clone());
@@ -210,9 +210,9 @@ pub(crate) fn prepare_lock_error_retry(
             "single statement deadlock, retry statement",
             &[
                 start_ts,
-                Field::new("lockTS", Value::U64(deadlock.lock_ts)),
+                Field::uint("lockTS", deadlock.lock_ts),
                 Field::string("lockKey", tidb_redact::stringer(cx.enable_redact_log(), &lock_key).to_string()),
-                Field::new("deadlockKeyHash", Value::U64(deadlock.deadlock_key_hash)),
+                Field::uint("deadlockKeyHash", deadlock.deadlock_key_hash),
             ],
         );
         return super::cancel_fair_locking_if_needed(txn);
@@ -228,7 +228,7 @@ pub(crate) fn prepare_lock_error_retry(
                 "pessimistic write conflict, retry statement",
                 &[
                     start_ts,
-                    Field::new("forUpdateTS", Value::U64(cx.for_update_ts().get().max(txn.start_ts()))),
+                    Field::uint("forUpdateTS", cx.for_update_ts().get().max(txn.start_ts())),
                     Field::string("err", lock_err.error_string()),
                 ],
             );

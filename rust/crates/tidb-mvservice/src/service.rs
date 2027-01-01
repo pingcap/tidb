@@ -590,7 +590,7 @@ impl MVService {
             }
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("error", Value::Str(err.to_string())));
+                fields.push(Field::string("error", err.to_string()));
                 bg_logger().warn("fetch all materialized view refresh alert tasks failed", &fields);
                 Err(err)
             }
@@ -809,9 +809,9 @@ impl MVService {
             Err(MvsError::Canceled | MvsError::DeadlineExceeded) => false,
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("alert_state_count", Value::I64(states.len() as i64)));
-                fields.push(Field::new("updated_at", Value::Str(updated_at.format_date_time())));
-                fields.push(Field::new("error", Value::Str(err.to_string())));
+                fields.push(Field::int("alert_state_count", states.len()));
+                fields.push(Field::string("updated_at", updated_at.format_date_time()));
+                fields.push(Field::string("error", err.to_string()));
                 bg_logger().warn("sync mv refresh alert states failed", &fields);
                 false
             }
@@ -852,7 +852,7 @@ impl MVService {
             Ok(()) | Err(MvsError::Canceled | MvsError::DeadlineExceeded) => {}
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("error", Value::Str(err.to_string())));
+                fields.push(Field::string("error", err.to_string()));
                 bg_logger().warn("cleanup stale mv refresh alerts failed", &fields);
             }
         }
@@ -882,15 +882,15 @@ impl MVService {
         for task in alert_tasks {
             let mut fields = self.runtime_log_fields();
             fields.extend([
-                Field::new("mview_id", Value::I64(task.mview_id)),
-                Field::new("schema", Value::Str(task.schema_name.clone())),
-                Field::new("mview", Value::Str(task.mview_name.clone())),
-                Field::new("next_refresh", Value::Str(task.next_refresh.format_date_time())),
-                Field::new("last_success_time", Value::Str(task.last_success_time.format_date_time())),
-                Field::new("alert_warning_sec", Value::I64(task.alert_warning_sec)),
-                Field::new("alert_overdue_sec", Value::I64(task.alert_overdue_sec)),
-                Field::new("failed_retry_count", Value::I64(task.retry_count)),
-                Field::new("state", Value::Str(task.task_state.clone())),
+                Field::int("mview_id", task.mview_id),
+                Field::string("schema", task.schema_name.clone()),
+                Field::string("mview", task.mview_name.clone()),
+                Field::string("next_refresh", task.next_refresh.format_date_time()),
+                Field::string("last_success_time", task.last_success_time.format_date_time()),
+                Field::int("alert_warning_sec", task.alert_warning_sec),
+                Field::int("alert_overdue_sec", task.alert_overdue_sec),
+                Field::int("failed_retry_count", task.retry_count),
+                Field::string("state", task.task_state.clone()),
             ]);
             if task.overdue {
                 bg_logger().error("Materialized_view_refresh_time_overdue", &fields);
@@ -982,8 +982,8 @@ impl MVService {
             Ok(Ok(())) => None,
             Ok(Err(err)) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("mvlog_id", Value::I64(mlog_id)));
-                fields.push(Field::new("error", Value::Str(err.to_string())));
+                fields.push(Field::int("mvlog_id", mlog_id));
+                fields.push(Field::string("error", err.to_string()));
                 bg_logger().warn("analyze MV log task failed", &fields);
                 Some(err)
             }
@@ -1033,17 +1033,15 @@ impl MVService {
         let load = |value: &AtomicI64| value.load(Ordering::SeqCst);
         let waiting = |exec: &TaskExecutor| load(&exec.metrics.gauges.waiting_count);
         vec![
-            Field::new("server_id", Value::Str(self.sch.id())),
-            Field::new("mv_count", Value::I64(load(&self.metrics.mv_count))),
-            Field::new("mvlog_count", Value::I64(load(&self.metrics.mv_log_count))),
-            Field::new("running_refresh_count", Value::I64(load(&self.metrics.running_mv_refresh_count))),
-            Field::new("running_purge_count", Value::I64(load(&self.metrics.running_mv_log_purge_count))),
-            Field::new("running_mlog_analyze_count", Value::I64(load(&self.metrics.running_mv_log_analyze_count))),
-            Field::new(
+            Field::string("server_id", self.sch.id()),
+            Field::int("mv_count", load(&self.metrics.mv_count)),
+            Field::int("mvlog_count", load(&self.metrics.mv_log_count)),
+            Field::int("running_refresh_count", load(&self.metrics.running_mv_refresh_count)),
+            Field::int("running_purge_count", load(&self.metrics.running_mv_log_purge_count)),
+            Field::int("running_mlog_analyze_count", load(&self.metrics.running_mv_log_analyze_count)),
+            Field::int(
                 "waiting_count",
-                Value::I64(
-                    waiting(&self.refresh_executor) + waiting(&self.purge_executor) + waiting(&self.mlog_analyze_executor),
-                ),
+                waiting(&self.refresh_executor) + waiting(&self.purge_executor) + waiting(&self.mlog_analyze_executor),
             ),
         ]
     }
@@ -1063,9 +1061,9 @@ impl MVService {
                     self.mh.try_backoff_refresh_manual_cancel(&self.ctx, self.sys_session_pool.as_ref(), m.id, &next_retry_at);
                 if let Some(backoff_err) = backoff_err {
                     let mut fields = self.runtime_log_fields();
-                    fields.push(Field::new("mview_id", Value::I64(m.id)));
-                    fields.push(Field::new("manual_cancel_backoff_at", Value::Str(next_retry_at.format_date_time())));
-                    fields.push(Field::new("error", Value::Str(backoff_err.to_string())));
+                    fields.push(Field::int("mview_id", m.id));
+                    fields.push(Field::string("manual_cancel_backoff_at", next_retry_at.format_date_time()));
+                    fields.push(Field::string("error", backoff_err.to_string()));
                     bg_logger().warn("refresh MV manual cancel backoff persist failed", &fields);
                 }
                 if applied {
@@ -1085,11 +1083,11 @@ impl MVService {
             self.reschedule_mview(m, unix_milli(&next_retry_at));
             let mut fields = self.runtime_log_fields();
             fields.extend([
-                Field::new("mview_id", Value::I64(m.id)),
-                Field::new("failed_retry_count", Value::I64(retry_count)),
+                Field::int("mview_id", m.id),
+                Field::int("failed_retry_count", retry_count),
                 Field::new("retry_delay", Value::Duration(retry_delay)),
-                Field::new("next_retry_at", Value::Str(next_retry_at.format_date_time())),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::string("next_retry_at", next_retry_at.format_date_time()),
+                Field::string("error", err.to_string()),
             ]);
             bg_logger().warn("refresh MV task failed, rescheduled for retry", &fields);
             return;
@@ -1117,9 +1115,9 @@ impl MVService {
                     self.mh.try_backoff_purge_manual_cancel(&self.ctx, self.sys_session_pool.as_ref(), l.id, &next_retry_at);
                 if let Some(backoff_err) = backoff_err {
                     let mut fields = self.runtime_log_fields();
-                    fields.push(Field::new("mvlog_id", Value::I64(l.id)));
-                    fields.push(Field::new("manual_cancel_backoff_at", Value::Str(next_retry_at.format_date_time())));
-                    fields.push(Field::new("error", Value::Str(backoff_err.to_string())));
+                    fields.push(Field::int("mvlog_id", l.id));
+                    fields.push(Field::string("manual_cancel_backoff_at", next_retry_at.format_date_time()));
+                    fields.push(Field::string("error", backoff_err.to_string()));
                     bg_logger().warn("purge MV log manual cancel backoff persist failed", &fields);
                 }
                 if applied {
@@ -1139,11 +1137,11 @@ impl MVService {
             self.reschedule_mlog_purge(l, unix_milli(&next_retry_at));
             let mut fields = self.runtime_log_fields();
             fields.extend([
-                Field::new("mvlog_id", Value::I64(l.id)),
-                Field::new("failed_retry_count", Value::I64(retry_count)),
+                Field::int("mvlog_id", l.id),
+                Field::int("failed_retry_count", retry_count),
                 Field::new("retry_delay", Value::Duration(retry_delay)),
-                Field::new("next_retry_at", Value::Str(next_retry_at.format_date_time())),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::string("next_retry_at", next_retry_at.format_date_time()),
+                Field::string("error", err.to_string()),
             ]);
             bg_logger().warn("purge MV log task failed, rescheduled for retry", &fields);
             return;
@@ -1336,7 +1334,7 @@ impl MVService {
             }
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("error", Value::Str(err.to_string())));
+                fields.push(Field::string("error", err.to_string()));
                 bg_logger().warn("fetch all mvlog purge tasks failed", &fields);
                 Err(err)
             }
@@ -1361,7 +1359,7 @@ impl MVService {
                 .load_tidb_mv_log_accumulation_row_counts(&self.ctx, self.sys_session_pool.as_ref(), &candidates)
                 .map_err(|err| {
                     let mut fields = self.runtime_log_fields();
-                    fields.push(Field::new("error", Value::Str(err.to_string())));
+                    fields.push(Field::string("error", err.to_string()));
                     bg_logger().warn("fetch mvlog accumulation row counts failed", &fields);
                     err
                 })?;
@@ -1385,7 +1383,7 @@ impl MVService {
             }
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("error", Value::Str(err.to_string())));
+                fields.push(Field::string("error", err.to_string()));
                 bg_logger().warn("fetch all mvlog accumulation tasks failed", &fields);
                 Err(err)
             }
@@ -1404,11 +1402,11 @@ impl MVService {
                     bg_logger().info(
                         "mv service: mlog analyze needed",
                         &[
-                            Field::new("mvlog_id", Value::I64(mlog_id)),
-                            Field::new("schema", Value::Str(task.schema_name)),
-                            Field::new("mlog", Value::Str(task.mlog_name)),
-                            Field::new("reason", Value::Str(task.reason)),
-                            Field::new("ratio", Value::F64(task.ratio)),
+                            Field::int("mvlog_id", mlog_id),
+                            Field::string("schema", task.schema_name),
+                            Field::string("mlog", task.mlog_name),
+                            Field::string("reason", task.reason),
+                            Field::float64("ratio", task.ratio),
                         ],
                     );
                     mlog_ids.push(mlog_id);
@@ -1417,7 +1415,7 @@ impl MVService {
             }
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("error", Value::Str(err.to_string())));
+                fields.push(Field::string("error", err.to_string()));
                 bg_logger().warn("fetch mvlog analyze tasks failed", &fields);
                 Err(err)
             }
@@ -1436,7 +1434,7 @@ impl MVService {
             }
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("error", Value::Str(err.to_string())));
+                fields.push(Field::string("error", err.to_string()));
                 bg_logger().warn("fetch all materialized view refresh tasks failed", &fields);
                 Err(err)
             }
@@ -1490,7 +1488,7 @@ impl MVService {
                     self.schedule_history_gc_failure(now, history_gc_interval);
                     self.mh.observe_run_event(MV_RUN_EVENT_GET_TSO_ERR);
                     let mut fields = self.runtime_log_fields();
-                    fields.push(Field::new("error", Value::Str(err.to_string())));
+                    fields.push(Field::string("error", err.to_string()));
                     bg_logger().warn("get current tso failed when GC MV/MVLOG operation history", &fields);
                     return false;
                 }
@@ -1505,12 +1503,12 @@ impl MVService {
                 self.schedule_history_gc_failure(now, history_gc_interval);
                 let mut fields = self.runtime_log_fields();
                 fields.extend([
-                    Field::new("current_tso", Value::U64(current_tso)),
+                    Field::uint("current_tso", current_tso),
                     Field::new("mview_refresh_hist_retention", Value::Duration(mview_refresh_retention)),
                     Field::new("mlog_purge_hist_retention", Value::Duration(mlog_purge_retention)),
-                    Field::new("mview_refresh_hist_max_records", Value::U64(DEFAULT_MV_HISTORY_GC_MAX_RECORDS)),
-                    Field::new("mlog_purge_hist_max_records", Value::U64(DEFAULT_MV_HISTORY_GC_MAX_RECORDS)),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::uint("mview_refresh_hist_max_records", DEFAULT_MV_HISTORY_GC_MAX_RECORDS),
+                    Field::uint("mlog_purge_hist_max_records", DEFAULT_MV_HISTORY_GC_MAX_RECORDS),
+                    Field::string("error", err.to_string()),
                 ]);
                 bg_logger().warn("GC MV/MVLOG operation history failed", &fields);
                 return false;
@@ -1626,7 +1624,7 @@ impl MVService {
                     Err(err) => {
                         self.mh.observe_run_event(MV_RUN_EVENT_SERVER_REFRESH_ERROR);
                         let mut fields = self.runtime_log_fields();
-                        fields.push(Field::new("error", Value::Str(err)));
+                        fields.push(Field::string("error", err));
                         bg_logger().warn("refresh all TiDB server info failed", &fields);
                     }
                     Ok(changed) => {
@@ -1652,10 +1650,10 @@ impl MVService {
                 if let Err(err) = self.fetch_all_mv_meta() {
                     let mut fields = self.runtime_log_fields();
                     fields.extend([
-                        Field::new("ddl_dirty", Value::Bool(ddl_dirty)),
-                        Field::new("server_changed", Value::Bool(server_changed)),
-                        Field::new("periodic_fetch", Value::Bool(need_fetch)),
-                        Field::new("error", Value::Str(err.to_string())),
+                        Field::bool("ddl_dirty", ddl_dirty),
+                        Field::bool("server_changed", server_changed),
+                        Field::bool("periodic_fetch", need_fetch),
+                        Field::string("error", err.to_string()),
                     ]);
                     bg_logger().warn("fetch materialized view metadata failed", &fields);
                     // Keep retries bounded:

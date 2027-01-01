@@ -243,7 +243,7 @@ pub(crate) fn reset_password(
     audit_user_admin_stmt(request, &audit_stmt, None);
     tidb_logutil::bg_logger().info(
         "internal user password reset",
-        &[tidb_log::Field::new("user", tidb_log::Value::Str(username.to_owned()))],
+        &[tidb_log::Field::string("user", username)],
     );
     write_data(&status_response("Password reset done."))
 }
@@ -301,7 +301,7 @@ pub(crate) fn delete_user(
         audit_user_admin_stmt(request, &audit_stmt, None);
         tidb_logutil::bg_logger().info(
             "internal user deleted",
-            &[tidb_log::Field::new("user", tidb_log::Value::Str(username.to_owned()))],
+            &[tidb_log::Field::string("user", username)],
         );
         StatusCode::NO_CONTENT.into_response()
     })();
@@ -365,7 +365,7 @@ pub(crate) fn create_user(
     audit_user_admin_stmt(request, &audit_stmt, None);
     tidb_logutil::bg_logger().info(
         "internal user created",
-        &[tidb_log::Field::new("user", tidb_log::Value::Str(username.to_owned()))],
+        &[tidb_log::Field::string("user", username)],
     );
     // Go `createUserResponse`, `time.Now().UTC().Format(time.RFC3339)`.
     let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -450,8 +450,8 @@ pub(crate) fn grant_roles(
     tidb_logutil::bg_logger().info(
         "internal roles granted",
         &[
-            tidb_log::Field::new("user", tidb_log::Value::Str(username.to_owned())),
-            tidb_log::Field::new("roles", tidb_log::Value::Str(format!("[{}]", roles.join(" ")))),
+            tidb_log::Field::string("user", username),
+            tidb_log::Field::string("roles", format!("[{}]", roles.join(" "))),
         ],
     );
     write_data(&status_response("Roles granted to user."))
@@ -552,7 +552,7 @@ fn audit_user_admin_stmt(request: &UserAdminRequest<'_>, stmt_text: &str, error:
         Err(error) => {
             tidb_logutil::bg_logger().warn(
                 "failed to get extensions for audit log",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(format!("{error:?}")))],
+                &[tidb_log::Field::string("error", format!("{error:?}"))],
             );
             return;
         }

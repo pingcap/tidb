@@ -204,7 +204,7 @@ impl IndexReaderExecutor {
         let store = ctx
             .txn_store()
             .ok_or_else(|| ExecError::Internal("the index reader has no store".into()))?;
-        let client = crate::cop_client(store.as_ref())?;
+        let client = crate::cop_client(store.get_client())?;
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| ExecError::Internal("the index reader's table is absent from the catalog".into()))?;

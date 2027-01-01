@@ -1785,7 +1785,7 @@ pub(crate) fn finish_create_materialized_view_build(
             backoffer = tidb_backoff::new_exponential(interval, 2.0, interval);
         }
         let logger = tidb_ddl_logutil::ddl_logger()
-            .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id))]);
+            .with_fields(&[tidb_log::Field::int("jobID", job_id)]);
         let mut retry_error_count = build.error_count;
         let mut commit_undetermined = false;
         let ctx = tidb_gocontext::Context::background();
@@ -1998,9 +1998,9 @@ fn apply_m_view_execution_session_vars_inner(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "mv execution: failed to apply session var, fallback to current session value",
                     &[
-                        tidb_log::Field::new("var", tidb_log::Value::Str(name.to_owned())),
-                        tidb_log::Field::new("value", tidb_log::Value::Str(value.to_owned())),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                        tidb_log::Field::string("var", name),
+                        tidb_log::Field::string("value", value),
+                        tidb_log::Field::string("error", error.to_string()),
                     ],
                 );
             }),
@@ -2008,10 +2008,10 @@ fn apply_m_view_execution_session_vars_inner(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "mv execution: failed to restore session var",
                     &[
-                        tidb_log::Field::new("var", tidb_log::Value::Str(name.to_owned())),
-                        tidb_log::Field::new("origin", tidb_log::Value::Str(origin.to_owned())),
-                        tidb_log::Field::new("current", tidb_log::Value::Str(current.to_owned())),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                        tidb_log::Field::string("var", name),
+                        tidb_log::Field::string("origin", origin),
+                        tidb_log::Field::string("current", current),
+                        tidb_log::Field::string("error", error.to_string()),
                     ],
                 );
             }),
@@ -2038,7 +2038,7 @@ impl MViewSessionRestore {
         if let Err(error) = vars.set_system_var(tidb_vardef::tidb_vars::TIDB_MVIEW_ENABLE, enable.to_owned()) {
             tidb_ddl_logutil::ddl_logger().warn(
                 "materialized view: failed to restore materialized view enablement",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::string("error", error.to_string())],
             );
         }
         for (name, value) in self.original_vars {
@@ -2046,8 +2046,8 @@ impl MViewSessionRestore {
                 tidb_ddl_logutil::ddl_logger().warn(
                     "materialized view: failed to restore session variable",
                     &[
-                        tidb_log::Field::new("name", tidb_log::Value::Str(name.to_owned())),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                        tidb_log::Field::string("name", name),
+                        tidb_log::Field::string("error", error.to_string()),
                     ],
                 );
             }
@@ -2300,11 +2300,11 @@ pub fn build_create_materialized_view_data(
             tidb_ddl_logutil::ddl_logger().info(
                 "create materialized view: choose init build method",
                 &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(build.job_id)),
-                    tidb_log::Field::new("schema", tidb_log::Value::Str(build.schema_name.clone())),
-                    tidb_log::Field::new("mview", tidb_log::Value::Str(build.mview.name.original().to_owned())),
-                    tidb_log::Field::new("storeName", tidb_log::Value::Str(store_name.to_owned())),
-                    tidb_log::Field::new("method", tidb_log::Value::Str(method.to_owned())),
+                    tidb_log::Field::int("jobID", build.job_id),
+                    tidb_log::Field::string("schema", build.schema_name.clone()),
+                    tidb_log::Field::string("mview", build.mview.name.original()),
+                    tidb_log::Field::string("storeName", store_name),
+                    tidb_log::Field::string("method", method),
                 ],
             );
             let build_sql = if store_name == "TiKV" {
@@ -2510,7 +2510,7 @@ pub(crate) fn update_materialized_view_base_info_on_drop(
     dropping_table: &TableInfo,
 ) -> Result<Vec<(i64, TableInfo)>, DdlPlanError> {
     let logger = tidb_ddl_logutil::ddl_logger;
-    let i64_field = |key: &str, value: i64| tidb_log::Field::new(key, tidb_log::Value::I64(value));
+    let i64_field = |key: &str, value: i64| tidb_log::Field::int(key, value);
     let base_table_ids: Vec<i64>;
     let apply: &dyn Fn(&mut TableInfo);
     let drop_mview = |base: &mut TableInfo| {
@@ -2764,7 +2764,7 @@ pub(super) fn delete_refresh_alert_or_warn(txn: &JobTxn<'_>, job: &tidb_model::J
             &[
                 tidb_log::Field::string("schemaName", job.schema_name.to_string()),
                 tidb_log::Field::string("tableName", mview.name.original()),
-                tidb_log::Field::new("mviewID", tidb_log::Value::I64(job.table_id)),
+                tidb_log::Field::int("mviewID", job.table_id),
                 tidb_log::Field::string("error", error.to_string()),
             ],
         );
@@ -3845,8 +3845,8 @@ pub(super) fn cleanup_mview_out_of_place_cutover_after_commit(
             warn(
                 "failed to decode materialized view cutover args for post-commit cleanup",
                 vec![
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                    tidb_log::Field::int("jobID", job.id),
+                    tidb_log::Field::string("error", error.to_string()),
                 ],
             );
             return;
@@ -3862,8 +3862,8 @@ pub(super) fn cleanup_mview_out_of_place_cutover_after_commit(
         warn(
             "failed to delete stale materialized view refresh alert after cutover",
             vec![
-                tidb_log::Field::new("tableID", tidb_log::Value::I64(old)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                tidb_log::Field::int("tableID", old),
+                tidb_log::Field::string("error", error.to_string()),
             ],
         );
     }

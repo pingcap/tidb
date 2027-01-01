@@ -26,7 +26,7 @@ use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_goruntime::sync::Mutex;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::{bg_logger, zap_error};
 use tidb_pd_client::EtcdClient;
 use tidb_util::etcd::Session;
@@ -123,12 +123,12 @@ impl ServerIdAuthority {
 }
 
 fn server_id_field(server_id: u64) -> Field {
-    Field::new("serverID", Value::U64(server_id))
+    Field::uint("serverID", server_id)
 }
 
 /// Go `strconv.FormatInt(int64(session.Lease()), 16)`.
 fn lease_id_field(session: &Session) -> Field {
-    Field::new("lease id", Value::Str(format!("{:x}", session.lease())))
+    Field::string("lease id", format!("{:x}", session.lease()))
 }
 
 /// What Go's `Domain` keeps for its server ID.
@@ -183,7 +183,7 @@ impl ServerIdState {
             if !claimed.created {
                 bg_logger().info(
                     "propose serverID exists, try again",
-                    &[Field::new("proposeServerID", Value::U64(propose_server_id))],
+                    &[Field::uint("proposeServerID", propose_server_id)],
                 );
                 ctx.sleep(self.policy.collision_retry);
                 conflict_cnt += 1;
@@ -220,12 +220,12 @@ impl ServerIdState {
             }
             bg_logger().info(
                 "upgrade to 64 bits server ID due to used up",
-                &[Field::new("len(allServerInfo)", Value::I64(all_server_info.len() as i64))],
+                &[Field::int("len(allServerInfo)", all_server_info.len())],
             );
         } else {
             bg_logger().info(
                 "upgrade to 64 bits server ID due to conflict",
-                &[Field::new("conflictCnt", Value::I64(conflict_cnt))],
+                &[Field::int("conflictCnt", conflict_cnt)],
             );
         }
 
@@ -311,7 +311,7 @@ impl ServerIdState {
         let Some(session) = self.session.take() else {
             return;
         };
-        let fields = [server_id_field(server_id), Field::new("leaseID", Value::I64(session.lease()))];
+        let fields = [server_id_field(server_id), Field::int("leaseID", session.lease())];
         match session.close() {
             Err(error) => {
                 let [server_id, lease_id] = fields;

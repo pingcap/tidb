@@ -61,6 +61,9 @@ const fn size_class_table<const N: usize>(start: usize, step: usize) -> [u16; N]
     result
 }
 
+/// The text of the Go runtime's panic for a nil pointer.
+pub const NIL_POINTER_DEREFERENCE: &str = "runtime error: invalid memory address or nil pointer dereference";
+
 /// Whether a Go slice's element type contains pointers and therefore uses a
 /// scanned allocation. Above the malloc-header threshold, scanned and noscan
 /// slices with the same element width can have different observable caps.

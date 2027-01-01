@@ -727,10 +727,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             let max_per_sec = tidb_variable::slow_log::slow_log_max_per_sec();
             slow_log_sample_logger().info(
                 "slow log skipped due to rate limiting",
-                &[tidb_log::Field::new(
-                    "tidb_slow_log_max_per_sec",
-                    tidb_log::Value::I64(max_per_sec),
-                )],
+                &[tidb_log::Field::int("tidb_slow_log_max_per_sec", max_per_sec)],
             );
             return;
         }
@@ -1409,10 +1406,7 @@ fn slow_log_sample_logger() -> tidb_logutil::SampledLogger {
             tidb_logutil::sample_logger_factory(
                 Duration::from_secs(60),
                 1,
-                vec![tidb_log::Field::new(
-                    tidb_logutil::LOG_FIELD_CATEGORY,
-                    tidb_log::Value::Str("slow log".to_owned()),
-                )],
+                vec![tidb_log::Field::string(tidb_logutil::LOG_FIELD_CATEGORY, "slow log")],
             )()
         });
     LOGGER.clone()

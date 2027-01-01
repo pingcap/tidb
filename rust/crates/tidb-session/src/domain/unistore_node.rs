@@ -168,7 +168,7 @@ pub struct UnistoreClusterStack {
     /// The schema version the stack bootstrapped to.
     pub schema_version: i64,
     /// The node's statistics cache.
-    pub stats: Arc<tidb_stats_handle_syncload::stats_watch::SharedStats>,
+    pub stats: Arc<tidb_stats_handle_cache::Cache>,
     /// The `engine=tiflash` stores `mockstore.WithMockTiFlash` added,
     /// `(store id, address)`.
     pub mock_tiflash_stores: Vec<(u64, String)>,
@@ -451,7 +451,6 @@ pub fn unistore_cluster_session_stack_from(
         users,
         opener,
         txn_timeout: IN_PROCESS_TIMEOUT,
-        read_timeout: IN_PROCESS_TIMEOUT,
         etcd: None,
         unprefixed_etcd: None,
         auto_id_service,
@@ -482,7 +481,7 @@ pub fn unistore_cluster_session_stack_from(
         dist_task_loop: None,
         loops,
         workers: domain.workers,
-        stats: Arc::clone(&domain.factory.stats),
+        stats: Arc::clone(domain.factory.stats_handle().cache()),
         factory: domain.factory,
         schema_version: domain.schema_version,
         mock_tiflash_stores,

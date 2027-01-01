@@ -21,14 +21,14 @@ use tidb_jemalloc as _;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::{
     bg_logger, err_verbose_logger, sample_err_verbose_logger_factory, sample_logger_factory,
     Logger, SampledLogger, LOG_FIELD_CATEGORY,
 };
 
 fn category_field() -> Field {
-    Field::new(LOG_FIELD_CATEGORY, Value::Str("stats".to_owned()))
+    Field::string(LOG_FIELD_CATEGORY, "stats")
 }
 
 static SAMPLE_LOGGER: LazyLock<SampledLogger> = LazyLock::new(|| {

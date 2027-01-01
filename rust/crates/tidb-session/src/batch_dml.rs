@@ -33,15 +33,14 @@ use tidb_sessiontxn::EnterNewTxnType;
 use tidb_terror::MysqlError;
 
 use crate::statement_lifecycle::{CatalogFollowing, SnapshotSlot, StatementLifecycle};
-use crate::store_session::CommitHooksFactory;
-use crate::txn_manager::{CommitHooksSource, TxnManager};
+use crate::txn_manager::{CommitHooksSource, NodeCommitShared, TxnManager};
 use crate::Session;
 
 /// What the lifecycle of a running autocommit statement lends its session.
 pub(crate) struct LentTxn {
     txn: TxnManager,
     slot: SnapshotSlot,
-    commit_hooks: CommitHooksFactory,
+    commit_hooks: Arc<NodeCommitShared>,
     follower: PinnedVersion,
     resource_group: String,
     read_ts: StatementReadTs,
@@ -73,7 +72,7 @@ impl LentTxn {
             txn: &mut self.txn,
             slot: &self.slot,
             follower: &mut self.follower,
-            hooks: CommitHooksSource { factory: &self.commit_hooks, schema_version: 0 },
+            hooks: CommitHooksSource { shared: &self.commit_hooks, schema_version: 0 },
         };
         lifecycle.hooks.schema_version = lifecycle.follower.schema_version();
         lifecycle.end_execution_attempt(&read_ts, true);
@@ -94,7 +93,7 @@ impl LentTxn {
             txn: &mut self.txn,
             slot: &self.slot,
             follower: &mut self.follower,
-            hooks: CommitHooksSource { factory: &self.commit_hooks, schema_version: 0 },
+            hooks: CommitHooksSource { shared: &self.commit_hooks, schema_version: 0 },
         };
         lifecycle.enter_statement_txn_in_stmt(&self.resource_group, &read_ts)
     }
@@ -116,7 +115,7 @@ impl StatementLifecycle<'_> {
         self.session.lent_txn = Some(Box::new(LentTxn {
             txn: lent,
             slot: Arc::clone(self.slot),
-            commit_hooks: self.hooks.factory.clone(),
+            commit_hooks: Arc::clone(self.hooks.shared),
             follower: PinnedVersion(self.follower.schema_version()),
             resource_group: resource_group.to_owned(),
             read_ts: read_ts.clone(),

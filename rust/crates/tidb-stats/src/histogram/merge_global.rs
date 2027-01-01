@@ -62,6 +62,15 @@ impl fmt::Display for GlobalMergeError {
 
 impl std::error::Error for GlobalMergeError {}
 
+impl From<GlobalMergeError> for tidb_terror::MysqlError {
+    fn from(error: GlobalMergeError) -> Self {
+        match error {
+            GlobalMergeError::Killed(error) => Self::from_terror(&error),
+            error => Self::unknown(error.to_string()),
+        }
+    }
+}
+
 impl From<DatumValueError> for GlobalMergeError {
     fn from(error: DatumValueError) -> Self {
         Self::Datum(error)

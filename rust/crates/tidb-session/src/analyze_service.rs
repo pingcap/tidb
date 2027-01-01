@@ -26,12 +26,6 @@ impl tidb_executor::analyze::exec::AnalyzeExec for crate::Session {
         crate::Session::is_cross_ks(self)
     }
 
-    fn approximate_table_counts(
-        &self,
-    ) -> std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider> {
-        std::sync::Arc::clone(&self.approximate_table_counts)
-    }
-
     fn drain_context_warnings(&mut self, ctx: &tidb_sessionctx::StmtContext) {
         crate::Session::drain_context_warnings(self, ctx);
     }
@@ -52,13 +46,41 @@ impl tidb_executor::analyze::exec::AnalyzeExec for crate::Session {
     fn table_info_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
         match self.local_temporary_table(schema, table) {
             Some(local) => Some(local.meta()),
-            None => self.catalog_ignoring_poison().table_info_by_name(schema, table).map(|(_, info)| info),
+            None => self
+                .catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .table_info_by_name(schema, table).map(|(_, info)| info),
         }
     }
 
-    fn catalog_ignoring_poison(&self) -> tidb_goruntime::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema> {
-        self.catalog
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn get_txn_info_schema(
+        &self,
+    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_driver_error::DriverError> {
+        self.with_planning_catalog(|is| Ok(is.clone()))
+    }
+}
+
+impl crate::Session {
+    /// What ANALYZE, which reads the tables at `snapshot_ts`, takes from this
+    /// session.
+    ///
+    /// # Panics
+    /// Without a statistics handle, which Go dereferences.
+    pub(crate) fn analyze_session(&self, snapshot_ts: u64) -> tidb_executor::real_tikv_analyze::AnalyzeSession {
+        tidb_executor::real_tikv_analyze::AnalyzeSession {
+            store: std::sync::Arc::clone(self.get_store()),
+            stats_handle: self.analyze_stats_handle().expect("ANALYZE runs in a session with a statistics handle"),
+            snapshot_ts,
+            snapshot_info_schema: self
+                .snapshot_schema
+                .as_ref()
+                .filter(|_| self.is_cross_ks())
+                .map(|(_, schema)| schema.clone()),
+            resource_group: self.active_resource_group().to_owned(),
+            instance: self.analyze_job_instance(),
+            connection_id: self.connection_id(),
+            sys_proc_tracker: self.domain_handle().map(|domain| domain.sys_proc_tracker()),
+        }
     }
 }

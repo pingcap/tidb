@@ -165,10 +165,7 @@ pub fn brie_create_tables(
             // `ErrInvalidDDLJob`, and the caller creates one at a time.
             tidb_log::warn(
                 "batch create table from tidb failure",
-                &[tidb_log::Field::new(
-                    "error",
-                    tidb_log::Value::Str(err.message.clone()),
-                )],
+                &[tidb_log::Field::string("error", err.message.clone())],
             );
             return Err(err);
         }
@@ -209,10 +206,7 @@ fn split_batch_create_table(
         {
             tidb_log::info(
                 "entry too large, split batch create table",
-                &[tidb_log::Field::new(
-                    "num table",
-                    tidb_log::Value::U64(infos.len() as u64),
-                )],
+                &[tidb_log::Field::uint("num table", infos.len())],
             );
             if infos.len() == 1 {
                 return Err(err);

@@ -25,7 +25,7 @@ use tidb_datatype::DatumRow as _;
 use tidb_domain::plan_replayer::{exec_error, plan_replayer_ctx, PlanReplayerDumpTask, COLLECTORS_WITH_TASKS};
 use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_goruntime::sync::{Mutex, RwLock};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::zap_error;
 use tidb_replayer::PlanReplayerTaskKey;
 use tidb_sqlescape::SqlArg;
@@ -482,7 +482,7 @@ impl PlanReplayerTaskDumpWorker {
             self.status.release_running_task_key(&task);
         });
         let [sql_digest, plan_digest] = digest_fields(&task.key);
-        let flag = |name: &'static str, value| Field::new(name, Value::Bool(value));
+        let flag = |name: &'static str, value| Field::bool(name, value);
         capture_logger().debug(
             "handle task",
             &[sql_digest, plan_digest, flag("check", check), flag("occupy", occupy), flag("handle", handle_task)],

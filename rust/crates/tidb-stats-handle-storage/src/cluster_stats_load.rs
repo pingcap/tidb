@@ -17,9 +17,6 @@
 //! `TableSizeStats` of the information-schema size readers. Reading
 //! statistics back is Go's statements in [`crate::read`].
 
-use std::collections::BTreeMap;
-
-use tidb_datatype::FieldType;
 use tidb_model::table_info::TableInfo;
 use tidb_stats::cmsketch::{
     CmsSketch, TopN,
@@ -69,6 +66,38 @@ pub struct ClusterTableStats {
     pub indexes: Vec<ClusterStatsItem>,
 }
 
+impl From<&Column> for ClusterStatsItem {
+    fn from(column: &Column) -> Self {
+        Self {
+            id: column.histogram.id,
+            is_index: false,
+            stats_ver: column.stats_version,
+            flag: 0,
+            load_status: column.stats_loaded_status,
+            histogram: column.histogram.clone(),
+            topn: column.top_n.clone(),
+            cms: column.cmsketch.clone(),
+            fm_sketch: column.fm_sketch.clone(),
+        }
+    }
+}
+
+impl From<&Index> for ClusterStatsItem {
+    fn from(index: &Index) -> Self {
+        Self {
+            id: index.histogram.id,
+            is_index: true,
+            stats_ver: index.stats_version,
+            flag: 0,
+            load_status: index.stats_loaded_status,
+            histogram: index.histogram.clone(),
+            topn: index.top_n.clone(),
+            cms: index.cmsketch.clone(),
+            fm_sketch: index.fm_sketch.clone(),
+        }
+    }
+}
+
 impl ClusterStatsItem {
     /// The loaded item as column statistics of `table_info`, when it is a column.
     pub fn to_column(&self, table_id: i64, table_info: &TableInfo) -> Option<Column> {
@@ -101,18 +130,3 @@ impl ClusterStatsItem {
     }
 }
 
-/// The declared type of each column a table's column histograms are keyed by.
-///
-/// A column histogram's `hist_id` is the stored column ID, keyed to the
-/// analyzed table's own declared column types.
-#[must_use]
-pub fn column_types_of(table: &TableInfo) -> BTreeMap<i64, FieldType> {
-    table
-        .cols()
-        .iter_deref()
-        .map(|column| {
-            let column = column.read();
-            (column.id, column.field_type.clone())
-        })
-        .collect()
-}

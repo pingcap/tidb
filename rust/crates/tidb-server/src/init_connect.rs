@@ -35,10 +35,7 @@ pub(crate) fn init_connect<S: QuerySession>(
     run_init_connect(engine, &logger).map_err(|error| {
         logger.warn(
             "init_connect failed",
-            &[tidb_log::Field::new(
-                "error",
-                tidb_log::Value::Str(error.error_string()),
-            )],
+            &[tidb_log::Field::string("error", error.error_string())],
         );
         tidb_terror::MysqlError::from_terror(
             &tidb_server_err::ERR_NEW_ABORTING_CONNECTION.fast_gen_by_args(&[

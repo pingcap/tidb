@@ -186,9 +186,7 @@ use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
-use tidb_stats_handle_storage::cluster_load_stats::prepare_cluster_load_stats_parsed;
 use tidb_executor_lockstats::{prepare_cluster_stats_lock_parsed, ClusterStatsLockStatement};
-use tidb_stats_handle_syncload::stats_watch::SharedStats;
 use tidb_executor::access_path::StatementReadShape;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer, SwappableSnapshot};
@@ -196,8 +194,6 @@ use tidb_planner::transaction_control::{
     classify_transaction_control_stmt, TransactionControl,
 };
 
-#[cfg(test)]
-use tidb_executor::cluster_analyze_seam::ClusterAnalyze;
 use tidb_domain_core::cluster_session::{cluster_session_catalog_with_templates, SkippedTable};
 use crate::domain::pipeline_session::MaterializedResultSetSource;
 use crate::domain::session_api::{ConnectionKillTarget, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
@@ -214,10 +210,10 @@ pub const STATS_OWNER_PROMPT: &str = "stats";
 
 pub(crate) mod advisory_locks;
 mod binding_sessions;
-mod catalog_follower;
+pub(crate) mod catalog_follower;
 use tidb_ddl::worker as ddl;
 use crate::statement_lifecycle::{ReadStatement, StatementLifecycle};
-use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
+use crate::txn_manager::{CommitHooks, CommitHooksSource, CommitTxnRegions, TxnManager};
 mod node_services;
 pub use node_services::{node_services, NodeServices};
 mod non_transactional_dml;
@@ -352,7 +348,7 @@ mod sessions;
 mod ttl_sessions;
 mod mv_service_sessions;
 mod workload_learning_sessions;
-mod upgrade_session;
+pub(crate) mod upgrade_session;
 pub use upgrade_session::{
     bootstrap_sql_file, do_bootstrap_sql_file, check_bootstrapped, do_dml_works, init_privilege_loop_session, load_global_vars_from_system_db, provision_accounts,
     run_upgrade, with_starter_session,
@@ -386,7 +382,7 @@ pub struct NodeConn {
     pub(crate) slot: crate::statement_lifecycle::SnapshotSlot,
     /// The catalog the session follows.
     follower: catalog_follower::CatalogFollower,
-    commit_hooks: crate::store_session::CommitHooksFactory,
+    commit_hooks: Arc<crate::txn_manager::NodeCommitShared>,
     /// This connection's id, the registry's key.
     connection_id: u64,
     /// Go `LoadDataVarKey` / `LoadStatsVarKey`: the statement a LOCAL load
@@ -546,6 +542,13 @@ fn plan_replayer_load_file(stmt: &Stmt) -> Option<&str> {
     }
 }
 
+/// The path of a `LOAD STATS`.
+fn load_stats_path(stmt: &Stmt) -> Option<&str> {
+    let Stmt::Admin(admin) = stmt else { return None };
+    let tidb_ast::AdminStmt::LoadStats(load) = admin.as_ref() else { return None };
+    Some(&load.path)
+}
+
 /// The client file a `PLAN REPLAYER DUMP EXPLAIN 'file'` reads its
 /// statements from.
 fn plan_replayer_dump_file(stmt: &Stmt) -> Option<&str> {
@@ -598,10 +601,7 @@ impl ClusterServerSession<'_> {
             if failed {
                 tidb_logutil::bg_logger().error(
                     "release table lock failed",
-                    &[tidb_log::Field::new(
-                        "conn",
-                        tidb_log::Value::U64(self.session.connection_id()),
-                    )],
+                    &[tidb_log::Field::uint("conn", self.session.connection_id())],
                 );
             }
         }
@@ -643,10 +643,11 @@ impl SimpleExecRegions {
     }
 }
 
-/// The node's [`crate::txn_manager::SchemaPins`]: its MDL registry, and the
+/// What tells the node's schema syncer which version a session runs at, so
+/// that it acknowledges nothing newer to a DDL owner (`CheckOldRunningTxn`): its MDL registry, and the
 /// session's own slot in it. Every statement pins the schema; with the slot
 /// kept, a pin takes no read of the registry every connection shares.
-struct NodeSchemaPins {
+pub(crate) struct NodeSchemaPins {
     registry: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
     slot: std::sync::OnceLock<(u64, Arc<tidb_ddl::schema_sync::ConnPinSlot>)>,
 }
@@ -657,8 +658,9 @@ impl NodeSchemaPins {
     }
 }
 
-impl crate::txn_manager::SchemaPins for NodeSchemaPins {
-    fn hold(&self, connection_id: u64, version: i64) -> Box<dyn Send> {
+impl NodeSchemaPins {
+    /// Registers `connection_id` as running at `version` until the guard drops.
+    pub(crate) fn hold(&self, connection_id: u64, version: i64) -> Box<dyn Send> {
         let (kept_id, slot) = self.slot.get_or_init(|| (connection_id, self.registry.connection(connection_id)));
         if *kept_id == connection_id {
             Box::new(tidb_ddl::schema_sync::SchemaPinGuard::hold(slot, version))
@@ -668,123 +670,14 @@ impl crate::txn_manager::SchemaPins for NodeSchemaPins {
     }
 }
 
-/// What a commit reads off this node: the schema lease checker, the binding
-/// cache and the catalog a write-conflict message is rewritten against.
-struct NodeCommitHooks {
-    /// What every statement's hooks share: cloned from the node once per
-    /// session, so building a statement's hooks takes no node-wide count.
-    shared: Arc<NodeCommitShared>,
-    schema_version: i64,
-}
-
-/// The node's half of a session's [`NodeCommitHooks`].
-pub(crate) struct NodeCommitShared {
-    pub(crate) schema_validator: Option<Arc<SchemaValidator>>,
-    /// The node's MDL record and this connection's key in it, where the
-    /// tables the transaction skipped MDL on are kept (fd418040e3b).
-    pub(crate) schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
-    pub(crate) connection_id: u64,
-    /// This connection's slot in `schema_pins`, kept once first read: a
-    /// commit and each autocommit read's end ask it, with no lookup in the
-    /// registry every connection shares.
-    pub(crate) pin_slot: std::sync::OnceLock<Arc<tidb_ddl::schema_sync::ConnPinSlot>>,
-    /// The session's catalog (Go `GetTxnInfoSchema`'s owner), taken from the
-    /// session at its first statement: a node session keeps one catalog for
-    /// its life, so the statements' hooks share it instead of each cloning
-    /// the session's handles.
-    pub(crate) catalog: std::sync::OnceLock<crate::SharedCatalog>,
-}
-
-impl NodeCommitHooks {
-    /// The hooks of one statement over `shared`.
-    pub(crate) fn boxed(
-        shared: &Arc<NodeCommitShared>,
-        schema_version: i64,
-        catalog: impl FnOnce() -> crate::SharedCatalog,
-    ) -> Box<dyn CommitHooks> {
-        shared.catalog.get_or_init(catalog);
-        Box::new(Self { shared: Arc::clone(shared), schema_version })
-    }
-
-    fn catalog(&self) -> &crate::SharedCatalog {
-        self.shared.catalog.get().expect("a statement's commit hooks are built after its session's catalog")
-    }
-}
-
-impl CommitHooks for NodeCommitHooks {
-    /// Go `RecordSkippedMDL` records each skipped table with its physical
-    /// partition IDs, and `SetOptionsBeforeCommit` leaves temporary tables
-    /// out of the skipped IDs it validates (fd418040e3b); both are read here
-    /// off the transaction's infoschema.
-    fn non_temp_skipped_ids(&self, skipped_mdl_table_ids: &[i64]) -> Vec<i64> {
-        let mut skipped = Vec::new();
-        if !skipped_mdl_table_ids.is_empty() {
-            let catalog = self
-                .catalog()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for &table_id in skipped_mdl_table_ids {
-                let info = catalog.table_info_by_id(table_id);
-                if info
-                    .as_ref()
-                    .is_some_and(|info| info.read().temp_table_type != tidb_model::TempTableType::NONE)
-                {
-                    continue;
-                }
-                skipped.push(table_id);
-                if let Some(partition) = info.and_then(|info| info.read().get_partition_info()) {
-                    skipped.extend(partition.read().definitions.snapshot().iter().map(|def| def.id));
-                }
-            }
-            skipped.sort_unstable();
-            skipped.dedup();
-        }
-        skipped
-    }
-
-    fn schema_validator(&self) -> Option<&Arc<SchemaValidator>> {
-        self.shared.schema_validator.as_ref()
-    }
-
-    fn schema_version(&self) -> i64 {
-        self.schema_version
-    }
-
-    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
-        self.shared
-            .pin_slot
-            .get_or_init(|| self.shared.schema_pins.connection(self.shared.connection_id))
-            .skipped_mdl_tables()
-    }
-
-    /// Go `doCommitWithRetry`'s `tryReplaceWriteConflictError`
-    /// (`pkg/session/session.go:862`), against the transaction's infoschema
-    /// (`GetTxnInfoSchema`): the connection's catalog, which is not rebuilt
-    /// while a transaction is open.
-    fn rewrite_write_conflict(&self, error: MysqlError) -> MysqlError {
-        if error.cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>().is_none() {
-            return error;
-        }
-        let catalog = self
-            .catalog()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let redaction = tidb_mysql::errors::redaction_mode();
-        transactions::try_replace_write_conflict_error(error, redaction, |table_id| {
-            catalog
-                .table_names_by_id(table_id)
-                .map(|(schema, table)| (Some(schema), table))
-        })
-    }
-}
-
 impl<'s> ClusterServerSession<'s> {
 
     /// What a commit reads off the server, for the schema version the session
     /// is following now.
     #[must_use]
-    pub fn commit_hooks(&self) -> Box<dyn CommitHooks> {
-        (self.node.commit_hooks)(&self.session, self.node.follower.schema_version())
+    pub fn commit_hooks(&self) -> CommitHooks {
+        CommitHooksSource { shared: &self.node.commit_hooks, schema_version: self.node.follower.schema_version() }
+            .build(&self.session)
     }
 
     /// See [`StatementLifecycle::retry_after_query_error`].
@@ -795,8 +688,8 @@ impl<'s> ClusterServerSession<'s> {
     /// The statement lifecycle over this session and its node.
     pub fn lifecycle(&mut self) -> StatementLifecycle<'_> {
         let node = &mut *self.node;
-        let hooks = crate::txn_manager::CommitHooksSource {
-            factory: &node.commit_hooks,
+        let hooks = CommitHooksSource {
+            shared: &node.commit_hooks,
             schema_version: node.follower.schema_version(),
         };
         StatementLifecycle {
@@ -1147,7 +1040,7 @@ impl<'s> ClusterServerSession<'s> {
         if matches!(stmt, Stmt::Session(control) if matches!(&**control, tidb_ast::SessionStmt::Rollback { .. })) {
             tidb_logutil::bg_logger().debug(
                 "execute rollback statement",
-                &[tidb_log::Field::new("conn", tidb_log::Value::U64(self.session.connection_id()))],
+                &[tidb_log::Field::uint("conn", self.session.connection_id())],
             );
         }
         if let Err(error) = self.control_transaction_stmt(stmt, stale_txn_start_ts) {
@@ -1487,9 +1380,7 @@ impl<'s> ClusterServerSession<'s> {
             // Go `LoadStatsExec` records the path and the connection reads the
             // file from the client; a session's own reader is that transfer.
             StatementRoute::LoadStats => {
-                let path = prepare_cluster_load_stats_parsed(stmt)
-                    .map(|statement| statement.path)
-                    .unwrap_or_default();
+                let path = load_stats_path(stmt).unwrap_or_default().to_owned();
                 self.observe_routed_statement(sql, stmt, true, |node| {
                     let data = node.session.read_client_local_file(&path).map_err(MysqlError::from)?;
                     node.run_load_stats(&data)
@@ -1522,13 +1413,6 @@ impl<'s> ClusterServerSession<'s> {
             .session
             .domain_services()
             .expect("attach_connection installs the domain's services")
-    }
-
-    /// Go `GetAnalyzeStatsHandle(sctx)` where Go dereferences the answer.
-    fn analyze_stats_handle(&self) -> &crate::domain_services::AnalyzeStatsHandle {
-        self.session
-            .analyze_stats_handle()
-            .expect("ANALYZE runs in a session with a statistics handle")
     }
 
     /// Go `sessiontxn.NewTxnInStmt` (`executor/ddl.go:151`, `simple.go:153`,
@@ -1620,7 +1504,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
             Err(active_error) => {
                 tidb_logutil::bg_logger().error(
                     "active txn failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(active_error))],
+                    &[tidb_log::Field::string("error", active_error)],
                 );
                 return error;
             }
@@ -2167,13 +2051,10 @@ impl<'s> ClusterServerSession<'s> {
         if let Some(path) = plan_replayer_load_file(stmt).filter(|path| !path.is_empty()) {
             return Ok(Some(path.to_owned()));
         }
-        let Some(statement) = prepare_cluster_load_stats_parsed(stmt) else {
-            return Ok(None);
-        };
-        if statement.path.is_empty() {
-            return Err(MysqlError::unknown("Load Stats: file path is empty"));
+        match load_stats_path(stmt) {
+            Some("") => Err(MysqlError::unknown("Load Stats: file path is empty")),
+            path => Ok(path.map(str::to_owned)),
         }
-        Ok(Some(statement.path))
     }
 
     pub(crate) fn accept_local_infile_parsed(
@@ -2242,7 +2123,7 @@ impl<'s> ClusterServerSession<'s> {
             }
             return Ok(WriteOutcome::default());
         }
-        if prepare_cluster_load_stats_parsed(stmt).is_none() {
+        if load_stats_path(stmt).is_none() {
             return Err(MysqlError::unknown(
                 "statement did not request a client-local file",
             ));
@@ -3006,7 +2887,7 @@ fn with_exec_option_of<H, T>(
         if let Err(error) = set(session, name, value) {
             tidb_logutil::bg_logger().error(
                 "restore restricted SQL session variable error",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::string("error", error.to_string())],
             );
         }
     }
@@ -3058,7 +2939,7 @@ pub(crate) fn sql_with_params<'a>(
 #[cfg(test)]
 pub(crate) mod tests;
 
-mod login_policy;
+pub(crate) mod login_policy;
 mod settings;
 
 /// Go `ExecuteInternal(ctx, ...)` before the statement: `ctx`'s request
@@ -3121,7 +3002,6 @@ fn redact_query_error(error: MysqlError) -> MysqlError {
 #[cfg(test)]
 mod schema_pin_tests {
     use super::NodeSchemaPins;
-    use crate::txn_manager::SchemaPins;
     use std::sync::Arc;
 
     /// Every statement pins the schema: once a session holds its slot, a pin

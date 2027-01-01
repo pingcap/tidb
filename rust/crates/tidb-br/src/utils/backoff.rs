@@ -22,7 +22,7 @@ use std::error::Error as StdError;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_terror::TerrorError;
 
 use super::error_handling::{handle_unknown_backup_error, ErrorContext, ErrorHandlingStrategy, CONTEXT_CANCELLED_MSG};
@@ -458,7 +458,7 @@ impl BackoffStrategy for BackoffStrategyImpl {
             } else if (self.is_retry_err)(e) {
                 self.do_backoff();
             } else {
-                tidb_log::warn("stop retrying on error", &[Field::new("error", Value::Str(err.to_string()))]);
+                tidb_log::warn("stop retrying on error", &[Field::string("error", err.to_string())]);
                 self.stop_backoff();
             }
         }

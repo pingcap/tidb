@@ -91,15 +91,9 @@ fn pd_response_handler(
     tidb_logutil::bg_logger().warn(
         "response not 200",
         &[
-            tidb_log::Field::new(
-                "method",
-                tidb_log::Value::Str(resp.request.method.as_str().to_owned()),
-            ),
-            tidb_log::Field::new("url", tidb_log::Value::Str(resp.request.url.clone())),
-            tidb_log::Field::new(
-                "http status",
-                tidb_log::Value::U64(u64::from(resp.status_code)),
-            ),
+            tidb_log::Field::string("method", resp.request.method.as_str()),
+            tidb_log::Field::string("url", resp.request.url.clone()),
+            tidb_log::Field::uint("http status", resp.status_code),
         ],
     );
     if !is_affinity_group_api_path(url_path(&resp.request.url))

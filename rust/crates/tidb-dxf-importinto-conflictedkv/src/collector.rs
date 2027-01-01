@@ -12,7 +12,7 @@ use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_gocontext::Context;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_lightning_verification::KvChecksum;
-use tidb_log::{Field, Logger, Value};
+use tidb_log::{Field, Logger};
 use tidb_objstore::objectio::Writer;
 use tidb_objstore::storeapi::{Storage as ObjStore, WriterOption};
 use tidb_table::tables::TableCommon;
@@ -216,8 +216,8 @@ impl CollectSink {
         self.logger.info(
             "switch conflict row file",
             &[
-                Field::new("filename", Value::Str(filename.clone())),
-                Field::new("lastFileSize", Value::Str(tidb_config_configtypes::bytes_size(self.curr_file_size as f64))),
+                Field::string("filename", filename.clone()),
+                Field::string("lastFileSize", tidb_config_configtypes::bytes_size(self.curr_file_size as f64)),
             ],
         );
         let writer = self
@@ -243,9 +243,9 @@ impl CollectSink {
         self.logger.info(
             "conflicted row files reached the hardcoded total size limit, stop recording more rows",
             &[
-                Field::new("sizeLimit", Value::Str(tidb_config_configtypes::bytes_size(limit as f64))),
-                Field::new("currentTotalFileSize", Value::Str(tidb_config_configtypes::bytes_size(total_size as f64))),
-                Field::new("nextRowSize", Value::Str(tidb_config_configtypes::bytes_size(row_size as f64))),
+                Field::string("sizeLimit", tidb_config_configtypes::bytes_size(limit as f64)),
+                Field::string("currentTotalFileSize", tidb_config_configtypes::bytes_size(total_size as f64)),
+                Field::string("nextRowSize", tidb_config_configtypes::bytes_size(row_size as f64)),
             ],
         );
         if let Some(mut w) = self.writer.take() {

@@ -41,17 +41,17 @@ use tidb_datatype::{wrap_in_single_quotes, DatumRow as _};
 use tidb_variable::session_vars::PartitionPruneMode;
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
 use tidb_table::table_from_meta::TableAutoIds;
 use tidb_ddl::Ddl;
 use tidb_domain::global_sysvars::GlobalSysvars;
-use tidb_stats_handle_syncload::stats_watch::{LoadedItem, SharedStats};
+use tidb_stats_handle_cache::Cache;
+use tidb_stats_handle_syncload::sync_load::{update_cached_item, LoadedItem};
 use tidb_sessmgr::ProcessRegistry;
 use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_privilege::PrivilegeRegistry;
@@ -61,7 +61,6 @@ use crate::cluster_session::{
     cluster_session_catalog, cluster_session_catalog_with_templates, SkippedTable,
 };
 use crate::cluster_transactions::ClusterTransactions;
-use tidb_stats_handle_syncload::stats_watch::TableStatsState;
 use crate::ddl_job_history_store;
 use crate::sys_session::{stats_session_error, SysProcesses};
 use crate::util::is_analyze_table_sql;
@@ -108,7 +107,7 @@ pub struct ClusterStatisticsItemLoader {
     /// The node's catalog.
     pub catalog: Arc<InfoCache>,
     /// The node's statistics cache.
-    pub stats: Arc<SharedStats>,
+    pub stats: Arc<Cache>,
     /// The node's global system variables.
     pub global_vars: GlobalSysvars,
 }
@@ -119,74 +118,19 @@ pub struct ClusterStatisticsLoading {
     pub loader: Arc<ClusterStatisticsItemLoader>,
     /// Go `statsSyncLoad`'s workers.
     pub workers: Arc<tidb_stats_handle_syncload::sync_load::StatisticsLoadWorkers>,
-    /// The domain's statistics view.
-    pub view: Arc<tidb_stats_handle::StatisticsView>,
+    /// The domain's statistics cache.
+    pub stats: Arc<Cache>,
 }
 
 impl ClusterStatisticsLoading {
-    /// The statistics handle one session plans from: the domain's view, and
-    /// the storage loader behind the synchronous-load workers.
+    /// The statistics handle one session plans from: the domain's cache,
+    /// and the storage loader behind the synchronous-load workers.
     pub fn handle(&self) -> Arc<tidb_stats_handle::StatsHandle> {
         let handle = Arc::new(tidb_stats_handle::StatsHandle::default());
-        handle.set_statistics_view(Arc::clone(&self.view));
+        handle.set_cache(Arc::clone(&self.stats));
         handle.set_item_loader(self.loader.clone(), Arc::clone(&self.workers));
         handle
     }
-}
-
-pub(crate) struct ClusterStatisticsSource(Arc<SharedStats>);
-
-impl tidb_stats_handle::StatisticsSource for ClusterStatisticsSource {
-    fn table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
-        self.0.with_loaded_table(physical_id, Arc::clone)
-    }
-
-    fn with_physical_table_stats(
-        &self,
-        physical_id: i64,
-        table: &mut dyn FnMut() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
-        f: &mut dyn FnMut(&Arc<tidb_stats::Table>),
-    ) -> bool {
-        // A hit is read where the snapshot holds it; only a miss builds or
-        // takes a table.
-        if self.0.with_loaded_table(physical_id, |statistics| f(statistics)).is_some() {
-            return true;
-        }
-        match self.get_physical_table_stats(physical_id, table) {
-            Some(statistics) => {
-                f(&statistics);
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn get_physical_table_stats(
-        &self,
-        physical_id: i64,
-        table: &mut dyn FnMut() -> Option<Arc<tidb_stats::PseudoStatsTable>>,
-    ) -> Option<Arc<tidb_stats::Table>> {
-        // Go reads the cache first; the table info only shapes a miss.
-        if let Some(statistics) = self.table(physical_id) {
-            return Some(statistics);
-        }
-        let table = table()?;
-        self.0
-            .get_physical_table_stats(physical_id, table.partitioned, table.cacheable, || {
-                tidb_stats::pseudo_table(&table.info.read(), false, true)
-            })
-    }
-
-    fn cached_pseudo_table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
-        self.0.cached_pseudo_table(physical_id)
-    }
-}
-
-/// Go `statsHandle`'s column-stats usage reader over the domain's system
-/// sessions.
-pub struct ClusterColumnStatsUsageProvider {
-    /// Go `statsHandle.SPool()`'s owner.
-    pub domain: Weak<Domain>,
 }
 
 /// Go `storage.GetTableSizeStats` over the domain's system sessions.
@@ -288,286 +232,6 @@ impl TableStorageStatsProvider for ClusterTableStorageStatsProvider {
     }
 }
 
-/// What Go's `pdhelper` takes from the session of the statement.
-enum CountingSession {
-    /// A session of this domain.
-    Domain(Arc<std::sync::OnceLock<Weak<Domain>>>),
-    /// A cross keyspace session: the statement's own pool and schema.
-    CrossKs {
-        keyspace: String,
-        pool: Arc<crate::sys_session::DomainSysSessionPool>,
-        snapshot_info_schema: Option<tidb_infoschema::SessionExtendedInfoSchema>,
-    },
-}
-
-/// Go `pdhelper.GlobalPDHelper` for the store of one session: approximate
-/// table row counts from PD, cached.
-pub struct ClusterApproximateTableCountProvider {
-    /// The store's transactions, which reach PD.
-    pub transactions: Arc<dyn ClusterTransactions>,
-    session: CountingSession,
-}
-
-impl ClusterApproximateTableCountProvider {
-    pub(crate) fn new(
-        transactions: Arc<dyn ClusterTransactions>,
-        domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
-    ) -> Self {
-        Self { transactions, session: CountingSession::Domain(domain) }
-    }
-
-    /// The counts of a store that is not this node's own, for a statement
-    /// whose statistics handle has `pool`. A cross keyspace session loads
-    /// only system tables, so the statement's schema names the table.
-    #[must_use]
-    pub fn new_cross_ks(
-        transactions: Arc<dyn ClusterTransactions>,
-        keyspace: String,
-        pool: Arc<crate::sys_session::DomainSysSessionPool>,
-        snapshot_info_schema: Option<tidb_infoschema::SessionExtendedInfoSchema>,
-    ) -> Self {
-        Self { transactions, session: CountingSession::CrossKs { keyspace, pool, snapshot_info_schema } }
-    }
-
-    /// Go `getApproximateTableCountFromStorage`.
-    fn get_approximate_table_count_from_storage(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        tid: i64,
-        db_name: &str,
-        table_name: &str,
-        partition_name: &str,
-    ) -> (f64, bool) {
-        let Some((store, pd_cli)) = self
-            .transactions
-            .store()
-            .as_helper_storage()
-            .and_then(|store| Some((store, store.get_pd_http_client()?)))
-        else {
-            return (0.0, false);
-        };
-        let stats = tidb_pdhelper::load_record_region_stats(ctx, &pd_cli, store.get_codec(), tid);
-        match tidb_kv::driver::tikv_store::block_on_store_runtime(stats).and_then(|stats| stats) {
-            // If this table is not small, we directly use the count from PD,
-            // since for a small table, it's possible that it's data is in the
-            // same region with part of another large table. Thus, we use the
-            // number of the regions of the table's table KV to decide whether
-            // the table is small.
-            Ok(stats) if stats.count > 2 => (stats.storage_keys as f64, true),
-            // Otherwise, we use count(*) to calc it's size, since it's very
-            // small, the table data can be filled in no more than 2 regions.
-            Ok(_) => self.count_table_rows(ctx, db_name, table_name, partition_name),
-            Err(_) => (0.0, false),
-        }
-    }
-
-    /// Go `countTableRows`.
-    fn count_table_rows(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        db_name: &str,
-        table_name: &str,
-        partition_name: &str,
-    ) -> (f64, bool) {
-        use tidb_sqlescape::SqlArg;
-        let mut sql = "select count(*) from %n.%n".to_owned();
-        let mut arguments = vec![SqlArg::from(db_name), SqlArg::from(table_name)];
-        if !partition_name.is_empty() {
-            sql.push_str(" partition(%n)");
-            arguments.push(SqlArg::from(partition_name));
-        }
-        let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        let (pool, snapshot_info_schema) = match &self.session {
-            CountingSession::Domain(domain) => {
-                (domain.get().and_then(Weak::upgrade).map(|domain| domain.advanced_sys_session_pool()), None)
-            }
-            CountingSession::CrossKs { pool, snapshot_info_schema, .. } => {
-                (Some(Arc::clone(pool)), snapshot_info_schema.as_ref())
-            }
-        };
-        let Some(pool) = pool else { return (0.0, false) };
-        let mut rows = Vec::new();
-        let counted = tidb_stats_handle_util::call_with_sctx(
-            pool.as_ref(),
-            |internal_sctx| {
-                // Clear it at the end, because the pool lends the session to
-                // queries on system tables.
-                let _snapshot_info_schema = snapshot_info_schema
-                    .map(|schema| crate::sys_session::with_snapshot_info_schema(internal_sctx, schema));
-                rows = tidb_stats_handle_util::exec_rows_with_ctx(&ctx, internal_sctx, &sql, &arguments)?.0;
-                Ok(())
-            },
-            &[],
-        );
-        // The COUNT(*) would always return one row.
-        let Some(count) = counted.ok().and_then(|()| rows.first()?.first().map(tidb_datatype::Datum::get_int64)) else {
-            return (0.0, false);
-        };
-        tidb_failpoint::inject_call(
-            "github.com/pingcap/tidb/pkg/executor/internal/pdhelper/afterCountTableRows",
-            &mut (partition_name.to_owned(), count),
-        );
-        (count as f64, true)
-    }
-}
-
-impl tidb_pdhelper::ApproximateTableCountProvider
-    for ClusterApproximateTableCountProvider
-{
-    /// Go `PDHelper.GetApproximateTableCountFromStorage`.
-    fn approximate_table_count(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        physical_id: i64,
-        database: &str,
-        table: &str,
-        partition: &str,
-    ) -> (f64, bool) {
-        // Force the TiDB thinking that there's PD and the count of region is
-        // small.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
-            return self.count_table_rows(ctx, database, table, partition);
-        }
-        let domain;
-        let keyspace = match &self.session {
-            CountingSession::Domain(own) => {
-                domain = own.get().and_then(Weak::upgrade);
-                domain.as_ref().map_or("", |domain| domain.store_keyspace())
-            }
-            CountingSession::CrossKs { keyspace, .. } => keyspace,
-        };
-        tidb_pdhelper::GLOBAL_PD_HELPER.get_approximate_table_count_from_storage(
-            keyspace,
-            physical_id,
-            database,
-            table,
-            partition,
-            || self.get_approximate_table_count_from_storage(ctx, physical_id, database, table, partition),
-        )
-    }
-}
-
-/// Go `analyzeStatus`'s reader of the analyze jobs.
-pub struct ClusterAnalyzeStatusProvider {
-    /// The domain whose system sessions run Go's restricted query.
-    pub domain: Weak<Domain>,
-    /// The approximate row counts the reader reports progress against.
-    pub approximate_counts: Arc<ClusterApproximateTableCountProvider>,
-}
-
-impl tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider for ClusterAnalyzeStatusProvider {
-    fn load_analyze_status(&self) -> Result<Vec<tidb_stats::AnalyzeStatusJob>, String> {
-        // Go `dataForAnalyzeStatusHelper`'s restricted query; privilege
-        // filtering happens later in the session, so invisible rows still
-        // occupy the limit, as in Go.
-        const MAX_ANALYZE_JOBS: i64 = 30;
-        let session_pool = self.domain.upgrade().map(|domain| domain.advanced_sys_session_pool());
-        let mut rows = Vec::new();
-        crate::sys_session::StatsPool {
-            session_pool: session_pool.as_ref(),
-        }
-        .call_with_sctx(
-            &mut |sctx| {
-                rows = tidb_stats_handle_util::exec_rows(
-                    sctx,
-                    "SELECT table_schema, table_name, partition_name, job_info, processed_rows, CONVERT_TZ(start_time, @@TIME_ZONE, '+00:00'), CONVERT_TZ(end_time, @@TIME_ZONE, '+00:00'), state, fail_reason, instance, process_id FROM mysql.analyze_jobs ORDER BY update_time DESC LIMIT %?",
-                    &[tidb_sqlescape::SqlArg::Signed(MAX_ANALYZE_JOBS)],
-                )?
-                .0;
-                Ok(())
-            },
-            &[],
-        )
-        .map_err(|error| error.message)?;
-        Ok(rows
-            .iter()
-            .map(|row| {
-                let null = |index: usize| row.get(index).is_none_or(tidb_datatype::Datum::is_null);
-                let text = |index: usize| {
-                    row.get(index)
-                        .and_then(tidb_datatype::Datum::as_raw_bytes)
-                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-                        .unwrap_or_default()
-                };
-                let time = |index: usize| match row.get(index) {
-                    Some(tidb_datatype::Datum::Time(value)) => Some(*value),
-                    _ => None,
-                };
-                tidb_stats::AnalyzeStatusJob {
-                    table_schema: text(0),
-                    table_name: text(1),
-                    partition_name: text(2),
-                    job_info: text(3),
-                    processed_rows: row.get(4).map_or(0, tidb_datatype::Datum::get_int64),
-                    start_time: time(5),
-                    end_time: time(6),
-                    state: match row.get(7) {
-                        Some(tidb_datatype::Datum::Enum(value, _)) => value.name().to_utf8_lossy_go(),
-                        _ => String::new(),
-                    },
-                    fail_reason: (!null(8)).then(|| text(8)),
-                    instance: text(9),
-                    process_id: (!null(10))
-                        .then(|| row.get(10).map_or(0, tidb_datatype::Datum::get_int64) as u64),
-                }
-            })
-            .collect())
-    }
-
-    fn approximate_table_count(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        physical_id: i64,
-        database: &str,
-        table: &str,
-        partition: &str,
-    ) -> i64 {
-        tidb_pdhelper::ApproximateTableCountProvider::approximate_table_count(
-            self.approximate_counts.as_ref(),
-            ctx,
-            physical_id,
-            database,
-            table,
-            partition,
-        )
-        .0 as i64
-    }
-}
-
-impl tidb_stats_handle_usage_predicatecolumn::cluster_predicate_column::ColumnStatsUsageProvider for ClusterColumnStatsUsageProvider {
-    fn load_column_stats_usage(
-        &self,
-        location: &tidb_datatype::SessionTimeZone,
-    ) -> Result<
-        std::collections::HashMap<
-            tidb_model::TableItemID,
-            (Option<tidb_datatype::Time>, Option<tidb_datatype::Time>),
-        >,
-        String,
-    > {
-        // Go `statsUsageImpl.LoadColumnStatsUsage`.
-        let session_pool = self.domain.upgrade().map(|domain| domain.advanced_sys_session_pool());
-        let mut usage = std::collections::HashMap::new();
-        crate::sys_session::StatsPool {
-            session_pool: session_pool.as_ref(),
-        }
-        .call_with_sctx(
-            &mut |sctx| {
-                usage = tidb_stats_handle_usage_predicatecolumn::predicate_column::load_column_stats_usage(
-                    sctx, location,
-                )?;
-                Ok(())
-            },
-            &[],
-        )
-        .map_err(|error| error.message)?;
-        Ok(usage
-            .into_iter()
-            .map(|(item, times)| (item, (times.last_used_at, times.last_analyzed_at)))
-            .collect())
-    }
-}
-
 impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStatisticsItemLoader {
     fn load_items(
         &self,
@@ -618,11 +282,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
             }) {
                 continue;
             }
-            let current = self.stats.load();
-            let Some(current) = current
-                .get(&item.table_id)
-                .and_then(TableStatsState::loaded)
-            else {
+            let Some(current) = self.stats.get(item.table_id) else {
                 continue;
             };
             if item.is_index {
@@ -641,7 +301,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
                     // been analyzed.
                     if let Some(info) = table.find_column_by_id(item.id) {
                         let empty = tidb_stats::empty_column(item.table_id, table.pk_is_handle, info);
-                        self.stats.update_cached_item(item.table_id, LoadedItem::Column(empty), requested.full_load);
+                        update_cached_item(&self.stats, item.table_id, LoadedItem::Column(empty), requested.full_load);
                     }
                     continue;
                 }
@@ -673,7 +333,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
                 tidb_stats_handle_metrics::READ_STATS_HISTOGRAM
                     .observe(started.elapsed().as_millis() as f64);
                 if let Some(loaded) = LoadedItem::new(&loaded, item.table_id, &table) {
-                    self.stats.update_cached_item(item.table_id, loaded, requested.full_load);
+                    update_cached_item(&self.stats, item.table_id, loaded, requested.full_load);
                 }
             }
         }
@@ -781,10 +441,8 @@ pub struct Domain {
     /// The tables of the boot catalog no session can include, kept so the
     /// node reports them once at startup instead of per connection.
     boot_skipped: Vec<SkippedTable>,
-    /// This node's loaded tables' `mysql.stats_*`, republished whole by the
-    /// stats reload thread [`run_cluster_session_node`] owns. Plumbing only:
-    /// the estimator that will read this is a parallel unit.
-    pub stats: Arc<SharedStats>,
+    /// Go `Domain.statsHandle`.
+    stats_handle: Arc<tidb_stats_handle::Handle>,
     /// Go's per-`tidb-server` auto-increment allocators. Held HERE, above the
     /// per-session catalogs, because a reserved id range must outlive the
     /// `TableCommon` that was handing it out; see [`crate::cluster_auto_id_seam`].
@@ -802,8 +460,6 @@ pub struct Domain {
     /// every commit asks whether its schema version is still in force. `None`
     /// is a tier with no cluster schema to follow, which commits unchecked.
     pub schema_validator: Option<Arc<SchemaValidator>>,
-    /// One live planner view over the domain's canonical statistics.
-    pub statistics_view: Arc<tidb_stats_handle::StatisticsView>,
     /// Go Domain starts one statistics-load pool, shared by user and internal sessions.
     pub stats_load_workers: std::sync::OnceLock<Arc<tidb_stats_handle_syncload::sync_load::StatisticsLoadWorkers>>,
     /// The store's regions every session of this node reads (Go
@@ -814,8 +470,6 @@ pub struct Domain {
     pub take_snapshot: std::sync::OnceLock<std::sync::Arc<dyn Fn() -> Result<(), tidb_terror::MysqlError> + Send + Sync>>,
     /// Go `Domain.etcdClient`: the node's one etcd client, when it has PD.
     etcd_client: std::sync::OnceLock<Arc<tidb_pd_client::EtcdClient>>,
-    /// Go Domain/StatsHandle's one node-global usage implementation.
-    pub stats_usage: Arc<tidb_stats_handle_usage::StatsUsageHandle>,
     /// Go Domain's index-GC and positive-lease usage-dump workers.
     pub stats_usage_workers: std::sync::OnceLock<StatsUsageWorkers>,
     /// Go Domain's statistics owner, used by analyze-job history GC and
@@ -885,7 +539,6 @@ pub struct Domain {
     /// Whether [`Domain::close`] has run.
     closed: std::sync::atomic::AtomicBool,
     /// Go's process-global approximate table-count cache.
-    pub approximate_table_counts: Arc<ClusterApproximateTableCountProvider>,
     /// Go StatsHandle's one auto-analyze priority queue. The refresher creates
     /// it lazily because the source needs a weak reference to this factory.
     auto_analyze_priority_queue: Arc<
@@ -940,17 +593,14 @@ fn batch_fail_analyze_jobs(
     )?;
     tidb_stats_handle_logutil::stats_logger().info(
         message,
-        &[tidb_log::Field::new(
-            "jobIDs",
-            tidb_log::Value::Str(format!("{job_ids:?}")),
-        )],
+        &[tidb_log::Field::string("jobIDs", format!("{job_ids:?}"))],
     );
     Ok(())
 }
 
 /// Go `setStatsCacheCapacity`: the `tidb_stats_cache_mem_quota` setter reaches
 /// the domain's statistics cache.
-fn set_stats_cache_capacity(stats: &Arc<SharedStats>) {
+fn set_stats_cache_capacity(stats: &Arc<Cache>) {
     tidb_variable::domain_slots::set_stats_cache_capacity_func(Arc::new({
         let stats = Arc::downgrade(stats);
         move |capacity| {
@@ -1090,7 +740,8 @@ impl Domain {
         catalog: Arc<InfoCache>,
         privileges: PrivilegeRegistry,
         global_vars: GlobalSysvars,
-        stats: Arc<SharedStats>,
+        stats: Arc<Cache>,
+        stats_lease: Duration,
         auto_ids: Arc<dyn TableAutoIds>,
         sys_session_opener: SysSessionOpener,
     ) -> Self {
@@ -1099,10 +750,11 @@ impl Domain {
         tidb_variable::domain_slots::set_external_timestamp_funcs(Arc::new(ClusterExternalTimestamp(transactions.kv_storage())));
         set_stats_cache_capacity(&stats);
         let boot_skipped =
-            cluster_session_catalog(&catalog.get_latest(), &stats.load(), auto_ids.as_ref())
+            cluster_session_catalog(&catalog.get_latest(), auto_ids.as_ref())
                 .skipped;
         // Go's loader builds each version's `InfoSchema` before `InfoCache`
-        // holds it; the domain owns the auto-id allocators the build needs.
+        // holds it; the domain owns the auto-id allocators and sessions the
+        // build needs (Go `Loader.initFields`).
         let schema_builder_domain = Arc::new(std::sync::OnceLock::new());
         catalog.install_schema_builder(Box::new({
             let auto_ids = Arc::clone(&auto_ids);
@@ -1118,7 +770,7 @@ impl Domain {
                 let size = tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire);
                 data.table_cache.set_capacity(size);
                 if loaded.uses_infoschema_v2() && loaded.schema_ts() > 0 {
-                    let built = cluster_session_catalog_with_templates(loaded, None, auto_ids.as_ref(), previous, Some(cached_table_session.as_ref()));
+                    let built = cluster_session_catalog_with_templates(loaded, auto_ids.as_ref(), previous, Some(cached_table_session.as_ref()));
                     let mut schema = built.catalog;
                     schema.set_masking_policy_factory(Arc::clone(&masking_factory));
                     schema.set_skipped_tables(built.skipped);
@@ -1128,7 +780,6 @@ impl Domain {
                 }
                 let built = cluster_session_catalog_with_templates(
                     loaded,
-                    None,
                     auto_ids.as_ref(),
                     previous,
                     Some(cached_table_session.as_ref()),
@@ -1156,16 +807,16 @@ impl Domain {
                 Ok(())
             }
         }));
-        let stats_usage = Arc::new(tidb_stats_handle_usage::StatsUsageHandle::new());
-        stats_usage.start_worker();
+        let stats_handle = Arc::new(tidb_stats_handle::Handle::new(
+            stats_lease,
+            Arc::new(crate::sys_session::DomainStatsPool(Arc::clone(&schema_builder_domain))),
+            stats,
+        ));
+        stats_handle.start_worker();
         let data_lock_waits = Arc::new(ClusterDataLockWaits {
             store: transactions.kv_storage(),
         });
         let (expensive_query_exit, expensive_query_exited) = tidb_goruntime::chan::unbounded();
-        let approximate_table_counts = Arc::new(ClusterApproximateTableCountProvider::new(
-            Arc::clone(&transactions),
-            Arc::clone(&schema_builder_domain),
-        ));
         Self {
             store_keyspace: std::sync::OnceLock::new(),
             cross_ks_runtimes: std::sync::OnceLock::new(),
@@ -1195,10 +846,7 @@ impl Domain {
             session_services: std::sync::OnceLock::new(),
             global_vars,
             boot_skipped,
-            statistics_view: Arc::new(tidb_stats_handle::StatisticsView::new(Arc::new(
-                ClusterStatisticsSource(Arc::clone(&stats)),
-            ))),
-            stats,
+            stats_handle,
             spill_storage: None,
             mem_arbitrator: None,
             schema_pins: Arc::new(tidb_ddl::schema_sync::SchemaPinRegistry::default()),
@@ -1207,7 +855,6 @@ impl Domain {
             region_store: None,
             take_snapshot: std::sync::OnceLock::new(),
             etcd_client: std::sync::OnceLock::new(),
-            stats_usage,
             stats_usage_workers: std::sync::OnceLock::new(),
             stats_owner: None,
             advanced_sys_session_pool: std::sync::OnceLock::new(),
@@ -1238,7 +885,6 @@ impl Domain {
             )),
             expensive_query_exit: Mutex::new(Some(expensive_query_exit)),
             closed: std::sync::atomic::AtomicBool::new(false),
-            approximate_table_counts,
             auto_analyze_priority_queue: Arc::new(std::sync::OnceLock::new()),
             auto_analyze_refresher: std::sync::OnceLock::new(),
         }
@@ -1297,7 +943,7 @@ impl Domain {
 
     /// Go `statsHandle.Get`: the cached statistics of a physical table.
     fn stats_cache_get(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
-        self.stats.load().get(&physical_id).and_then(TableStatsState::loaded).cloned()
+        self.stats_handle.cache().get(physical_id)
     }
 
     /// Go `statsHandle.GetNonPseudoPhysicalTableStats`.
@@ -1622,40 +1268,36 @@ impl Domain {
         .map_err(|error| error.to_string())
     }
 
-    /// Go `Domain.autoAnalyzeWorker`'s window check at `now`: whether auto
-    /// analyze may run.
+    /// Go `Domain.CheckAutoAnalyzeWindows` at `now`: outside the window, kills
+    /// the running auto analyzes.
     pub fn check_auto_analyze_windows_at(&self, now: chrono::DateTime<Utc>) {
-        let Ok(parameters) = self.auto_analyze_refresh_parameters() else {
-            return;
+        let window = self.stats_session_pool().and_then(|pool| {
+            pool.with_session(|se| {
+                se.with_session_context(|sctx| Ok(tidb_stats_handle_autoanalyze::check_auto_analyze_window(sctx, now)))
+            })
+            .map_err(|error| error.to_string())
+        });
+        let (start, end) = match window {
+            Ok((_, _, true)) => return,
+            Ok((start, end, false)) => (start, end),
+            Err(error) => {
+                tidb_logutil::bg_logger().warn("get system session failed", &[tidb_logutil::zap_error(error)]);
+                return;
+            }
         };
-        let Ok((start, end)) = tidb_stats_handle_autoanalyze_exec::parse_auto_analysis_window(
-            &parameters.start_time,
-            &parameters.end_time,
-        ) else {
-            return;
-        };
-        let window =
-            tidb_stats_handle_autoanalyze_priorityqueue::AutoAnalysisTimeWindow::new(start, end);
-        if window.is_within_time_window(now) {
-            return;
-        }
         for process_id in tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.all() {
-            // Go `Domain.CheckAutoAnalyzeWindows`.
             tidb_stats_handle_logutil::stats_logger().warn(
                 "Kill auto analyze process because it exceeded the window",
                 &[
-                    tidb_log::Field::new("processID", tidb_log::Value::U64(process_id)),
-                    tidb_log::Field::new(
+                    tidb_log::Field::uint("processID", process_id),
+                    tidb_log::Field::string(
                         "now",
-                        tidb_log::Value::Str(tidb_log::format_time(
+                        tidb_log::format_time(
                             &now.with_timezone(&chrono::Local).fixed_offset(),
-                        )),
+                        ),
                     ),
-                    tidb_log::Field::new(
-                        "start",
-                        tidb_log::Value::Str(parameters.start_time.clone()),
-                    ),
-                    tidb_log::Field::new("end", tidb_log::Value::Str(parameters.end_time.clone())),
+                    tidb_log::Field::string("start", start.clone()),
+                    tidb_log::Field::string("end", end.clone()),
                 ],
             );
             self.processes.kill(process_id, true);
@@ -1789,282 +1431,45 @@ impl Domain {
         }
         // A tick during the shutdown must not start another analyze, which
         // would hold up the exit (Go issue 41318).
-        if self.auto_analyze_stopped() {
-            return;
+        if !self.auto_analyze_stopped() {
+            self.handle_auto_analyze(stats_lease);
         }
+    }
+
+    /// Go `HandleAutoAnalyze`: whether an analyze was started.
+    pub fn handle_auto_analyze(self: &Arc<Self>, stats_lease: Duration) -> bool {
         let Ok(parameters) = self.auto_analyze_refresh_parameters() else {
-            return;
+            return false;
         };
         let refresher = self.auto_analyze_refresher(stats_lease);
         // Go `handleAutoAnalyze` recovers, so its loop goes on.
-        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            refresher
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .analyze_highest_priority_tables(&parameters)
-        })) {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut refresher = refresher.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // During the test, we need to fetch all DML changes before analyzing the highest priority tables.
+            if tidb_intest::in_test() {
+                refresher.process_dml_changes_for_test();
+                refresher.requeue_must_retry_jobs_for_test();
+            }
+            let analyzed = refresher.analyze_highest_priority_tables(&parameters);
+            // During the test, we need to wait for the auto analyze job to be finished.
+            if tidb_intest::in_test() {
+                refresher.wait_auto_analyze_finished_for_test();
+            }
+            analyzed
+        }))
+        .unwrap_or_else(|panic| {
             tidb_stats_handle_logutil::stats_logger().error(
                 "HandleAutoAnalyze panicked",
                 &[tidb_logutil::panic_field("recover", &*panic), tidb_logutil::zap_stack()],
             );
-        }
-    }
-
-    /// Go `statsUsageImpl.DumpColStatsUsageToKV`: each batch of Go
-    /// `DumpColStatsUsageEntries` one statement on a statistics session.
-    pub fn dump_col_stats_usage_to_kv(&self) -> Result<(), String> {
-        dump_with_recover("DumpColStatsUsageToKV", |seconds| tidb_stats_handle_metrics::STATS_USAGE_UPDATE_HISTOGRAM.observe(seconds), || {
-            self.dump_col_stats_usage()
+            false
         })
     }
 
-    fn dump_col_stats_usage(&self) -> Result<(), String> {
-        let pool = self.stats_session_pool()?;
-        let mut pending = self
-            .stats_usage
-            .session_stats_list()
-            .begin_column_stats_usage_dump();
-        let mut entries = pending.entries();
-        // Go sorts the entries to keep one order and fewer deadlocks.
-        entries.sort_by_key(|(item, _)| (item.table_id, item.id));
-        persist_column_stats_usage_batches(&mut pending, &entries, |batch| {
-            tidb_stats_handle_util::call_with_sctx(
-                pool.as_ref(),
-                |sctx| tidb_stats_handle_usage::session_stats_collect::dump_col_stats_usage_batch(sctx, batch),
-                &[],
-            )
-            .map_err(|error| error.to_string())
-        })
-    }
-
-    /// Go `Handle.SetLease` as seen by the usage tracker: `handle.NewHandle`
-    /// hands the tracker the handle's lease, which bounds how slow a delta
-    /// dump can commit before the stats cache of other nodes misses it.
-    pub fn set_stats_lease(&self, lease: Duration) {
-        tidb_stats_handle_util::LeaseGetter::set_lease(
-            self.stats_usage.lease(),
-            i64::try_from(lease.as_nanos()).unwrap_or(i64::MAX),
-        );
-    }
-
-    /// Go `Handle.Lease`.
+    /// Go `Domain.StatsHandle`.
     #[must_use]
-    pub fn stats_lease(&self) -> Duration {
-        Duration::from_nanos(tidb_stats_handle_util::LeaseGetter::lease(self.stats_usage.lease()).max(0) as u64)
-    }
-
-    /// Go `statsUsageImpl.DumpStatsDeltaToKV`.
-    pub fn dump_stats_delta_to_kv(&self, force_dump: bool, target_table_ids: &[i64]) -> Result<(), String> {
-        let pool = self.stats_session_pool().ok();
-        Self::dump_stats_delta_to_kv_parts(
-            self.stats_usage.as_ref(),
-            self.catalog.as_ref(),
-            self.stats.as_ref(),
-            &crate::sys_session::StatsPool {
-                session_pool: pool.as_ref(),
-            },
-            force_dump,
-            target_table_ids,
-        )
-    }
-
-    /// Go `statsUsageImpl.DumpStatsDeltaToKV` over the handle's parts.
-    pub fn dump_stats_delta_to_kv_parts(
-        stats_usage: &tidb_stats_handle_usage::StatsUsageHandle,
-        catalog_store: &InfoCache,
-        stats_store: &SharedStats,
-        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-        force_dump: bool,
-        target_table_ids: &[i64],
-    ) -> Result<(), String> {
-        dump_with_recover("DumpStatsDeltaToKV", |seconds| tidb_stats_handle_metrics::STATS_DELTA_UPDATE_HISTOGRAM.observe(seconds), || {
-            Self::dump_stats_deltas(stats_usage, catalog_store, stats_store, stats_pool, force_dump, target_table_ids)
-        })
-    }
-
-    fn dump_stats_deltas(
-        stats_usage: &tidb_stats_handle_usage::StatsUsageHandle,
-        catalog_store: &InfoCache,
-        stats_store: &SharedStats,
-        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-        force_dump: bool,
-        target_table_ids: &[i64],
-    ) -> Result<(), String> {
-        let start = Instant::now();
-        let mut pending = stats_usage.session_stats_list().begin_table_delta_dump();
-        warn_if_dump_step_is_slow("Sweeping session list is too slow", pending.table_count(), start.elapsed());
-        let table_ids = pending.collect_pending_stats_delta_table_ids(target_table_ids);
-        for batch in table_ids.chunks(tidb_stats_handle_usage::DUMP_DELTA_BATCH_SIZE) {
-            let batch_time = SystemTime::now();
-            let batch_start = Instant::now();
-            let catalog = catalog_store.get_latest();
-            let stats = stats_store.load();
-            let mut original_updates = Vec::new();
-            let mut parents = std::collections::HashMap::new();
-            for &table_id in batch {
-                pending.initialize_time(table_id, batch_time);
-                let Some((database, parent_id)) = stats_delta_table(&catalog, table_id) else {
-                    continue;
-                };
-                if matches!(
-                    database.as_str(),
-                    "information_schema"
-                        | "performance_schema"
-                        | "metrics_schema"
-                        | "mysql"
-                        | "sys"
-                        | "workload_schema"
-                ) {
-                    continue;
-                }
-                let Some(delta) = pending.get(table_id) else {
-                    continue;
-                };
-                let realtime_count = stats
-                    .get(&table_id)
-                    .and_then(TableStatsState::loaded)
-                    .map(|table| table.hist_coll.realtime_count);
-                if !tidb_stats_handle_usage::need_dump_stats_delta(
-                    force_dump,
-                    delta,
-                    batch_time,
-                    realtime_count,
-                ) {
-                    continue;
-                }
-                if let Some(parent_id) = parent_id {
-                    parents.insert(table_id, parent_id);
-                }
-                original_updates.push(tidb_stats_handle_usage::DeltaUpdate {
-                    table_id,
-                    delta,
-                    is_locked: false,
-                });
-            }
-            warn_if_dump_step_is_slow(
-                "Collecting batch updates is too slow",
-                original_updates.len(),
-                batch_start.elapsed(),
-            );
-            if original_updates.is_empty() {
-                continue;
-            }
-            // Go: the whole batch in one wrapped transaction.
-            let mut stats_version = 0;
-            let mut updates = Vec::new();
-            stats_pool
-                .call_with_sctx(
-                    &mut |sctx| {
-                        tidb_failpoint::inject_call(
-                            "github.com/pingcap/tidb/pkg/statistics/handle/usage/beforeDumpStatsDeltaToKV",
-                            &mut (),
-                        );
-                        stats_version = tidb_stats_handle_util::get_start_ts(sctx)?;
-                        // Go `statsHandle.GetLockedTables`, on a session of its own.
-                        let mut locked = Default::default();
-                        stats_pool
-                            .call_with_sctx(
-                                &mut |sctx| {
-                                    locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
-                                    Ok(())
-                                },
-                                &[],
-                            )
-                            .map_err(|error| crate::sys_session::stats_session_error(error.message))?;
-                        let locked: std::collections::HashSet<i64> = std::mem::take(&mut locked).into_iter().collect();
-                        updates = tidb_stats_handle_usage::prepare_delta_updates(
-                            original_updates.clone(),
-                            |table_id| parents.get(&table_id).copied(),
-                            &locked,
-                        );
-                        // Dumps of the same tables wait for each other here, with no row locked.
-                        tidb_stats_handle_storage::update::lock_stats_meta_buckets(sctx, updates.iter().map(|update| update.table_id))?;
-                        tidb_stats_handle_storage::update::update_stats_meta(sctx, stats_version, &updates)
-                    },
-                    &[tidb_stats_handle_util::FLAG_WRAP_TXN],
-                )
-                .map_err(|error| error.message)?;
-            for update in original_updates {
-                pending.mark_persisted(update.table_id);
-            }
-            warn_if_dump_step_is_slow("Dumping batch updates is too slow", updates.len(), batch_start.elapsed());
-            let unlocked_table_ids: Vec<i64> = updates
-                .iter()
-                .filter(|update| !update.is_locked)
-                .map(|update| update.table_id)
-                .collect();
-            // The batch wrote its start_ts as the version. If it committed too
-            // late, the stats cache on other TiDB nodes may have moved past
-            // that version, so write a newer one, as handleSlowStatsSaving does.
-            let batch_dur = batch_start.elapsed();
-            let lease = Duration::from_nanos(
-                u64::try_from(tidb_stats_handle_util::LeaseGetter::lease(stats_usage.lease())).unwrap_or(0),
-            );
-            if !unlocked_table_ids.is_empty()
-                && tidb_stats_handle_storage::stats_read_writer::is_stats_meta_write_too_slow(lease, batch_dur)
-            {
-                let update_start = Instant::now();
-                let result = Self::update_stats_meta_ver_for_slow_dump(stats_pool, &unlocked_table_ids);
-                let update_dur = update_start.elapsed();
-                let nanos = |duration: Duration| {
-                    tidb_log::Value::Duration(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
-                };
-                let fields = [
-                    tidb_log::Field::new(
-                        "tableCount",
-                        tidb_log::Value::I64(i64::try_from(unlocked_table_ids.len()).unwrap_or(i64::MAX)),
-                    ),
-                    tidb_log::Field::new("dumpDuration", nanos(batch_dur)),
-                    tidb_log::Field::new("updateVersionDuration", nanos(update_dur)),
-                ];
-                match result {
-                    Err(error) => tidb_stats_handle_logutil::stats_logger().warn(
-                        "Failed to update stats meta version for slow stats delta dump, \
-                         the stats cache on other TiDB nodes may miss the delta",
-                        &[fields.as_slice(), &[tidb_logutil::zap_error(error)]].concat(),
-                    ),
-                    Ok(stats_version) => tidb_stats_handle_logutil::stats_sample_logger().info(
-                        "Updated stats meta version for slow stats delta dump",
-                        &[
-                            fields.as_slice(),
-                            &[tidb_log::Field::new("statsVersion", tidb_log::Value::U64(stats_version))],
-                        ]
-                        .concat(),
-                    ),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Go `Tracker.updateStatsMetaVerForSlowDump`: the dumped tables'
-    /// version moves to a newer TS.
-    fn update_stats_meta_ver_for_slow_dump(
-        stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-        table_ids: &[i64],
-    ) -> Result<u64, String> {
-        let mut stats_version = 0;
-        stats_pool
-            .call_with_sctx(
-                &mut |sctx| {
-                    // It locks the same rows as a dump, so it takes the buckets first too.
-                    tidb_stats_handle_storage::update::lock_stats_meta_buckets(sctx, table_ids.iter().copied())?;
-                    stats_version = tidb_stats_handle_storage::update::update_stats_meta_ver(sctx, table_ids)?;
-                    Ok(())
-                },
-                &[tidb_stats_handle_util::FLAG_WRAP_TXN],
-            )
-            .map_err(|error| error.message)?;
-        Ok(stats_version)
-    }
-
-    fn gc_index_usage(&self) -> Result<(), String> {
-        let catalog = self.catalog.get_latest();
-        self.stats_usage.gc_index_usage(|table_id| {
-            catalog.table_info_by_id(table_id)
-                .map(|table| Arc::new(table.read().clone()))
-        });
-        Ok(())
+    pub fn stats_handle(&self) -> &Arc<tidb_stats_handle::Handle> {
+        &self.stats_handle
     }
 
     /// Installs Go `executor.TakeSnapshot`, once.
@@ -2137,13 +1542,6 @@ impl Domain {
     ) -> Self {
         self.mem_arbitrator = Some(arbitrator);
         self
-    }
-
-    /// This node's loaded tables' statistics. The consuming estimator is a
-    /// parallel unit; this is the supply line it will read from.
-    #[must_use]
-    pub fn stats(&self) -> &Arc<SharedStats> {
-        &self.stats
     }
 
     /// Gives this node's sessions the store's TiFlash MPP client (Go
@@ -2672,11 +2070,7 @@ impl Domain {
             "stats-delta-flush",
             move || {
                 tidb_logutil::bg_logger().info("deltaUpdateTicker is going to exit, start to flush stats", &[]);
-                // Go `Handle.FlushStats`.
-                if let Err(error) = domain.dump_stats_delta_to_kv(true, &[]) {
-                    tidb_stats_handle_logutil::stats_logger()
-                        .warn("dump stats delta fail", &[tidb_logutil::zap_error(error)]);
-                }
+                domain.stats_handle.flush_stats();
             },
             "deltaUpdateTicker exit preprocessing finished",
             "deltaUpdateTicker exit preprocessing timeout, force exiting",
@@ -2752,24 +2146,11 @@ impl ClusterStatsReadWriter {
         let pool = crate::sys_session::StatsPool {
             session_pool: session_pool.as_ref(),
         };
-        let cached = domain.as_ref().and_then(|domain| domain.stats.get(physical_id));
-        let mut tbl = None;
-        pool.call_with_sctx(
-            &mut |sctx| {
-                // `loadAll` reads every item, so the lease decides nothing.
-                tbl = tidb_stats_handle_storage::read::table_stats_from_storage(
-                    sctx,
-                    snapshot,
-                    table,
-                    physical_id,
-                    true,
-                    Duration::ZERO,
-                    cached.as_deref(),
-                )?;
-                Ok(())
-            },
-            &[tidb_stats_handle_util::FLAG_WRAP_TXN],
-        )
+        // `load_all` reads every item, so the lease decides nothing.
+        let tbl = match &domain {
+            Some(domain) => domain.stats_handle.cache().table_stats_from_storage(&pool, Duration::ZERO, table, physical_id, true, snapshot),
+            None => return Err("the node's domain is closed".to_owned()),
+        }
         .map_err(|error| error.message)?;
         let Some(mut tbl) = tbl else {
             return Ok(None);
@@ -2869,7 +2250,7 @@ pub(crate) struct UsageWorker {
     started: Option<&'static str>,
     exited: Option<&'static str>,
     failed: fn(&[tidb_log::Field]),
-    action: fn(&Domain) -> Result<(), String>,
+    action: fn(&tidb_stats_handle_usage::Tracker) -> Result<(), tidb_terror::MysqlError>,
 }
 
 /// Go `Domain.indexUsageWorker`.
@@ -2879,7 +2260,7 @@ const INDEX_USAGE_WORKER: UsageWorker = UsageWorker {
     started: None,
     exited: Some("indexUsageWorker exited."),
     failed: |error| tidb_stats_handle_logutil::stats_logger().error("gc index usage failed", error),
-    action: Domain::gc_index_usage,
+    action: tidb_stats_handle_usage::Tracker::gc_index_usage,
 };
 
 /// Go `Domain.dumpColStatsUsageWorker`.
@@ -2889,7 +2270,7 @@ const DUMP_COL_STATS_USAGE_WORKER: UsageWorker = UsageWorker {
     started: Some("dumpColStatsUsageWorker started."),
     exited: Some("dumpColStatsUsageWorker exited."),
     failed: |error| tidb_logutil::bg_logger().warn("dump column stats usage failed", error),
-    action: Domain::dump_col_stats_usage_to_kv,
+    action: tidb_stats_handle_usage::Tracker::dump_col_stats_usage_to_kv,
 };
 
 /// Go `Domain.deltaUpdateTickerWorker`.
@@ -2899,7 +2280,7 @@ const DELTA_UPDATE_TICKER_WORKER: UsageWorker = UsageWorker {
     started: Some("deltaUpdateTickerWorker started."),
     exited: None,
     failed: |error| tidb_logutil::bg_logger().warn("dump stats delta failed", error),
-    action: |factory| factory.dump_stats_delta_to_kv(false, &[]),
+    action: |tracker| tracker.dump_stats_delta_to_kv(false, &[]),
 };
 
 pub(crate) fn spawn_usage_worker(
@@ -2918,7 +2299,7 @@ pub(crate) fn spawn_usage_worker(
                 let Some(factory) = factory.upgrade() else {
                     break;
                 };
-                if let Err(error) = (worker.action)(&factory) {
+                if let Err(error) = (worker.action)(factory.stats_handle.usage()) {
                     (worker.failed)(&[tidb_logutil::zap_error(error)]);
                 }
             }
@@ -2927,55 +2308,6 @@ pub(crate) fn spawn_usage_worker(
             }
         }))
         .expect("spawning statistics usage worker")
-}
-
-/// Runs a statistics dump under Go's `defer util.Recover(metrics.LabelStats,
-/// name, nil, false)`, after which a panicked dump answers no error, and
-/// observes how long it took.
-fn dump_with_recover(
-    name: &str,
-    observe: impl FnOnce(f64),
-    dump: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    let start = Instant::now();
-    let mut result = Ok(());
-    tidb_util::misc::with_recover("stats", name, || result = dump());
-    observe(start.elapsed().as_secs_f64());
-    result
-}
-
-/// Go `tooSlowThreshold` of a statistics delta dump.
-const TOO_SLOW_THRESHOLD: Duration = Duration::from_secs(20);
-
-fn warn_if_dump_step_is_slow(message: &str, table_count: usize, duration: Duration) {
-    if duration > TOO_SLOW_THRESHOLD {
-        tidb_stats_handle_logutil::stats_sample_logger().warn(
-            message,
-            &[
-                tidb_log::Field::new("tableCount", tidb_log::Value::I64(i64::try_from(table_count).unwrap_or(i64::MAX))),
-                tidb_log::Field::duration("duration", duration),
-            ],
-        );
-    }
-}
-
-/// Persists `entries` in `BATCH_INSERT_SIZE` batches, then marks them persisted.
-pub fn persist_column_stats_usage_batches(
-    pending: &mut tidb_stats_handle_usage::ColumnStatsUsageDump<'_>,
-    entries: &[(tidb_model::TableItemID, SystemTime)],
-    mut persist: impl FnMut(&[(tidb_model::TableItemID, SystemTime)]) -> Result<(), String>,
-) -> Result<(), String> {
-    for batch in entries.chunks(tidb_stats_handle_usage::BATCH_INSERT_SIZE) {
-        persist(batch)?;
-    }
-    pending.mark_persisted(entries.iter().map(|(item, _)| *item));
-    Ok(())
-}
-
-pub(crate) fn stats_delta_table(catalog: &SessionExtendedInfoSchema, physical_id: i64) -> Option<(String, Option<i64>)> {
-    let table = catalog.physical_table_info_by_id(physical_id)?;
-    let table = table.read();
-    Some((catalog.schema_name_by_table_id(table.id)?.to_lowercase(), (table.id != physical_id).then_some(table.id)))
 }
 
 /// Go `TiDBDriver.OpenCtx`'s store-side steps: the session a server
@@ -3050,7 +2382,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
 {
     fn get_next_check_version_with_offset(&self) -> u64 {
         self.factory().map_or(0, |factory| {
-            factory.stats.get_next_check_version_with_offset(self.stats_lease)
+            factory.stats_handle.cache().get_next_check_version_with_offset(self.stats_lease)
         })
     }
 
@@ -3139,10 +2471,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
     fn stats_cache_values(&self) -> Vec<Arc<tidb_stats::Table>> {
         self.factory().map_or_else(
             |_| Vec::new(),
-            |factory| {
-                let statistics = factory.stats.load();
-                statistics.values().filter_map(TableStatsState::loaded).cloned().collect()
-            },
+            |factory| factory.stats_handle.cache().loaded_tables().values().cloned().collect(),
         )
     }
 

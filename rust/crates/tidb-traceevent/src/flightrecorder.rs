@@ -595,11 +595,8 @@ fn new_http_flight_recorder(
     logutil::bg_logger().info(
         "start http flight recorder",
         &[
-            Field::new("category", Value::Str(categories.name())),
-            Field::new(
-                "mapping",
-                Value::Str(format!("{:?}", recorder.compiled.name_mapping)),
-            ),
+            Field::string("category", categories.name()),
+            Field::string("mapping", format!("{:?}", recorder.compiled.name_mapping)),
             Field::new(
                 "truthTable",
                 Value::Array(

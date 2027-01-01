@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_redact::{key, key_owned};
 
 use super::client::{ScanRegions, SplitClient};
@@ -102,10 +102,7 @@ impl<C: SplitClient> RegionSplitter<C> {
         }
         tidb_log::info(
             "execute split sorted keys",
-            &[Field::new(
-                "keys count",
-                Value::I64(sorted_split_keys.len() as i64),
-            )],
+            &[Field::int("keys count", sorted_split_keys.len())],
         );
         self.execute_split_by_ranges(ctx, sorted_split_keys)
     }
@@ -126,18 +123,12 @@ impl<C: SplitClient> RegionSplitter<C> {
         }
         tidb_log::info(
             "finish spliting regions roughly",
-            &[Field::new(
-                "take",
-                Value::Duration(start.elapsed().as_nanos() as i64),
-            )],
+            &[Field::duration("take", start.elapsed())],
         );
         self.execute_split_by_keys(ctx, sorted_keys, !self.coarse_scatter)?;
         tidb_log::info(
             "finish spliting and scattering regions",
-            &[Field::new(
-                "take",
-                Value::Duration(start.elapsed().as_nanos() as i64),
-            )],
+            &[Field::duration("take", start.elapsed())],
         );
         Ok(())
     }
@@ -158,17 +149,14 @@ impl<C: SplitClient> RegionSplitter<C> {
         if scatter_regions.is_empty() {
             tidb_log::info(
                 "finish splitting regions.",
-                &[Field::new(
-                    "take",
-                    Value::Duration(start.elapsed().as_nanos() as i64),
-                )],
+                &[Field::duration("take", start.elapsed())],
             );
         } else {
             tidb_log::info(
                 "finish splitting and scattering regions. and starts to wait",
                 &[
-                    Field::new("regions", Value::I64(scatter_regions.len() as i64)),
-                    Field::new("take", Value::Duration(start.elapsed().as_nanos() as i64)),
+                    Field::int("regions", scatter_regions.len()),
+                    Field::duration("take", start.elapsed()),
                 ],
             );
             self.wait_regions_scattered(ctx, &scatter_regions, SCATTER_WAIT_UPPER_INTERVAL);
@@ -180,17 +168,14 @@ impl<C: SplitClient> RegionSplitter<C> {
     fn wait_regions_scattered(&self, ctx: &Context, regions: &[RegionInfo], timeout: Duration) {
         tidb_log::info(
             "start to wait for scattering regions",
-            &[Field::new("regions", Value::I64(regions.len() as i64))],
+            &[Field::int("regions", regions.len())],
         );
         let start = Instant::now();
         let left = self.wait_for_scatter_regions_timeout(ctx, regions, timeout);
         let fields = |extra: Vec<Field>| {
             let mut f = extra;
-            f.push(Field::new("regions", Value::I64(regions.len() as i64)));
-            f.push(Field::new(
-                "take",
-                Value::Duration(start.elapsed().as_nanos() as i64),
-            ));
+            f.push(Field::int("regions", regions.len()));
+            f.push(Field::duration("take", start.elapsed()));
             f
         };
         if left == 0 {
@@ -198,10 +183,7 @@ impl<C: SplitClient> RegionSplitter<C> {
         } else {
             tidb_log::warn(
                 "waiting for scattering regions timeout",
-                &fields(vec![Field::new(
-                    "not scattered Count",
-                    Value::I64(left as i64),
-                )]),
+                &fields(vec![Field::int("not scattered Count", left as i64)]),
             );
         }
     }
@@ -336,8 +318,8 @@ fn scan_regions_limit_with_retry(
                     tidb_log::warn(
                         "failed to scan region, retrying",
                         &[
-                            Field::new("error", Value::Str(err.to_string())),
-                            Field::new("regionLength", Value::I64(batch.len() as i64)),
+                            Field::string("error", err.to_string()),
+                            Field::int("regionLength", batch.len()),
                         ],
                     );
                 })
@@ -412,8 +394,8 @@ pub fn paginate_scan_region(
                 tidb_log::warn(
                     "failed to scan region, retrying",
                     &[
-                        Field::new("error", Value::Str(err.to_string())),
-                        Field::new("regionLength", Value::I64(last_regions.len() as i64)),
+                        Field::string("error", err.to_string()),
+                        Field::int("regionLength", last_regions.len()),
                     ],
                 );
             });
@@ -572,15 +554,15 @@ pub fn get_split_keys_of_regions(
             tidb_log::error(
                 "in getSplitKeysOfRegions, regions don't cover all keys",
                 &[
-                    Field::new("firstKey", Value::Str(key_owned(&sorted_keys[0]))),
-                    Field::new("lastKey", Value::Str(key_owned(last_key))),
-                    Field::new(
+                    Field::string("firstKey", key_owned(&sorted_keys[0])),
+                    Field::string("lastKey", key_owned(last_key)),
+                    Field::string(
                         "firstRegionStartKey",
-                        Value::Str(key_owned(sorted_regions
+                        key_owned(sorted_regions
                             .first()
-                            .map_or(&[][..], |r| r.region.start_key.as_slice()))),
+                            .map_or(&[][..], |r| r.region.start_key.as_slice())),
                     ),
-                    Field::new("lastRegionEndKey", Value::Str(key_owned(&end))),
+                    Field::string("lastRegionEndKey", key_owned(&end)),
                 ],
             );
         }

@@ -275,12 +275,9 @@ check "the two nodes' estimates agree within 5%" \
 # ------------------------------------ check 3: the Rust loader round-trips
 echo
 echo "=== CHECK 3: the Rust node reads its own statistics back ==="
-reloaded=$(grep -F '"event":"stats_reloaded_after_analyze"' "${RUST_LOG_FILE}" | tail -1)
-check "the node republished its own statistics after the commit" \
-  test -n "${reloaded}"
-echo "  ${reloaded:-<none>}"
-loaded_tables=$(printf '%s\n' "${reloaded}" | sed -n 's/.*"loaded":\([0-9]*\).*/\1/p')
-check "the reload found at least one table with real statistics (${loaded_tables:-0})" \
+# SHOW STATS_META lists the tables of the node's statistics cache.
+loaded_tables=$(rust_sql -Nse "SHOW STATS_META WHERE db_name='statdiff' AND table_name='rust_side'" | wc -l | tr -d ' ')
+check "the node loaded its own statistics after the commit (${loaded_tables:-0})" \
   test "${loaded_tables:-0}" -ge 1
 
 # The Rust node reading its own `mysql.stats_*` back through the same loader

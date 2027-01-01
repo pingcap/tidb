@@ -24,7 +24,7 @@ use tidb_goruntime::chan::Sender;
 use tidb_goruntime::select;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup::{self, BackupRequest, BackupResponse};
 use tonic::transport::Channel;
 
@@ -115,17 +115,17 @@ impl BackupSender for MainBackupSender {
                     tidb_log::info(
                         "store backup cancelled",
                         &[
-                            Field::new("round", Value::U64(round)),
-                            Field::new("storeID", Value::U64(store_id)),
+                            Field::uint("round", round),
+                            Field::uint("storeID", store_id),
                         ],
                     );
                 } else {
                     tidb_log::error(
                         "store backup failed",
                         &[
-                            Field::new("round", Value::U64(round)),
-                            Field::new("storeID", Value::U64(store_id)),
-                            Field::new("error", Value::Str(err.to_string())),
+                            Field::uint("round", round),
+                            Field::uint("storeID", store_id),
+                            Field::string("error", err.to_string()),
                         ],
                     );
                     select! {
@@ -136,7 +136,7 @@ impl BackupSender for MainBackupSender {
             }
             tidb_log::debug(
                 "store backup goroutine exits",
-                &[Field::new("store", Value::U64(store_id))],
+                &[Field::uint("store", store_id)],
             );
             drop(resp_tx);
         });
@@ -185,7 +185,7 @@ fn start_timeout_recv(ctx: &Context, timeout: Duration, store_id: u64) -> (Conte
             default(timeout) => {
                 tidb_log::warn(
                     "wait backup response timeout, cancel the backup",
-                    &[Field::new("timeout", Value::Duration(timeout.as_nanos() as i64)), Field::new("storeID", Value::U64(store_id))],
+                    &[Field::duration("timeout", timeout), Field::uint("storeID", store_id)],
                 );
                 cancel_w.cancel(Some(errors::errorf("receive a backup response timeout")));
             }
@@ -295,10 +295,7 @@ fn do_send_backup(
             Ok(Ok(Some(resp))) => {
                 tidb_log::debug(
                     "range backed up",
-                    &[Field::new(
-                        "api-version",
-                        Value::I64(i64::from(resp.api_version)),
-                    )],
+                    &[Field::int("api-version", resp.api_version)],
                 );
                 resp_fn(resp)?;
             }
@@ -354,9 +351,9 @@ pub(crate) fn start_backup(
     tidb_log::info(
         "starting backup to the corresponding store",
         &[
-            Field::new("storeID", Value::U64(store_id)),
-            Field::new("requestCount", Value::I64(reqs.len() as i64)),
-            Field::new("concurrency", Value::U64(concurrency as u64)),
+            Field::uint("storeID", store_id),
+            Field::int("requestCount", reqs.len()),
+            Field::uint("concurrency", concurrency as u64),
         ],
     );
     let timeout = *TIMEOUT_ONE_RESPONSE.lock().unwrap();
@@ -380,9 +377,9 @@ pub(crate) fn start_backup(
                             tidb_log::info(
                                 "retry backup to store",
                                 &[
-                                    Field::new("storeID", Value::U64(store_id)),
-                                    Field::new("retry", Value::I64(retry)),
-                                    Field::new("reqIndex", Value::I64(req_index as i64)),
+                                    Field::uint("storeID", store_id),
+                                    Field::int("retry", retry),
+                                    Field::int("reqIndex", req_index as i64),
                                 ],
                             );
                         }
@@ -435,7 +432,7 @@ pub fn observe_store_changes_async(
         if let Err(err) = watcher.step(&ctx) {
             tidb_log::warn(
                 "failed to watch store changes at beginning, ignore it",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
         }
         let mut interval = Duration::from_secs(30);
@@ -447,10 +444,7 @@ pub fn observe_store_changes_async(
             }
             tidb_log::info(
                 "failpoint backup-store-change-tick injected.",
-                &[Field::new(
-                    "interval",
-                    Value::Duration(interval.as_nanos() as i64),
-                )],
+                &[Field::duration("interval", interval)],
             );
         }
         let tick = tidb_goruntime::chan::tick(interval);
@@ -466,9 +460,9 @@ pub fn observe_store_changes_async(
                 recv(tick) -> _ => {
                     send_all.set(false);
                     new_join.borrow_mut().clear();
-                    tidb_log::debug("check store changes", &[Field::new("interval", Value::Duration(interval.as_nanos() as i64))]);
+                    tidb_log::debug("check store changes", &[Field::duration("interval", interval)]);
                     if let Err(err) = watcher.step(&ctx) {
-                        tidb_log::warn("failed to watch store changes, ignore it", &[Field::new("error", Value::Str(err.to_string()))]);
+                        tidb_log::warn("failed to watch store changes, ignore it", &[Field::string("error", err.to_string())]);
                     }
                     if send_all.get() {
                         tidb_log::info("detect some store(s) restarted or disconnected, notify with all stores", &[]);
@@ -476,7 +470,7 @@ pub fn observe_store_changes_async(
                     } else {
                         let ids: Vec<u64> = new_join.borrow().iter().copied().collect();
                         for store_id in ids {
-                            tidb_log::info("detect a new registered store, notify with this store", &[Field::new("storeID", Value::U64(store_id))]);
+                            tidb_log::info("detect a new registered store, notify with this store", &[Field::uint("storeID", store_id)]);
                             notify(BackupRetryPolicy { one: store_id, all: false });
                         }
                     }

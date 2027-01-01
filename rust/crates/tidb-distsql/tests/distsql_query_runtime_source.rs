@@ -15,63 +15,34 @@
 #![allow(missing_docs)]
 
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_distsql::InjectedQueryRuntime;
 use tidb_distsql::KvRequestBuilder;
 use tidb_distsql::QueryResultContext;
-use tidb_copr::query_transport::{QueryOperation, QueryTransport};
-use tidb_copr::response_channel::ResponseChannel;
 use tidb_distsql::SelectInput;
 use tidb_kv::TransportRequest;
 use tidb_context::WarningCollector;
 use tidb_kv::StoreType;
 
-struct OneResponse(Option<ResponseChannel<prost::bytes::Bytes>>);
-
-impl QueryTransport for OneResponse {
-    type Response = ResponseChannel<prost::bytes::Bytes>;
-
-    fn send(
-        &mut self,
-        _request: &TransportRequest,
-        _operation: QueryOperation,
-    ) -> Result<Option<Self::Response>, String> {
-        Ok(self.0.take())
-    }
-}
-
 #[test]
-fn injected_query_runtime_feeds_the_existing_recordset_consumer() {
+fn select_feeds_the_recordset_consumer() {
     let rows_data = [8, 2, 8, 4];
     let mut chunk = vec![0x1a, rows_data.len() as u8];
     chunk.extend_from_slice(&rows_data);
     let mut response = vec![0x1a, chunk.len() as u8];
     response.extend_from_slice(&chunk);
-    let mut source = ResponseChannel::new();
-    source.push_result(response.into()).unwrap();
-    source.finish().unwrap();
+    let client = tidb_kv::mock::Client(|_: &TransportRequest| tidb_kv::mock::response([response.clone()]));
 
     let mut builder = KvRequestBuilder::new();
     let request = TransportRequest::new(
         builder.build().unwrap(),
         std::sync::Arc::new(tidb_kv::CancelHandle::default()),
     );
-    let mut runtime = InjectedQueryRuntime::new(OneResponse(Some(source)));
-    let result = runtime
-        .select(
-            &request,
-            SelectInput {
-                store_type: StoreType::TiKv,
-                row_len: 1,
-                ..SelectInput::default()
-            },
-            QueryResultContext::new(
-                vec![FieldType::new(FieldTypeCode::Long)],
-                WarningCollector::new(),
-            ),
-        )
-        .unwrap();
-    let iter = result.into_select_iter(Vec::new());
-    let mut iter = iter;
+    let result = tidb_distsql::select(
+        &client,
+        &request,
+        SelectInput { store_type: StoreType::TiKv, row_len: 1, ..SelectInput::default() },
+        QueryResultContext::new(vec![FieldType::new(FieldTypeCode::Long)], WarningCollector::new()),
+    );
+    let mut iter = result.into_select_iter(Vec::new());
     let mut rows = Vec::new();
     while let Some(row) = iter.next_row().unwrap() {
         rows.push(row.row);

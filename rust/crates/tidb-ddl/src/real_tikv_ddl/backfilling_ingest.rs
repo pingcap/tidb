@@ -100,7 +100,7 @@ pub(super) fn expected_ingest_worker_cnt(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add_index_with_local_ingest<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     reorg: &AddIndexReorg,
     job: &tidb_model::Job,
@@ -187,7 +187,7 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
             tidb_ddl_logutil::ddl_ingest_logger().error(
                 "cannot register new engine",
                 &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
+                    tidb_log::Field::int("jobID", job.id),
                     tidb_logutil::zap_error(error),
                     tidb_ddl_ingest::backend::index_ids_field(&reorg.index_ids),
                 ],
@@ -392,8 +392,8 @@ fn adjust_worker_cnt_and_max_write_speed(
                 tidb_ddl_logutil::ddl_ingest_logger().info(
                     "adjust ddl job config success",
                     &[
-                        tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                        tidb_log::Field::new("max write speed", tidb_log::Value::I64(backend.get_write_speed_limit())),
+                        tidb_log::Field::int("jobID", job.id),
+                        tidb_log::Field::int("max write speed", backend.get_write_speed_limit()),
                     ],
                 );
             }
@@ -402,7 +402,7 @@ fn adjust_worker_cnt_and_max_write_speed(
         let (Some(reader), Some(writer)) = pipe.get_reader_and_writer() else {
             tidb_ddl_logutil::ddl_ingest_logger().error(
                 "failed to get local ingest mode reader or writer",
-                &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))],
+                &[tidb_log::Field::int("jobID", job.id)],
             );
             return;
         };
@@ -413,9 +413,9 @@ fn adjust_worker_cnt_and_max_write_speed(
             tidb_ddl_logutil::ddl_ingest_logger().info(
                 "adjust ddl job config success",
                 &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                    tidb_log::Field::new("table scan operator count", tidb_log::Value::I64(i64::from(reader.get_worker_pool_size()))),
-                    tidb_log::Field::new("index ingest operator count", tidb_log::Value::I64(i64::from(writer.get_worker_pool_size()))),
+                    tidb_log::Field::int("jobID", job.id),
+                    tidb_log::Field::int("table scan operator count", reader.get_worker_pool_size()),
+                    tidb_log::Field::int("index ingest operator count", writer.get_worker_pool_size()),
                 ],
             );
         }

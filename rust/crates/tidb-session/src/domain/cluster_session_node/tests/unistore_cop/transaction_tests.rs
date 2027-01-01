@@ -5748,9 +5748,10 @@ fn test_panic_on_stmt_rollback_killed_txn() {
         session_tracker.set_bytes_limit(1);
         session_tracker.set_action_on_exceed(Some(Arc::new(tidb_memory::PanicOnExceed::new(
             Arc::clone(&killer),
+            0,
+            None,
         ))));
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buf.restore(savepoint)))
-            .expect("the statement rollback does not panic");
+        buf.restore(savepoint);
         session_tracker.set_bytes_limit(limit);
         assert_eq!(killer.get_kill_signal(), signal);
         assert_eq!(mem(), footprint.bytes_consumed());
@@ -5770,14 +5771,12 @@ fn test_panic_on_stmt_rollback_killed_txn() {
         session_tracker.set_bytes_limit(session_tracker.bytes_consumed() + 4096);
         session_tracker.set_action_on_exceed(Some(Arc::new(tidb_memory::PanicOnExceed::new(
             Arc::clone(&killer),
+            0,
+            None,
         ))));
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = buf.set(staged_key.clone(), vec![b'x'; 1 << 20]);
-        }));
-        r.expect_err("the write past the quota panics");
+        let _ = buf.set(staged_key.clone(), vec![b'x'; 1 << 20]);
         assert_eq!(killer.get_kill_signal(), KillSignal::QueryMemoryExceeded);
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| buf.restore(savepoint)))
-            .expect("the statement rollback does not panic");
+        buf.restore(savepoint);
         assert_eq!(mem(), footprint.bytes_consumed());
         session_tracker.set_bytes_limit(limit);
         session_tracker.set_action_on_exceed(None);

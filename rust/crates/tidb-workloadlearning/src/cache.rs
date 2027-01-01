@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::RwLock;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_sqlescape::SqlArg;
 
 use crate::handle::{FEEDBACK_CATEGORY, TABLE_READ_COST};
@@ -73,7 +73,7 @@ impl WlCacheWorker {
                 Err(error) => {
                     tidb_logutil::err_verbose_logger().warn(
                         "Failed to get the latest table cost version",
-                        &[Field::new("error", Value::Str(error.clone()))],
+                        &[Field::string("error", error.clone())],
                     );
                     return Err(error);
                 }
@@ -81,7 +81,7 @@ impl WlCacheWorker {
             if rows.len() != 1 {
                 tidb_logutil::bg_logger().warn(
                     "The result of latest table cost version query is not 1",
-                    &[Field::new("result_rows", Value::I64(rows.len() as i64))],
+                    &[Field::int("result_rows", rows.len())],
                 );
                 return Ok(());
             }
@@ -90,8 +90,8 @@ impl WlCacheWorker {
                 tidb_logutil::bg_logger().info(
                     "The latest table cost version in storage is the same as the cached version, no need to update",
                     &[
-                        Field::new("latest_version_in_storage", Value::U64(latest_version_in_storage)),
-                        Field::new("cached_version", Value::U64(cached_version)),
+                        Field::uint("latest_version_in_storage", latest_version_in_storage),
+                        Field::uint("cached_version", cached_version),
                     ],
                 );
                 return Ok(());
@@ -109,7 +109,7 @@ impl WlCacheWorker {
                 Err(error) => {
                     tidb_logutil::err_verbose_logger().warn(
                         "Failed to get the latest table cost metrics",
-                        &[Field::new("error", Value::Str(error.clone()))],
+                        &[Field::string("error", error.clone())],
                     );
                     return Err(error);
                 }
@@ -129,9 +129,9 @@ impl WlCacheWorker {
                     Err(error) => tidb_logutil::err_verbose_logger().warn(
                         "Failed to unmarshal table cost metrics",
                         &[
-                            Field::new("table_id", Value::I64(table_id)),
-                            Field::new("value", Value::Str(value)),
-                            Field::new("error", Value::Str(error.to_string())),
+                            Field::int("table_id", table_id),
+                            Field::string("value", value),
+                            Field::string("error", error.to_string()),
                         ],
                     ),
                 }
@@ -143,7 +143,7 @@ impl WlCacheWorker {
             if loaded.is_none() {
                 tidb_logutil::bg_logger().warn(
                     "Get system session failed when updating table cost cache",
-                    &[Field::new("error", Value::Str(error))],
+                    &[Field::string("error", error)],
                 );
             }
         }

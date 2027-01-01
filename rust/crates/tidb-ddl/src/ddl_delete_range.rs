@@ -413,8 +413,8 @@ fn do_batch_delete_indice_range(
     ddl_logger().info(
         "insert into delete-range indices",
         &[
-            Field::new("jobID", Value::I64(job_id)),
-            Field::new("tableID", Value::I64(table_id)),
+            Field::int("jobID", job_id),
+            Field::int("tableID", table_id),
             Field::new("indexIDs", Value::Array(index_ids.iter().map(|id| Value::I64(*id)).collect())),
             Field::string("comment", comment),
         ],
@@ -453,7 +453,7 @@ fn do_batch_delete_tables_range(
     ddl_logger().info(
         "insert into delete-range table",
         &[
-            Field::new("jobID", Value::I64(job_id)),
+            Field::int("jobID", job_id),
             Field::new("tableIDs", Value::Array(table_ids.iter().map(|id| Value::I64(*id)).collect())),
             Field::string("comment", comment),
         ],
@@ -813,7 +813,7 @@ pub fn add_del_range_job(
     job: &mut Job,
 ) -> Result<(), DdlPlanError> {
     let mut wrapper = SessionDelRangeExecWrapper::new(sess_pool)?;
-    let fields = [Field::new("jobID", Value::I64(job.id)), Field::string("jobType", job.type_.to_string())];
+    let fields = [Field::int("jobID", job.id), Field::string("jobType", job.type_.to_string())];
     if let Err(error) = add_del_range_job_internal(&mut wrapper, job) {
         ddl_logger().with_fields(&fields).error("add job into delete-range table failed", &[zap_error(&error)]);
         return Err(error);

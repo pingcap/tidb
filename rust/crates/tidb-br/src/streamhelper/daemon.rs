@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::errors::{self, Result};
 
@@ -64,7 +64,7 @@ impl OwnerDaemon {
 
     fn cancel_run(&mut self) {
         if let Some(cancel) = self.cancel.take() {
-            tidb_log::info("cancel running daemon", &[Field::new("daemon", Value::Str(self.daemon.name()))]);
+            tidb_log::info("cancel running daemon", &[Field::string("daemon", self.daemon.name())]);
             cancel.cancel();
         }
     }
@@ -76,14 +76,14 @@ impl OwnerDaemon {
             tidb_log::info(
                 "daemon became owner",
                 &[
-                    Field::new("id", Value::Str(self.manager.id().to_owned())),
-                    Field::new("daemon-id", Value::Str(self.daemon.name())),
+                    Field::string("id", self.manager.id()),
+                    Field::string("daemon-id", self.daemon.name()),
                 ],
             );
             self.daemon.on_become_owner(&cx);
         }
         if let Err(err) = self.daemon.on_tick(ctx) {
-            tidb_log::warn("failed on tick", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::warn("failed on tick", &[Field::string("error", err.to_string())]);
         }
     }
 
@@ -93,7 +93,7 @@ impl OwnerDaemon {
     /// # Errors
     /// The campaign error.
     pub fn begin(mut self, ctx: &Context) -> Result<impl FnOnce() + Send> {
-        tidb_log::info("begin advancer daemon", &[Field::new("daemon-id", Value::Str(self.daemon.name()))]);
+        tidb_log::info("begin advancer daemon", &[Field::string("daemon-id", self.daemon.name())]);
         self.manager.campaign_owner(&[]).map_err(errors::errorf)?;
         self.daemon.on_start(ctx);
         let ctx = ctx.clone();
@@ -101,8 +101,8 @@ impl OwnerDaemon {
             tidb_log::info(
                 "begin running daemon",
                 &[
-                    Field::new("id", Value::Str(self.manager.id().to_owned())),
-                    Field::new("daemon-id", Value::Str(self.daemon.name())),
+                    Field::string("id", self.manager.id()),
+                    Field::string("daemon-id", self.daemon.name()),
                 ],
             );
             let tick = tidb_goruntime::chan::tick(self.tick_interval);
@@ -112,8 +112,8 @@ impl OwnerDaemon {
                         tidb_log::info(
                             "daemon loop exits",
                             &[
-                                Field::new("id", Value::Str(self.manager.id().to_owned())),
-                                Field::new("daemon-id", Value::Str(self.daemon.name())),
+                                Field::string("id", self.manager.id()),
+                                Field::string("daemon-id", self.daemon.name()),
                             ],
                         );
                         self.cancel_run();

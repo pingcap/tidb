@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tidb_br::restore::split::SplitAndScatter;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::{import_sstpb as sst, metapb};
 
 /// Go `coarseGrainedSplitKeysThreshold`.
@@ -80,8 +80,8 @@ pub fn split_and_scatter_region_by_ranges(
     let regions = client.split_keys_and_scatter(ctx, keys).map_err(Error::Source)?;
     let start = Instant::now();
     let (un_scattered, result) = client.wait_regions_scattered(ctx, &regions);
-    let count = |name, count: usize| Field::new(name, Value::I64(count as i64));
-    let take = Field::new("take", Value::Duration(start.elapsed().as_nanos() as i64));
+    let count = |name, count: usize| Field::int(name, count as i64);
+    let take = Field::duration("take", start.elapsed());
     if un_scattered == 0 {
         tidb_log::info("waiting for scattering regions done", &[count("regions", regions.len()), take]);
     } else {

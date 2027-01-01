@@ -250,7 +250,7 @@ fn create_sql_stats(sql_map: HashMap<String, SqlStats>) -> Vec<SqlCpuTimeRecord>
                 tidb_logutil::bg_logger().error(
                     "decode sql digest failed",
                     &[
-                        tidb_log::Field::new("sqlDigest", tidb_log::Value::Str(hex_sql_digest.clone())),
+                        tidb_log::Field::string("sqlDigest", hex_sql_digest.clone()),
                         tidb_logutil::zap_error(error.to_string()),
                     ],
                 );
@@ -264,7 +264,7 @@ fn create_sql_stats(sql_map: HashMap<String, SqlStats>) -> Vec<SqlCpuTimeRecord>
                     tidb_logutil::bg_logger().error(
                         "decode plan digest failed",
                         &[
-                            tidb_log::Field::new("planDigest", tidb_log::Value::Str(hex_plan_digest.clone())),
+                            tidb_log::Field::string("planDigest", hex_plan_digest.clone()),
                             tidb_logutil::zap_error(error.to_string()),
                         ],
                     );

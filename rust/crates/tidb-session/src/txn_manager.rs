@@ -54,49 +54,126 @@ use tidb_txninfo::txn_info::TxnRunningState;
 
 
 
-/// Go's metadata lock at transaction scope: holding the guard keeps the
-/// schema-sync acknowledger from reporting anything newer than `version` to a
-/// DDL owner (`CheckOldRunningTxn`).
-pub trait SchemaPins: Send + Sync {
-    /// Registers `connection_id` as running at `version` until the guard drops.
-    fn hold(&self, connection_id: u64, version: i64) -> Box<dyn Send>;
+/// What a commit reads off this node: the schema lease checker, the binding
+/// cache and the catalog a write-conflict message is rewritten against.
+pub struct CommitHooks {
+    /// What every statement's hooks share: cloned from the node once per
+    /// session, so building a statement's hooks takes no node-wide count.
+    shared: Arc<NodeCommitShared>,
+    schema_version: i64,
 }
 
-/// Where a statement's [`CommitHooks`] come from: the session's factory and
+/// The node's half of a session's [`CommitHooks`].
+pub struct NodeCommitShared {
+    pub(crate) schema_validator: Option<Arc<tidb_infoschema_isvalidator::SchemaValidator>>,
+    /// The node's MDL record and this connection's key in it, where the
+    /// tables the transaction skipped MDL on are kept (fd418040e3b).
+    pub(crate) schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
+    pub(crate) connection_id: u64,
+    /// This connection's slot in `schema_pins`, kept once first read: a
+    /// commit and each autocommit read's end ask it, with no lookup in the
+    /// registry every connection shares.
+    pub(crate) pin_slot: std::sync::OnceLock<Arc<tidb_ddl::schema_sync::ConnPinSlot>>,
+    /// The session's catalog (Go `GetTxnInfoSchema`'s owner), taken from the
+    /// session at its first statement: a node session keeps one catalog for
+    /// its life, so the statements' hooks share it instead of each cloning
+    /// the session's handles.
+    pub(crate) catalog: std::sync::OnceLock<crate::SharedCatalog>,
+}
+
+impl CommitHooks {
+    fn catalog(&self) -> &crate::SharedCatalog {
+        self.shared.catalog.get().expect("a statement's commit hooks are built after its session's catalog")
+    }
+}
+
+impl CommitHooks {
+    /// Go `RecordSkippedMDL` records each skipped table with its physical
+    /// partition IDs, and `SetOptionsBeforeCommit` leaves temporary tables
+    /// out of the skipped IDs it validates (fd418040e3b); both are read here
+    /// off the transaction's infoschema.
+    pub(crate) fn non_temp_skipped_ids(&self, skipped_mdl_table_ids: &[i64]) -> Vec<i64> {
+        let mut skipped = Vec::new();
+        if !skipped_mdl_table_ids.is_empty() {
+            let catalog = self
+                .catalog()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &table_id in skipped_mdl_table_ids {
+                let info = catalog.table_info_by_id(table_id);
+                if info
+                    .as_ref()
+                    .is_some_and(|info| info.read().temp_table_type != tidb_model::TempTableType::NONE)
+                {
+                    continue;
+                }
+                skipped.push(table_id);
+                if let Some(partition) = info.and_then(|info| info.read().get_partition_info()) {
+                    skipped.extend(partition.read().definitions.snapshot().iter().map(|def| def.id));
+                }
+            }
+            skipped.sort_unstable();
+            skipped.dedup();
+        }
+        skipped
+    }
+
+    /// Go `p.sctx.GetSchemaValidator()`, if the server has one.
+    pub(crate) fn schema_validator(&self) -> Option<&Arc<tidb_infoschema_isvalidator::SchemaValidator>> {
+        self.shared.schema_validator.as_ref()
+    }
+
+    /// Go `p.GetTxnInfoSchema().SchemaMetaVersion()`: the version pinned at
+    /// `BEGIN`, or the autocommit statement's own.
+    pub(crate) fn schema_version(&self) -> i64 {
+        self.schema_version
+    }
+
+    /// Go `GetSkippedMDLTableIDs` with `HasReadOnlySkippedMDL`'s markers
+    /// (fd418040e3b): the tables this connection's live transaction skipped
+    /// MDL on, each with whether a read-only access skipped it.
+    pub(crate) fn skipped_mdl_tables(&self) -> Vec<(i64, bool)> {
+        self.shared
+            .pin_slot
+            .get_or_init(|| self.shared.schema_pins.connection(self.shared.connection_id))
+            .skipped_mdl_tables()
+    }
+
+    /// Go `doCommitWithRetry`'s `tryReplaceWriteConflictError`
+    /// (`pkg/session/session.go:862`), against the transaction's infoschema
+    /// (`GetTxnInfoSchema`): the connection's catalog, which is not rebuilt
+    /// while a transaction is open.
+    pub(crate) fn rewrite_write_conflict(&self, error: MysqlError) -> MysqlError {
+        if error.cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>().is_none() {
+            return error;
+        }
+        let catalog = self
+            .catalog()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let redaction = tidb_mysql::errors::redaction_mode();
+        tidb_domain_core::cluster_transactions::try_replace_write_conflict_error(error, redaction, |table_id| {
+            catalog
+                .table_names_by_id(table_id)
+                .map(|(schema, table)| (Some(schema), table))
+        })
+    }
+}
+
+/// Where a statement's [`CommitHooks`] come from: the session's share and
 /// the schema version the statement runs at. The hooks are built only when a
 /// commit needs them; a read statement, which commits nothing, builds none.
 pub struct CommitHooksSource<'a> {
-    pub(crate) factory: &'a crate::store_session::CommitHooksFactory,
+    pub(crate) shared: &'a Arc<NodeCommitShared>,
     pub(crate) schema_version: i64,
 }
 
 impl CommitHooksSource<'_> {
     /// The statement's hooks.
-    pub(crate) fn build(&self, session: &Session) -> Box<dyn CommitHooks> {
-        (self.factory)(session, self.schema_version)
+    pub(crate) fn build(&self, session: &Session) -> CommitHooks {
+        self.shared.catalog.get_or_init(|| session.shared_catalog());
+        CommitHooks { shared: Arc::clone(self.shared), schema_version: self.schema_version }
     }
-}
-
-/// What a commit reads off the server that owns the session: Go's
-/// `SetOptionsBeforeCommit` checker (`isolation/base.go:560`) and the
-/// infoschema a write-conflict message is rewritten against
-/// (`tryReplaceWriteConflictError`, `session.go:862`).
-pub trait CommitHooks {
-    /// Go `p.sctx.GetSchemaValidator()`, if the server has one.
-    fn schema_validator(&self) -> Option<&Arc<tidb_infoschema_isvalidator::SchemaValidator>>;
-    /// Go `p.GetTxnInfoSchema().SchemaMetaVersion()`: the version pinned at
-    /// `BEGIN`, or the autocommit statement's own.
-    fn schema_version(&self) -> i64;
-    /// Go `SetOptionsBeforeCommit`'s `nonTempSkippedIDs`: the physical IDs of
-    /// the skipped tables, temporary ones left out.
-    fn non_temp_skipped_ids(&self, skipped_mdl_table_ids: &[i64]) -> Vec<i64>;
-    /// Go `GetSkippedMDLTableIDs` with `HasReadOnlySkippedMDL`'s markers
-    /// (fd418040e3b): the tables this connection's live transaction skipped
-    /// MDL on, each with whether a read-only access skipped it.
-    fn skipped_mdl_tables(&self) -> Vec<(i64, bool)>;
-    /// Names the tables of a write-conflict error from the transaction's
-    /// infoschema.
-    fn rewrite_write_conflict(&self, error: MysqlError) -> MysqlError;
 }
 
 /// Go `session.CommitTxn` and, over a valid transaction, the
@@ -367,7 +444,7 @@ impl TxnContext for SessionTxnContext<'_> {
 /// See the module documentation.
 pub struct TxnManager {
     transactions: Arc<dyn ClusterTransactions>,
-    schema_pins: Arc<dyn SchemaPins>,
+    schema_pins: Arc<crate::domain::cluster_session_node::NodeSchemaPins>,
     connection_id: u64,
     /// The session's staged writes: a handle shared with the tables it reads
     /// and writes through.
@@ -458,9 +535,9 @@ impl TxnManager {
 
     /// A manager for one connection's session over the store seam.
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         transactions: Arc<dyn ClusterTransactions>,
-        schema_pins: Arc<dyn SchemaPins>,
+        schema_pins: Arc<crate::domain::cluster_session_node::NodeSchemaPins>,
         connection_id: u64,
         buffer: MutationBuffer,
     ) -> Self {
@@ -491,7 +568,7 @@ impl TxnManager {
     /// read-only skip turns off transparent retry (Go `RecordSkippedMDL`'s
     /// `CouldRetry = false` and `isOptimisticTxnRetryable`'s
     /// `HasReadOnlySkippedMDL`, fd418040e3b).
-    fn note_skipped_mdl_tables(&mut self, hooks: &dyn CommitHooks) -> Vec<i64> {
+    fn note_skipped_mdl_tables(&mut self, hooks: &CommitHooks) -> Vec<i64> {
         let skipped = hooks.skipped_mdl_tables();
         if skipped.iter().any(|(_, read_only)| *read_only) {
             self.could_retry = false;
@@ -1031,9 +1108,9 @@ impl TxnManager {
                 tidb_logutil::bg_logger().error(
                     "check lastCommitTS failed",
                     &[
-                        tidb_log::Field::new("sessionLastCommitTS", tidb_log::Value::U64(session.vars.last_commit_ts)),
-                        tidb_log::Field::new("txnLastCommitTS", tidb_log::Value::U64(commit_ts)),
-                        tidb_log::Field::new("sql", tidb_log::Value::Str(session.sql_for_log())),
+                        tidb_log::Field::uint("sessionLastCommitTS", session.vars.last_commit_ts),
+                        tidb_log::Field::uint("txnLastCommitTS", commit_ts),
+                        tidb_log::Field::string("sql", session.sql_for_log()),
                     ],
                 );
                 return Err(MysqlError::unknown(format!(
@@ -1228,7 +1305,7 @@ impl TxnManager {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSlowCommit");
         // Built only now: a statement that commits nothing needs none.
         let hooks = hooks.build(session);
-        let hooks = hooks.as_ref();
+        let hooks = &hooks;
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): re-check
         // read-only mode before committing a non-read-only autocommit txn.
         if self.has_pending_writes() && session.is_restricted_by_read_only_mode() {
@@ -1275,7 +1352,7 @@ impl TxnManager {
     fn set_options_before_commit(
         &mut self,
         session: &Session,
-        hooks: &dyn CommitHooks,
+        hooks: &CommitHooks,
         transaction: &mut dyn OpenClusterTransaction,
         renew: Option<&CachedTableRenewLease>,
     ) -> Result<(), MysqlError> {
@@ -1380,7 +1457,7 @@ impl TxnManager {
     pub fn commit(
         &mut self,
         session: &mut Session,
-        hooks: &dyn CommitHooks,
+        hooks: &CommitHooks,
     ) -> Result<(), MysqlError> {
         // Go `CommitTxn` counts them whether the commit succeeds or not.
         TTL_INSERT_ROWS_COUNT.inc_by(session.txn_writes.take_insert_ttl_rows_count() as f64);
@@ -1426,7 +1503,7 @@ impl TxnManager {
     fn commit_once(
         &mut self,
         session: &mut Session,
-        hooks: &dyn CommitHooks,
+        hooks: &CommitHooks,
         commit_trace: &mut Option<CommitTrace>,
     ) -> Result<(), MysqlError> {
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): prevent a
@@ -1676,8 +1753,8 @@ fn check_start_ts(start_ts: u64, last_commit_ts: &std::sync::atomic::AtomicU64) 
         tidb_logutil::bg_logger().error(
             "check session lastCommitTS failed",
             &[
-                tidb_log::Field::new("lastCommitTS", tidb_log::Value::U64(last)),
-                tidb_log::Field::new("startTS", tidb_log::Value::U64(start_ts)),
+                tidb_log::Field::uint("lastCommitTS", last),
+                tidb_log::Field::uint("startTS", start_ts),
             ],
         );
         return Err(StorageError::Backend(format!("txn start_ts:{start_ts} is before session last_commit_ts:{last}")));
@@ -1776,7 +1853,7 @@ impl TxnEvent {
     /// normalized now, with the mode it was recorded under.
     fn log_object(&self) -> tidb_log::Value {
         tidb_log::Value::Object(vec![
-            tidb_log::Field::new("event", tidb_log::Value::Str(self.logged_event())),
+            tidb_log::Field::string("event", self.logged_event()),
             tidb_log::Field::duration("gap", self.duration),
         ])
     }
@@ -1909,8 +1986,8 @@ impl TxnEvents {
                 "slow transaction",
                 &[
                     tidb_log::Field::duration("duration", duration),
-                    tidb_log::Field::new("conn", tidb_log::Value::U64(conn)),
-                    tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(start_ts)),
+                    tidb_log::Field::uint("conn", conn),
+                    tidb_log::Field::uint("txnStartTS", start_ts),
                     tidb_log::Field::new(
                         "events",
                         tidb_log::Value::Array(self.events.iter().map(TxnEvent::log_object).collect()),
@@ -1931,18 +2008,18 @@ fn log_can_not_retry_txn(session: &Session, error: &MysqlError, pessimistic: boo
     if crate::session_log::err_is_noisy(error.identity) {
         return;
     }
-    use tidb_log::{Field, Value};
+    use tidb_log::Field;
     let vars = session.vars();
     session.logger().warn(
         "can not retry txn",
         &[
-            Field::new("label", Value::Str(session.get_sql_label().to_owned())),
+            Field::string("label", session.get_sql_label()),
             tidb_logutil::zap_error(error.error_string()),
-            Field::new("IsBatchInsert", Value::Bool(vars.batch_insert())),
-            Field::new("IsPessimistic", Value::Bool(pessimistic)),
-            Field::new("InRestrictedSQL", Value::Bool(vars.restricted_sql)),
-            Field::new("tidb_retry_limit", Value::I64(vars.retry_limit())),
-            Field::new("tidb_disable_txn_auto_retry", Value::Bool(ActivationVars { session, in_txn: false }.disable_txn_auto_retry())),
+            Field::bool("IsBatchInsert", vars.batch_insert()),
+            Field::bool("IsPessimistic", pessimistic),
+            Field::bool("InRestrictedSQL", vars.restricted_sql),
+            Field::int("tidb_retry_limit", vars.retry_limit()),
+            Field::bool("tidb_disable_txn_auto_retry", ActivationVars { session, in_txn: false }.disable_txn_auto_retry()),
         ],
     );
 }
@@ -1956,7 +2033,7 @@ fn log_commit_failed(session: &Session, error: &MysqlError) {
     session.logger().warn(
         "commit failed",
         &[
-            tidb_log::Field::new("finished txn", tidb_log::Value::Str(INVALID_TXN.to_owned())),
+            tidb_log::Field::string("finished txn", INVALID_TXN),
             tidb_logutil::zap_error(error.error_string()),
         ],
     );

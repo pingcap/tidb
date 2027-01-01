@@ -271,8 +271,8 @@ impl JwksImpl {
                         tidb_logutil::bg_logger().error(
                             "Fail to load JWKS",
                             &[
-                                tidb_log::Field::new("path", tidb_log::Value::Str(path.clone())),
-                                tidb_log::Field::new("interval", tidb_log::Value::Str(format!("{interval:?}"))),
+                                tidb_log::Field::string("path", path.clone()),
+                                tidb_log::Field::string("interval", format!("{interval:?}")),
                             ],
                         );
                     }

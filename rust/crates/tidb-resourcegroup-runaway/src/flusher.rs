@@ -81,7 +81,7 @@ impl<K: Eq + Hash, V> BatchFlusher<K, V> {
     /// Go `stop`.
     pub(crate) fn stop(&mut self) {
         let name = self.name.clone();
-        let field = || tidb_log::Field::new("name", tidb_log::Value::Str(name.clone()));
+        let field = || tidb_log::Field::string("name", name.clone());
         tidb_logutil::bg_logger().info("flushing remaining records before stop", &[field()]);
         self.flush();
         tidb_logutil::bg_logger().info("stopped flusher", &[field()]);
@@ -142,9 +142,9 @@ impl<K: Eq + Hash, V> BatchFlusher<K, V> {
             tidb_logutil::bg_logger().error(
                 "batch flush failed",
                 &[
-                    tidb_log::Field::new("name", tidb_log::Value::Str(self.name.clone())),
-                    tidb_log::Field::new("count", tidb_log::Value::I64(count as i64)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error)),
+                    tidb_log::Field::string("name", self.name.clone()),
+                    tidb_log::Field::int("count", count as i64),
+                    tidb_log::Field::string("error", error),
                 ],
             );
             return false;

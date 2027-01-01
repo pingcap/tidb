@@ -21,7 +21,7 @@ use tidb_domain_core::sys_session::DomainSysSession;
 use tidb_gocontext::{Context, GoContext as _};
 use tidb_goruntime::chan::never;
 use tidb_goruntime::select;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 use tidb_mysql::consts::WorkloadSchema;
 use tidb_owner::Manager;
@@ -242,7 +242,7 @@ impl Worker {
 
     /// The line of a snapshot taken.
     pub(crate) fn log_snapshot(&self, message: &str, snap_id: u64) {
-        bg_logger().info(message, &[Field::string("owner", self.instance_id()), Field::new("snapID", Value::U64(snap_id))]);
+        bg_logger().info(message, &[Field::string("owner", self.instance_id()), Field::uint("snapID", snap_id)]);
     }
 
     /// Go `resetSnapshotInterval`.

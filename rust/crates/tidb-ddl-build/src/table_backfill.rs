@@ -73,10 +73,10 @@ pub fn get_table_range(
             "get noop table range",
             &[
                 tidb_log::Field::string("table", table),
-                tidb_log::Field::new("table/partition ID", tidb_log::Value::I64(physical_id)),
+                tidb_log::Field::int("table/partition ID", physical_id),
                 tidb_log::Field::string("start key", ""),
                 tidb_log::Field::string("end key", ""),
-                tidb_log::Field::new("is empty table", tidb_log::Value::Bool(true)),
+                tidb_log::Field::bool("is empty table", true),
             ],
         );
         return Ok(None);

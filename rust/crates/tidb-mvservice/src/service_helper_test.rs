@@ -261,6 +261,12 @@ impl tidb_syssession::SessionContext for RecordingSessionContext {
 
 }
 
+impl tidb_infoschema::LatestInfoSchema for RecordingSessionContext {
+    fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+        unimplemented!("no test reads the schema")
+    }
+}
+
 impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {
     fn transaction_start_ts(&self, _active: bool) -> Result<u64, tidb_sqlexec::SqlExecError> {
         Ok(0)
@@ -270,8 +276,8 @@ impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {
         Ok(self.0.lock().unwrap().store_version)
     }
 
-    fn latest_table_meta_by_id(&self, _table_id: i64) -> Option<tidb_model::GoShared<TableInfo>> {
-        None
+    fn set_snapshot_info_schema(&self, _schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>) {
+        unimplemented!("no test plans with a snapshot schema")
     }
 }
 

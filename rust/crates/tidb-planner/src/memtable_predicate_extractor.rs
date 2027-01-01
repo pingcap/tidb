@@ -41,6 +41,7 @@ use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_hack::{go_to_lower, go_to_upper};
+use tidb_sessionctx::StmtContext;
 
 pub use crate::memtable_infoschema_extractor::{InfoSchemaBaseExtractor, InfoSchemaExtractorKind};
 
@@ -51,18 +52,6 @@ const NANOS_PER_MILLI: i64 = 1_000_000;
 
 /// Go `util.MetricTableTimeFormat` is `"2006-01-02 15:04:05.999"`.
 const METRIC_TABLE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
-
-/// The session facts Go's `ExplainInfo` bodies read off `p.SCtx()`.
-pub trait MemTableExplainEnv {
-    /// Go `StatementContext.TimeZone()`.
-    fn time_zone(&self) -> SessionTimeZone;
-    /// Go `SessionVars.SlowQueryFile`.
-    fn slow_query_file(&self) -> String;
-    /// Go `SessionVars.MetricSchemaStep`, in seconds.
-    fn metric_schema_step(&self) -> i64;
-    /// Go `SessionVars.MetricSchemaRangeDuration`, in seconds.
-    fn metric_schema_range_duration(&self) -> i64;
-}
 
 /// The function a `lower(col) = 'x'` / `upper(col) = 'x'` predicate applied to
 /// its column (Go `extractHelper.pushedDownFuncs`).
@@ -961,11 +950,11 @@ impl ClusterLogTableExtractor {
         remained
     }
 
-    fn explain_info(&self, env: &dyn MemTableExplainEnv) -> String {
+    fn explain_info(&self, ctx: &StmtContext) -> String {
         if self.skip_request {
             return "skip_request: true".to_owned();
         }
-        let tz = env.time_zone();
+        let tz = tidb_exprctx::Columns::time_zone(ctx);
         let mut parts = Vec::new();
         if self.start_time > 0 {
             parts.push(format!(
@@ -1097,11 +1086,11 @@ impl HotRegionsHistoryTableExtractor {
         remained
     }
 
-    fn explain_info(&self, env: &dyn MemTableExplainEnv) -> String {
+    fn explain_info(&self, ctx: &StmtContext) -> String {
         if self.skip_request {
             return "skip_request: true".to_owned();
         }
-        let tz = env.time_zone();
+        let tz = tidb_exprctx::Columns::time_zone(ctx);
         let mut parts = Vec::new();
         // Go formats these with `time.DateTime`, seconds only.
         let date_time = |millis: i64| {
@@ -1251,18 +1240,18 @@ impl MetricTableExtractor {
         (start_time, end_time)
     }
 
-    fn explain_info(&self, table_name: &str, env: &dyn MemTableExplainEnv) -> String {
+    fn explain_info(&self, table_name: &str, ctx: &StmtContext) -> String {
         if self.skip_request {
             return "skip_request: true".to_owned();
         }
         let prom_ql = self
-            .get_metric_table_prom_ql(&go_to_lower(table_name), env.metric_schema_range_duration());
-        let tz = env.time_zone();
+            .get_metric_table_prom_ql(&go_to_lower(table_name), ctx.stmt_vars().metric_schema_range_duration);
+        let tz = tidb_exprctx::Columns::time_zone(ctx);
         format!(
             "PromQL:{prom_ql}, start_time:{}, end_time:{}, step:{}",
             format_metric_time(self.start_time, &tz),
             format_metric_time(self.end_time, &tz),
-            tidb_goruntime::go_duration::format_go_duration(env.metric_schema_step().wrapping_mul(1_000_000_000)),
+            tidb_goruntime::go_duration::format_go_duration(ctx.stmt_vars().metric_schema_step.wrapping_mul(1_000_000_000)),
         )
     }
 
@@ -1621,17 +1610,17 @@ impl SlowQueryExtractor {
         self.enable = true;
     }
 
-    fn explain_info(&self, env: &dyn MemTableExplainEnv) -> String {
+    fn explain_info(&self, ctx: &StmtContext) -> String {
         if self.skip_request {
             return "skip_request: true".to_owned();
         }
         let Some(range) = self.time_ranges.first().filter(|_| self.enable) else {
             return format!(
                 "only search in the current '{}' file",
-                env.slow_query_file()
+                ctx.stmt_vars().slow_query_file
             );
         };
-        let tz = env.time_zone();
+        let tz = tidb_exprctx::Columns::time_zone(ctx);
         format!(
             "start_time:{}, end_time:{}",
             format_max_fsp_datetime(range.start_time, &tz),
@@ -1850,7 +1839,7 @@ impl StatementsSummaryExtractor {
         })
     }
 
-    fn explain_info(&self, env: &dyn MemTableExplainEnv) -> String {
+    fn explain_info(&self, ctx: &StmtContext) -> String {
         if self.skip_request {
             return "skip_request: true".to_owned();
         }
@@ -1862,7 +1851,7 @@ impl StatementsSummaryExtractor {
             ));
         }
         if let Some(range) = &self.coarse_time_range {
-            let tz = env.time_zone();
+            let tz = tidb_exprctx::Columns::time_zone(ctx);
             parts.push(format!(
                 "start_time: {}, end_time: {}",
                 format_statements_summary_time(range.start_time, &tz),
@@ -2112,20 +2101,20 @@ impl MemTableExtractor {
     /// Go `MemTablePredicateExtractor.ExplainInfo(p)`, the memory-table
     /// scan's operator info.
     #[must_use]
-    pub fn explain_info(&self, table_name: &str, env: &dyn MemTableExplainEnv) -> String {
+    pub fn explain_info(&self, table_name: &str, ctx: &StmtContext) -> String {
         match self {
             Self::ClusterTable(e) => e.explain_info(),
-            Self::ClusterLogTable(e) => e.explain_info(env),
-            Self::HotRegionsHistoryTable(e) => e.explain_info(env),
-            Self::MetricTable(e) => e.explain_info(table_name, env),
+            Self::ClusterLogTable(e) => e.explain_info(ctx),
+            Self::HotRegionsHistoryTable(e) => e.explain_info(ctx),
+            Self::MetricTable(e) => e.explain_info(table_name, ctx),
             Self::MetricSummaryTable(_) => String::new(),
             Self::InspectionResultTable(e) => e.explain_info(),
             Self::InspectionSummaryTable(e) => e.explain_info(),
             Self::InspectionRuleTable(e) => e.explain_info(),
-            Self::SlowQuery(e) => e.explain_info(env),
+            Self::SlowQuery(e) => e.explain_info(ctx),
             Self::TableStorageStats(e) => e.explain_info(),
             Self::TiFlashSystemTable(e) => e.explain_info(),
-            Self::StatementsSummary(e) => e.explain_info(env),
+            Self::StatementsSummary(e) => e.explain_info(ctx),
             Self::TikvRegionPeers(e) => e.explain_info(),
             Self::InfoSchema(e) => e.explain_info(),
             Self::TiKVRegionStatus(e) => e.explain_info(),

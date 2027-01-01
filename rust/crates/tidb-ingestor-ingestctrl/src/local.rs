@@ -17,7 +17,7 @@ use tidb_goruntime::sync::Mutex;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
 use tidb_ingestor_engineapi::Range;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_resourcemanager_pool_workerpool::WorkerPool;
 use tidb_resourcemanager_poolmanager::Channel;
 
@@ -340,7 +340,7 @@ impl Ingestor {
             }
             Err(error) => tidb_log::warn(
                 "fail to get region split keys and size",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::string("error", error.to_string())],
             ),
         }
         (region_split_size, region_split_keys)
@@ -425,11 +425,11 @@ impl Ingestor {
             "start import engine",
             &[
                 tidb_log::Field::string("engine", &e.id()),
-                tidb_log::Field::new("region ranges", tidb_log::Value::I64(split_keys.len() as i64 - 1)),
-                tidb_log::Field::new("count", tidb_log::Value::I64(lf_length)),
-                tidb_log::Field::new("size", tidb_log::Value::I64(lf_total_size)),
-                tidb_log::Field::new("maxReqInFlight", tidb_log::Value::I64(max_req_in_flight)),
-                tidb_log::Field::new("maxReqPerSec", tidb_log::Value::F64(max_req_per_sec)),
+                tidb_log::Field::int("region ranges", split_keys.len() as i64 - 1),
+                tidb_log::Field::int("count", lf_length),
+                tidb_log::Field::int("size", lf_total_size),
+                tidb_log::Field::int("maxReqInFlight", max_req_in_flight),
+                tidb_log::Field::float64("maxReqPerSec", max_req_per_sec),
             ],
         );
         tidb_failpoint::inject_call(
@@ -448,10 +448,10 @@ impl Ingestor {
             "import engine success",
             &[
                 tidb_log::Field::string("engine", &e.id()),
-                tidb_log::Field::new("size", tidb_log::Value::I64(lf_total_size)),
-                tidb_log::Field::new("kvs", tidb_log::Value::I64(lf_length)),
-                tidb_log::Field::new("importedSize", tidb_log::Value::I64(imported_size)),
-                tidb_log::Field::new("importedCount", tidb_log::Value::I64(imported_length)),
+                tidb_log::Field::int("size", lf_total_size),
+                tidb_log::Field::int("kvs", lf_length),
+                tidb_log::Field::int("importedSize", imported_size),
+                tidb_log::Field::int("importedCount", imported_length),
             ],
         );
         Ok(())
@@ -477,9 +477,9 @@ impl Ingestor {
         tidb_log::info(
             "import engine ranges",
             &[
-                Field::new("len(regionSplitKeys)", Value::I64(split_keys.len() as i64)),
-                Field::new("splitRangesBatch", Value::I64(split_ranges_batch as i64)),
-                Field::new("splitRangePerSec", Value::F64(max_ranges_per_sec)),
+                Field::int("len(regionSplitKeys)", split_keys.len()),
+                Field::int("splitRangesBatch", split_ranges_batch as i64),
+                Field::float64("splitRangePerSec", max_ranges_per_sec),
             ],
         );
         // if all the kv can fit in one region, skip split regions. TiDB will split one region for
@@ -524,7 +524,7 @@ impl Ingestor {
             }
             tidb_log::warn(
                 "split and scatter failed in retry",
-                &[Field::string("engine ID", engine_id), short_error(error), Field::new("retry", Value::I64(retry as i64))],
+                &[Field::string("engine ID", engine_id), short_error(error), Field::int("retry", retry as i64)],
             );
             if ctx.sleep(back_off_time) {
                 return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).into());
@@ -666,7 +666,7 @@ impl Ingestor {
         tidb_log::info(
             "generate region jobs",
             &[
-                Field::new("len(jobs)", Value::I64(jobs.len() as i64)),
+                Field::int("len(jobs)", jobs.len()),
                 hex_field("startOfAllRanges", start_of_all_ranges),
                 hex_field("endOfAllRanges", end_of_all_ranges),
                 hex_field("startKeyOfFirstRegion", &regions[0].region.start_key),
@@ -1050,9 +1050,9 @@ fn get_region_split_keys(
         "split engine key ranges",
         &[
             tidb_log::Field::string("engine", &engine.id()),
-            tidb_log::Field::new("totalSize", tidb_log::Value::I64(engine_file_total_size)),
-            tidb_log::Field::new("totalCount", tidb_log::Value::I64(engine_file_length)),
-            tidb_log::Field::new("len(keys)", tidb_log::Value::I64(keys.as_ref().map_or(0, |keys| keys.len() as i64))),
+            tidb_log::Field::int("totalSize", engine_file_total_size),
+            tidb_log::Field::int("totalCount", engine_file_length),
+            tidb_log::Field::int("len(keys)", keys.as_ref().map_or(0, |keys| keys.len() as i64)),
         ],
     );
     keys
@@ -1411,7 +1411,7 @@ pub fn check_multi_ingest_support(
                         &[
                             tidb_logutil::zap_error(&error),
                             Field::string("store", &store.address),
-                            Field::new("retry", tidb_log::Value::I64(attempt)),
+                            Field::int("retry", attempt),
                         ],
                     );
                     last_error = Some(error);
@@ -1572,11 +1572,11 @@ fn call_on_stores(stores: &[(u64, String)], message: &str, call: impl Fn(u64) ->
         }
     }
     let mut fields = vec![
-        tidb_log::Field::new("success stores", tidb_log::Value::Str(format!("{success_stores:?}"))),
-        tidb_log::Field::new("failed stores", tidb_log::Value::Str(format!("{failed_stores:?}"))),
+        tidb_log::Field::string("success stores", format!("{success_stores:?}")),
+        tidb_log::Field::string("failed stores", format!("{failed_stores:?}")),
     ];
     if let Some(error) = first_err {
-        fields.push(tidb_log::Field::new("error", tidb_log::Value::Str(error)));
+        fields.push(tidb_log::Field::string("error", error));
     }
     tidb_log::info(message, &fields);
 }

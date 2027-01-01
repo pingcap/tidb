@@ -6,52 +6,6 @@ use tidb_goruntime::sync::Condvar;
 use tidb_datatype::Datum;
 
 #[test]
-fn failed_later_column_usage_batch_requeues_every_entry() {
-    let sessions = tidb_stats_handle_usage::SessionStatsList::new();
-    let session = sessions.new_session_stats_item();
-    let used_at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
-    session.update_col_stats_usage(
-        (1..=tidb_stats_handle_usage::BATCH_INSERT_SIZE + 1).map(|column_id| {
-            tidb_model::TableItemID {
-                table_id: 1,
-                id: i64::try_from(column_id).expect("column ID fits in i64"),
-                is_index: false,
-                is_sync_load_failed: false,
-            }
-        }),
-        used_at,
-    );
-
-    {
-        let mut pending = sessions.begin_column_stats_usage_dump();
-        let entries = pending.entries();
-        let mut batches = 0;
-        let error = persist_column_stats_usage_batches(&mut pending, &entries, |_| {
-            batches += 1;
-            (batches == 1)
-                .then_some(())
-                .ok_or_else(|| "second batch failed".to_owned())
-        })
-        .expect_err("the second batch fails");
-        assert_eq!(error, "second batch failed");
-    }
-
-    let mut retry = sessions.begin_column_stats_usage_dump();
-    let entries = retry.entries();
-    assert_eq!(
-        entries.len(),
-        tidb_stats_handle_usage::BATCH_INSERT_SIZE + 1
-    );
-    persist_column_stats_usage_batches(&mut retry, &entries, |_| Ok(()))
-        .expect("the complete retry succeeds");
-    drop(retry);
-    assert!(sessions
-        .begin_column_stats_usage_dump()
-        .entries()
-        .is_empty());
-}
-
-#[test]
 fn usage_workers_stop_before_the_shutdown_delta_flush() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(UsageWorkerStop {
@@ -119,12 +73,9 @@ fn stats_lock_planning_keeps_go_error_identities() {
 #[test]
 fn analyze_commit_keeps_a_backoff_driver_error_coded_on_the_wire() {
     // client-go's `BoStaleCmd` sentinel once its budget runs out.
-    let lock_error = commit_error_of(tikv_client::Error::Static(
+    let query_error = commit_error_of(tikv_client::Error::Static(
         tikv_client::error::StaticError::TiKvStaleCommand,
     ));
-    let query_error = tidb_executor::real_tikv_analyze::cluster_analyze_error(
-        tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Sql(lock_error),
-    );
     assert_eq!(
         query_error.code,
         tidb_errno::errcode::ErrTiKVStaleCommand
@@ -134,20 +85,6 @@ fn analyze_commit_keeps_a_backoff_driver_error_coded_on_the_wire() {
         tidb_errno::errcode::ErrTiKVStaleCommand,
         "TiKV server reports stale command",
     );
-}
-
-#[test]
-fn analyze_merge_keeps_the_statement_kill_error_coded_on_the_wire() {
-    let killer = tidb_sqlkiller::SqlKiller::default();
-    killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-    let error = killer
-        .handle_signal()
-        .expect("the query-interrupted signal has an error")
-        .to_sql_error();
-    let query_error = tidb_executor::real_tikv_analyze::cluster_analyze_error(
-        tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Killed(error),
-    );
-    assert_eq!((query_error.code, query_error.state), (1317, *b"70100"));
 }
 
 /// Go `requireInsertAndSelectPriv`: a TopN entry of `mysql.stats_top_n` is a

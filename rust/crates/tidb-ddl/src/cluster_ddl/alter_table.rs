@@ -1195,8 +1195,8 @@ pub(super) fn cleanup_alter_table_affinity_groups_after_commit(
         tidb_ddl_logutil::ddl_logger().warn(
             "failed to get alter table affinity args for post-commit affinity cleanup",
             &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error)),
+                tidb_log::Field::int("jobID", job.id),
+                tidb_log::Field::string("error", error),
             ],
         );
         return;
@@ -1224,8 +1224,8 @@ pub(super) fn cleanup_alter_table_affinity_groups_after_commit(
         tidb_ddl_logutil::ddl_logger().warn(
             "failed to delete old affinity groups from PD",
             &[
-                tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                tidb_log::Field::new("tableID", tidb_log::Value::I64(old_info.id)),
+                tidb_log::Field::string("error", error),
+                tidb_log::Field::int("tableID", old_info.id),
             ],
         );
     }
@@ -1292,8 +1292,8 @@ pub fn check_columnar_storage_enabled(
         tidb_ddl_logutil::ddl_logger().warn(
             "columnar storage gate rejected tidb_columnar_storage_enabled value",
             &[
-                tidb_log::Field::new("value", tidb_log::Value::Str(value.clone())),
-                tidb_log::Field::new("keyspace", tidb_log::Value::Str(keyspace.clone())),
+                tidb_log::Field::string("value", value.clone()),
+                tidb_log::Field::string("keyspace", keyspace.clone()),
             ],
         );
         return Err(tidb_dbterror::ERR_TI_FLASH_COLUMNAR_STORAGE_NOT_ENABLED

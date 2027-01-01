@@ -105,65 +105,6 @@ fn emit_warning(event: &str, detail: &str) {
     );
 }
 
-/// Every table's `(table_id, column_types)` a loaded catalog holds -- exactly
-/// the argument [`load_stats_snapshot_and_loader`] needs to boot-load
-/// statistics for every table this node serves.
-fn stats_targets(catalog: &SessionExtendedInfoSchema) -> Result<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>, String> {
-    let mut targets = Vec::new();
-    for database in catalog.stored_schemas() {
-        for table in catalog.schema_table_infos(database.read().name.original()).map_err(|e| e.to_string())? {
-            targets.extend(tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read()));
-        }
-    }
-    Ok(targets)
-}
-
-/// Resolves the reload target set from the catalog currently published by the
-/// schema follower. Go's statistics handle does the equivalent on every
-/// cache update: a DDL must not leave a newly added table, or a changed column
-/// type, outside later `mysql.stats_*` reads.
-pub(crate) fn current_stats_targets(catalog: &InfoCache) -> Result<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>, String> {
-    let current = catalog.get_latest();
-    stats_targets(&current)
-}
-
-/// [`current_stats_targets`] reused while the published catalog is at the
-/// same schema version: the targets are a function of the schema, so a
-/// reload pass between DDLs reads no table metadata. Go's
-/// `StatsCacheImpl.Update` reads only the in-memory infoschema too.
-///
-/// Keyed by the versions, not the image's address: an infoschema V2 reader
-/// gets its own image (its own table pins) on every
-/// [`InfoCache::get_latest`], so an address key missed on every pass and
-/// re-read every table's metadata each statistics lease.
-#[derive(Default)]
-pub(crate) struct StatsTargetsMemo {
-    version: Option<(u64, i64)>,
-    targets: Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>,
-}
-
-impl StatsTargetsMemo {
-    pub(crate) fn get(
-        &mut self,
-        catalog: &InfoCache,
-    ) -> Result<Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>, String> {
-        self.get_for(&catalog.get_latest())
-    }
-
-    /// [`Self::get`] for the catalog image `current`.
-    fn get_for(
-        &mut self,
-        current: &SessionExtendedInfoSchema,
-    ) -> Result<Arc<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>>, String> {
-        let version = (current.schema_version(), current.schema_meta_version());
-        if self.version != Some(version) {
-            self.targets = Arc::new(stats_targets(current)?);
-            self.version = Some(version);
-        }
-        Ok(Arc::clone(&self.targets))
-    }
-}
-
 /// Go starts `loadStatsWorker` for a zero lease using its three-second
 /// fallback, but returns from `UpdateTableStatsLoop` before starting
 /// `asyncLoadHistogram`. Only a positive lease owns that second ticker.
@@ -174,30 +115,22 @@ fn async_stats_load_interval(stats_lease: tidb_domain_core::node_config::StatsLe
     }
 }
 
-/// Boot-loads the statistics startup shape selected by Go's performance
-/// configuration and starts following the cluster's `mysql.stats_*`.
-///
-/// `lite-init-stats` selects metadata-only `InitStatsLite`; otherwise
-/// `InitStats` fully loads indexes and leaves columns evicted. `skip-init-stats`
-/// skips only the immediate pass, so the ordinary periodic updater remains
-/// able to populate the cache. Reloads use Go `StatsCacheImpl.Update`.
-///
-/// Uses Go's independent `Performance.StatsLease`: negative disables all
-/// loading, zero gives only the ordinary loader its three-second fallback,
-/// and a positive value is the exact tick for both ordinary and asynchronous
-/// loading. Stats have no schema-watch nudge; Go's own refresh is tick-only
-/// too.
-pub fn new_node_stats() -> Result<Arc<SharedStats>, ReloadError> {
-    SharedStats::new(Default::default())
+/// An empty statistics cache for this node.
+pub fn new_node_stats() -> Result<Arc<Cache>, ReloadError> {
+    Cache::new()
         .map(Arc::new)
         .map_err(|error| ReloadError::Spawn("loadStatsWorker", std::io::Error::other(error)))
 }
 
-/// Go `UpdateTableStatsLoop` and its `asyncLoadHistogram`, started once the
-/// domain's sessions exist: the cache refresh is `StatsCacheImpl.Update` on
-/// them.
+/// Go `Domain.startStatsLoading` and `asyncLoadHistogram`, started once the
+/// domain's sessions exist: loads the statistics of the tables of `catalog`
+/// into `cache` and follows the cluster's `mysql.stats_*` on `session_pool`.
+///
+/// `stats_lease` is Go's `Performance.StatsLease`: negative loads nothing,
+/// zero gives only the ordinary loader, its three-second tick, and a positive
+/// value is the tick of both loaders.
 pub fn spawn_node_stats(
-    shared: Arc<SharedStats>,
+    cache: Arc<Cache>,
     catalog: Arc<InfoCache>,
     stats_lease: tidb_domain_core::node_config::StatsLease,
     session_pool: Arc<tidb_domain_core::sys_session::DomainSysSessionPool>,
@@ -209,140 +142,91 @@ pub fn spawn_node_stats(
         loader.initialization().finish();
         return Ok((ReloadLoop::disabled("loadStatsWorker"), loader));
     };
-    // The read closure needs its own handle to compare against what is
-    // published; the caller keeps the original for queries.
-    let published = Arc::clone(&shared);
-    let config = tidb_config::config_tree::config::get_global_config();
-    let performance = &config.performance;
-    let initial_mode = if performance.lite_init_stats {
-        InitialStatsLoad::Lite
-    } else {
-        InitialStatsLoad::IndexFull
-    };
-    let mut first_pass = true;
-    let skip_initial = performance.skip_init_stats;
-    // Go `startStatsLoading`: the SQL integration-test runner keeps only the
-    // initial load (`initStats`), no periodic refresh.
-    let skip_periodic_refresh = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh")
-        .is_some_and(|value| value.as_bool() == Some(true));
-    let (async_loader, async_init) = if let Some(async_interval) =
-        async_stats_load_interval(stats_lease)
-    {
-        let async_shared = Arc::clone(&shared);
-        let async_catalog = Arc::clone(&catalog);
-        let async_pool = Arc::clone(&session_pool);
-        let (loader, init) = AsyncStatsLoader::spawn_waiting_for_init(
+    let pool = tidb_domain_core::sys_session::OwnedStatsPool(session_pool);
+    let (async_loader, initialized) = if let Some(async_interval) = async_stats_load_interval(stats_lease) {
+        let (cache, catalog, pool) = (Arc::clone(&cache), Arc::clone(&catalog), pool.clone());
+        AsyncStatsLoader::spawn_waiting_for_init(
             async_interval,
-            Box::new({
-                let mut memo = StatsTargetsMemo::default();
-                move || {
-                let targets = match memo.get(&async_catalog) {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        tidb_stats_handle_logutil::stats_err_verbose_sample_logger().warn("Load histograms failed", &[crate::domain::zap_error(error)]);
-                        return;
-                    }
-                };
+            Box::new(move || {
                 if let Err(error) = tidb_stats_handle_syncload::real_tikv_stats::load_needed_histograms(
-                    &tidb_domain_core::sys_session::StatsPool {
-                        session_pool: Some(&async_pool),
-                    },
-                    &targets,
-                    &async_shared,
+                    &pool,
+                    &catalog.get_latest(),
+                    &cache,
                 ) {
                     // Go `Domain.asyncLoadHistogram`.
                     tidb_stats_handle_logutil::stats_err_verbose_sample_logger()
                         .warn("Load histograms failed", &[crate::domain::zap_error(error)]);
                 }
-            }}),
-        )?;
-        (loader, init)
+            }),
+        )?
     } else {
         let loader = AsyncStatsLoader::disabled();
-        let init = loader.initialization();
-        (loader, init)
+        let initialized = loader.initialization();
+        (loader, initialized)
     };
-    let update_catalog = Arc::clone(&catalog);
-    let update_pool = Arc::clone(&session_pool);
-    let reloader = tidb_stats_handle_syncload::stats_watch::load_stats_worker(
-        Arc::clone(&shared),
-        reload_interval,
-        Box::new({
-        let mut memo = StatsTargetsMemo::default();
+    // Go `startStatsLoading`: the SQL integration-test runner keeps only the
+    // initial load, no periodic refresh.
+    let skip_periodic_refresh = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh")
+        .is_some_and(|value| value.as_bool() == Some(true));
+    let load = {
+        let (cache, catalog, pool) = (Arc::clone(&cache), Arc::clone(&catalog), pool.clone());
         move || {
-            let shared = &published;
-            let targets = memo.get(&update_catalog)?;
-            if first_pass {
-                first_pass = false;
-                // Go `Domain.initStats`' log lines.
-                let stats_logger = tidb_stats_handle_logutil::stats_logger();
-                let result = if skip_initial {
-                    stats_logger.info(
-                        "Skipping initial stats due to skip-grant-table being set",
-                        &[],
-                    );
-                    Ok(StatsReloadReadResult::Unchanged)
-                } else {
-                    let started = std::time::Instant::now();
-                    let init_fields = |started: std::time::Instant| {
-                        vec![
-                            tidb_log::Field::new(
-                                "isLiteInitStats",
-                                tidb_log::Value::Bool(matches!(
-                                    initial_mode,
-                                    InitialStatsLoad::Lite
-                                )),
-                            ),
-                            tidb_log::Field::duration("duration", started.elapsed()),
-                        ]
-                    };
-                    // Go `Domain.initStats` -> `Handle.InitStats(Lite)` on the
-                    // statistics handle's sessions.
-                    match tidb_stats_handle::bootstrap::init_stats(
-                        Arc::new(tidb_domain_core::sys_session::OwnedStatsPool(Arc::clone(
-                            &update_pool,
-                        ))),
-                        &targets,
-                        &[],
-                        initial_mode,
-                    ) {
-                        Ok(snapshot) => {
-                            stats_logger.info("Init stats succeed", &init_fields(started));
-                            Ok(StatsReloadReadResult::Publish(snapshot))
-                        }
-                        Err(error) => {
-                            let mut fields = init_fields(started);
-                            fields.push(crate::domain::zap_error(&error));
-                            stats_logger.error("Init stats failed", &fields);
-                            Err(error.to_string())
-                        }
-                    }
-                };
-                if skip_periodic_refresh {
-                    stats_logger.info("periodic stats refresh disabled for SQL integration tests", &[]);
-                }
-                return result;
-            }
+            init_stats(&cache, &catalog, pool);
             if skip_periodic_refresh {
-                return Ok(StatsReloadReadResult::Unchanged);
+                tidb_stats_handle_logutil::stats_logger()
+                    .info("periodic stats refresh disabled for SQL integration tests", &[]);
             }
-            match tidb_stats_handle_syncload::real_tikv_stats::update_stats_cache(
-                &tidb_domain_core::sys_session::StatsPool {
-                    session_pool: Some(&update_pool),
-                },
-                &targets,
-                shared,
+        }
+    };
+    let update = move || {
+        if skip_periodic_refresh {
+            return Ok(());
+        }
+        cache
+            .update(
+                &tidb_gocontext::Context::background(),
+                &pool,
                 stats_lease.slow_save_interval(),
+                &catalog.get_latest(),
                 Vec::new(),
-            ) {
-                Ok(true) => Ok(StatsReloadReadResult::Updated),
-                Ok(false) => Ok(StatsReloadReadResult::Unchanged),
-                Err(error) => Err(error.to_string()),
-            }
-        }}),
-        Some(async_init),
+            )
+            .map_err(|error| error.to_string())
+    };
+    let reloader = tidb_stats_handle_syncload::stats_watch::load_stats_worker(
+        reload_interval,
+        Box::new(load),
+        Box::new(update),
+        initialized,
     )?;
     Ok((reloader, async_loader))
+}
+
+/// Go `Domain.initStats`: `InitStatsLite` under `lite-init-stats`, else
+/// `InitStats`; nothing under `skip-init-stats`, whose cache the periodic
+/// update fills.
+fn init_stats(cache: &Cache, catalog: &InfoCache, pool: tidb_domain_core::sys_session::OwnedStatsPool) {
+    let config = tidb_config::config_tree::config::get_global_config();
+    let performance = &config.performance;
+    let logger = tidb_stats_handle_logutil::stats_logger();
+    if performance.skip_init_stats {
+        logger.info("Skipping initial stats due to skip-grant-table being set", &[]);
+        return;
+    }
+    let lite = performance.lite_init_stats;
+    let mode = if lite { InitialStatsLoad::Lite } else { InitialStatsLoad::IndexFull };
+    let started = std::time::Instant::now();
+    let loaded = tidb_stats_handle::bootstrap::init_stats(Arc::new(pool), &catalog.get_latest(), cache, &[], mode);
+    let mut fields = vec![
+        tidb_log::Field::bool("isLiteInitStats", lite),
+        tidb_log::Field::duration("duration", started.elapsed()),
+    ];
+    match loaded {
+        Ok(()) => logger.info("Init stats succeed", &fields),
+        Err(error) => {
+            fields.push(crate::domain::zap_error(&error));
+            logger.error("Init stats failed", &fields);
+        }
+    }
 }
 
 /// Publishes the startup catalog and starts following the cluster's schema.
@@ -416,103 +300,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_model::column::ColumnInfo;
-    use tidb_model::db::DBInfo;
-    use tidb_model::table_info::TableInfo;
-
-    fn catalog(table_id: i64, column_id: i64) -> SessionExtendedInfoSchema {
-        let column = ColumnInfo::new(
-            column_id,
-            "value",
-            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-        );
-        SessionExtendedInfoSchema::init_with_db_infos(
-            vec![tidb_model::GoShared::new(DBInfo {
-                deprecated_tables: vec![TableInfo {
-                    id: table_id,
-                    columns: vec![column].into(),
-                    ..TableInfo::default()
-                }]
-                .into(),
-                ..DBInfo::default()
-            })],
-            Vec::new(),
-            Vec::new(),
-            table_id,
-        )
-    }
-
-    #[test]
-    fn statistics_reload_targets_follow_the_current_catalog() {
-        let shared = InfoCache::new(catalog(11, 101));
-        assert_eq!(
-            current_stats_targets(&shared).unwrap()
-                .into_iter()
-                .map(|target| {
-                    (
-                        target.physical_id,
-                        target.column_types.into_keys().collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            vec![(11, vec![101])]
-        );
-
-        // A DDL publication must affect the next stats pass. The old path
-        // captured the first target vector and would have kept reading table
-        // 11 with its old type map forever.
-        shared.upsert(catalog(22, 202));
-        assert_eq!(
-            current_stats_targets(&shared).unwrap()
-                .into_iter()
-                .map(|target| {
-                    (
-                        target.physical_id,
-                        target.column_types.into_keys().collect::<Vec<_>>(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            vec![(22, vec![202])]
-        );
-    }
-
-    /// A reload pass reuses the targets while the published image is the
-    /// same one, and a DDL publication still reaches the next pass (the
-    /// memo must not keep the first image's targets).
-    #[test]
-    fn statistics_reload_targets_memo_follows_the_published_image() {
-        let shared = InfoCache::new(catalog(11, 101));
-        let mut memo = StatsTargetsMemo::default();
-        let first = memo.get(&shared).unwrap();
-        assert!(Arc::ptr_eq(&first, &memo.get(&shared).unwrap()));
-        assert_eq!(first.iter().map(|target| target.physical_id).collect::<Vec<_>>(), [11]);
-
-        shared.upsert(catalog(22, 202));
-        let next = memo.get(&shared).unwrap();
-        assert!(!Arc::ptr_eq(&first, &next));
-        assert_eq!(
-            next.iter()
-                .map(|target| (target.physical_id, target.column_types.keys().copied().collect::<Vec<_>>()))
-                .collect::<Vec<_>>(),
-            [(22, vec![202])]
-        );
-    }
-
-    /// An infoschema V2 reader gets its own image of the same schema on
-    /// every `get_latest`; the memo still reuses the targets until the
-    /// schema version moves (an address key re-read every table each lease).
-    #[test]
-    fn statistics_reload_targets_memo_reuses_targets_across_images_of_one_version() {
-        let schema = catalog(11, 101);
-        let mut memo = StatsTargetsMemo::default();
-        // Two images alive at once, at two addresses (as two readers hold).
-        let (one, other) = (Box::new(schema.clone()), Box::new(schema.clone()));
-        let first = memo.get_for(&one).unwrap();
-        let again = memo.get_for(&other).unwrap();
-        assert!(Arc::ptr_eq(&first, &again), "a second image of the same version re-read the targets");
-        let next = memo.get_for(&catalog(22, 202)).unwrap();
-        assert_eq!(next.iter().map(|target| target.physical_id).collect::<Vec<_>>(), [22]);
-    }
 
     #[test]
     fn asynchronous_statistics_loading_requires_a_positive_lease() {

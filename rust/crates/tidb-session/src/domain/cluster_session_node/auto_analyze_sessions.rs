@@ -15,14 +15,14 @@
 //! The domain's pooled internal session as Go's `pkg/dxf/autoanalyze` uses
 //! it, and the dispatcher the domain gets at its bootstrap.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use tidb_executor::analyze::exec::AnalyzeExec as _;
 use tidb_sqlexec::SqlExecError;
 use tidb_stats_handle_autoanalyze_exec::DispatchingSession;
 
 use super::sessions::ClusterStatsSessionContext;
-use super::{stats_session_error, Domain};
+use super::Domain;
 
 /// Go `waitingProcess`, and what the dispatcher takes from the session's
 /// `sessionctx.Context`.
@@ -58,9 +58,7 @@ impl DispatchingSession for ClusterStatsSessionContext {
 
     fn flush_table_stats_delta_for_analyze(&self, db: &str, table: &str) -> Result<(), SqlExecError> {
         self.with_session(|session| {
-            let analyze = Arc::clone(&session.analyze_stats_handle().exec);
-            let service = analyze(&session.session);
-            session.session.flush_table_stats_delta_for_analyze(db, table, service.as_ref()).map_err(Into::into)
+            session.session.flush_table_stats_delta_for_analyze(db, table).map_err(Into::into)
         })
     }
 
@@ -74,23 +72,6 @@ impl DispatchingSession for ClusterStatsSessionContext {
     fn show_as_running(&self, sql: &str) -> Box<dyn FnOnce() + '_> {
         let shown = self.with_session(|session| Ok(session.session.show_as_running(sql)));
         Box::new(move || drop(shown))
-    }
-}
-
-/// Go's stats handle as the dispatcher's `StatsCacheLoader`.
-struct DomainStatsCache(Weak<Domain>);
-
-impl tidb_stats_handle_types::stats_cache::StatsCacheLoader for DomainStatsCache {
-    fn update(&self, physical_ids: &[i64]) -> Result<(), SqlExecError> {
-        let domain = self.0.upgrade().ok_or_else(|| stats_session_error("the node's domain is closed"))?;
-        super::node_services(&domain)
-            .analyze()
-            .update_stats_cache(
-                physical_ids.to_vec(),
-                &[],
-                &tidb_domain_core::sys_session::StatsPool { session_pool: Some(&domain.advanced_sys_session_pool()) },
-            )
-            .map_err(Into::into)
     }
 }
 
@@ -121,7 +102,7 @@ pub(crate) fn install_auto_analyze_dispatcher(domain: &Arc<Domain>) {
     tidb_dxf_autoanalyze::register(SESSIONS);
     let stopped = Arc::downgrade(domain);
     domain.set_auto_analyze_dispatcher(Arc::new(tidb_dxf_autoanalyze::new_dispatcher(
-        Arc::new(DomainStatsCache(Arc::downgrade(domain))),
+        Arc::clone(&domain.stats_handle().analyze_handle().stats_cache_loader),
         Arc::new(domain.auto_analyze_proc_id_generator()),
         domain.sys_proc_tracker(),
         // A domain that is gone was closed by a shutdown.

@@ -60,8 +60,8 @@ pub fn init_ddl_reorg_handle(
             tidb_ddl_logutil::ddl_logger().info(
                 "initDDLReorgHandle failed to delete",
                 &[
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                    tidb_log::Field::int("jobID", job_id),
+                    tidb_log::Field::string("error", error.to_string()),
                 ],
             );
         }

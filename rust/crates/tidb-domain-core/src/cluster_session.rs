@@ -34,7 +34,6 @@
 //! rather than making the table silently disappear.
 
 use std::sync::Arc;
-use tidb_stats_handle_syncload::stats_watch::{StatsSnapshot, TableStatsState};
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 #[cfg(test)]
 use tidb_model::{GoShared, SchemaState};
@@ -55,9 +54,6 @@ pub struct ClusterSessionCatalog {
     pub catalog: SessionExtendedInfoSchema,
     /// Tables the cluster has that this tier cannot serve.
     pub skipped: Vec<SkippedTable>,
-    /// The domain statistics the sessions over this catalog plan from (Go's
-    /// `GetStatsHandle()`), when the caller supplied a view.
-    pub statistics: Option<Arc<tidb_stats_handle::StatisticsView>>,
 }
 
 /// Go `Builder.factory` as `tableFromMeta` uses it: one internal session's
@@ -74,45 +70,16 @@ pub type CachedTableSessionFactory =
 #[must_use]
 pub fn cluster_session_catalog(
     loaded: &SessionExtendedInfoSchema,
-    stats: &StatsSnapshot,
     auto_ids: &dyn TableAutoIds,
 ) -> ClusterSessionCatalog {
-    cluster_session_catalog_with_templates(loaded, Some(snapshot_statistics_view(stats)), auto_ids, None, None)
+    cluster_session_catalog_with_templates(loaded, auto_ids, None, None)
 }
 
-/// A statistics view over one fixed snapshot, for a catalog built outside a
-/// running node (boot, tests): the planner reads it exactly as it reads the
-/// node's live statistics.
+/// The catalog a cluster session plans from: `loaded` with the table
+/// templates installed.
 #[must_use]
-pub fn snapshot_statistics_view(
-    stats: &StatsSnapshot,
-) -> Arc<tidb_stats_handle::StatisticsView> {
-    Arc::new(tidb_stats_handle::StatisticsView::new(Arc::new(
-        SnapshotStatisticsSource(stats.clone()),
-    )))
-}
-
-struct SnapshotStatisticsSource(StatsSnapshot);
-
-impl tidb_stats_handle::StatisticsSource for SnapshotStatisticsSource {
-    fn table(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
-        self.0
-            .get(&physical_id)
-            .and_then(TableStatsState::loaded)
-            .cloned()
-    }
-}
-
-/// The catalog a cluster session plans from: `loaded` with the domain's
-/// statistics view and table templates installed.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
 pub fn cluster_session_catalog_with_templates(
     loaded: &SessionExtendedInfoSchema,
-    // Go's planner reads the domain's statistics handle
-    // (`GetPhysicalTableStats`), never a copy in the schema: the catalog plans
-    // through this view of it.
-    statistics: Option<Arc<tidb_stats_handle::StatisticsView>>,
     auto_ids: &dyn TableAutoIds,
     // Go `InitWithOldInfoSchema` + `ApplyDiff`: an image this builder built
     // before, whose schemas the new one takes over where the `DBInfo` is
@@ -123,7 +90,7 @@ pub fn cluster_session_catalog_with_templates(
     // its cached tables as plain tables.
     cached_table_session: Option<&CachedTableSessionFactory>,
 ) -> ClusterSessionCatalog {
-    build_cluster_session_catalog(loaded, statistics, auto_ids, previous, cached_table_session, false)
+    build_cluster_session_catalog(loaded, auto_ids, previous, cached_table_session, false)
 }
 
 /// Go `Builder.WithCrossKS(true)`: build stored system tables without virtual tables.
@@ -133,7 +100,7 @@ pub fn cluster_session_catalog_for_cross_ks(
     auto_ids: &dyn TableAutoIds,
     previous: Option<&SessionExtendedInfoSchema>,
 ) -> ClusterSessionCatalog {
-    build_cluster_session_catalog(loaded, None, auto_ids, previous, None, true)
+    build_cluster_session_catalog(loaded, auto_ids, previous, None, true)
 }
 
 /// Go `infoschema`'s `tableFromMeta` for one stored table of database
@@ -174,7 +141,6 @@ fn prepare_cached_table(
 
 fn build_cluster_session_catalog(
     loaded: &SessionExtendedInfoSchema,
-    statistics: Option<Arc<tidb_stats_handle::StatisticsView>>,
     auto_ids: &dyn TableAutoIds,
     previous: Option<&SessionExtendedInfoSchema>,
     cached_table_session: Option<&CachedTableSessionFactory>,
@@ -187,7 +153,6 @@ fn build_cluster_session_catalog(
         return ClusterSessionCatalog {
             catalog: loaded.clone(),
             skipped: loaded.skipped_tables().to_vec(),
-            statistics,
         };
     }
     let mut catalog = if cross_ks {
@@ -284,7 +249,6 @@ fn build_cluster_session_catalog(
     ClusterSessionCatalog {
         catalog,
         skipped,
-        statistics,
     }
 }
 
@@ -617,7 +581,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
         });
         let source = loaded.table_info_by_id(400).unwrap();
         let ids = LocalTableAutoIds::default();
-        let catalog = cluster_session_catalog_with_templates(&loaded, None, &ids, None, None).catalog;
+        let catalog = cluster_session_catalog_with_templates(&loaded, &ids, None, None).catalog;
         let runtime = catalog.table_by_id(400).unwrap().1;
         assert!(runtime.meta().ptr_eq(&source));
         assert_eq!(runtime.pk_handle_offset(), Some(0));
@@ -652,19 +616,19 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
         };
         let ids = LocalTableAutoIds::default();
         let loaded = one_table_catalog(table(400, 401));
-        let first = cluster_session_catalog_with_templates(&loaded, None, &ids, None, None).catalog;
+        let first = cluster_session_catalog_with_templates(&loaded, &ids, None, None).catalog;
         let lookup = first.table_id_names.get().expect("published v1 ID lookup");
         assert!(lookup.contains_key(&400));
         assert!(lookup.contains_key(&401));
         assert_eq!(first.table_by_id(401).unwrap().1.table_id(), 400);
 
         let reused =
-            cluster_session_catalog_with_templates(&loaded, None, &ids, Some(&first), None).catalog;
+            cluster_session_catalog_with_templates(&loaded, &ids, Some(&first), None).catalog;
         assert!(Arc::ptr_eq(&first.table_id_names, &reused.table_id_names));
 
         let loaded = one_table_catalog(table(402, 403));
         let updated =
-            cluster_session_catalog_with_templates(&loaded, None, &ids, Some(&first), None).catalog;
+            cluster_session_catalog_with_templates(&loaded, &ids, Some(&first), None).catalog;
         assert!(!Arc::ptr_eq(&first.table_id_names, &updated.table_id_names));
         assert!(updated.table_by_id(400).is_none());
         assert!(updated.table_by_id(401).is_none());
@@ -705,14 +669,14 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
         };
         let ids = LocalTableAutoIds::default();
         let old =
-            cluster_session_catalog_with_templates(&catalog(1, source.clone()), None, &ids, None, None)
+            cluster_session_catalog_with_templates(&catalog(1, source.clone()), &ids, None, None)
                 .catalog;
 
         let updated = source.clone_rust_value();
         updated.write().columns =
             vec![column(1, 0, "id", true), column(2, 1, "extra", false)].into();
         let new =
-            cluster_session_catalog_with_templates(&catalog(2, updated), None, &ids, Some(&old), None)
+            cluster_session_catalog_with_templates(&catalog(2, updated), &ids, Some(&old), None)
                 .catalog;
         assert!(Arc::ptr_eq(
             old.table_by_id(401).unwrap().1,
@@ -744,7 +708,6 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
         let homes = LocalTableAutoIds::default();
         let built = cluster_session_catalog(
             &one_table_catalog(table.clone()),
-            &StatsSnapshot::new(),
             &homes,
         );
         assert!(
@@ -789,7 +752,6 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
         .into();
         let built = cluster_session_catalog(
             &catalog,
-            &StatsSnapshot::new(),
             &LocalTableAutoIds::default(),
         );
         let image = built.catalog;
@@ -843,7 +805,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
     /// twice from one storage, exactly as production does: once as a session's
     /// table, which inserts the rows, and once as
     /// [`AutoIdSource::Unavailable`], which is the shape
-    /// `KvTableIndexBackfiller::stage` builds. Both index walks then succeed
+    /// `IndexBackfiller::backfill_data` builds. Both index walks then succeed
     /// over a counter that answers every request with an error, so neither can
     /// have asked it for anything.
     ///

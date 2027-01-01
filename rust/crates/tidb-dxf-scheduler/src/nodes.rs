@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, RwLock};
 
 use tidb_dxf::ManagedNode;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::scheduler::get_live_exec_ids;
 use crate::{SlotManager, TaskManager};
@@ -48,7 +48,7 @@ impl NodeManager {
         let mut logger = tidb_logutil::err_verbose_logger();
         let mut fields = Vec::new();
         if tidb_intest::in_test() {
-            fields.push(Field::new("server-id", Value::Str(server_id.to_owned())));
+            fields.push(Field::string("server-id", server_id));
             logger = logger.with_fields(&fields);
         }
         Self {
@@ -69,7 +69,7 @@ impl NodeManager {
             Err(error) => {
                 self.sample_logger.warn(
                     "generate task executor nodes met error",
-                    &[Field::new("error", Value::Str(error))],
+                    &[Field::string("error", error)],
                 );
                 return;
             }
@@ -90,7 +90,7 @@ impl NodeManager {
         let old_nodes = match task_mgr.get_all_nodes(ctx) {
             Ok(nodes) => nodes,
             Err(error) => {
-                self.sample_logger.warn("get all nodes met error", &[Field::new("error", Value::Str(error.to_string()))]);
+                self.sample_logger.warn("get all nodes met error", &[Field::string("error", error.to_string())]);
                 return;
             }
         };
@@ -103,12 +103,12 @@ impl NodeManager {
         }
         self.logger.info(
             "delete dead nodes from dist_framework_meta",
-            &[Field::new("dead-nodes", Value::Str(format!("{dead_nodes:?}")))],
+            &[Field::string("dead-nodes", format!("{dead_nodes:?}"))],
         );
         if let Err(error) = task_mgr.delete_dead_nodes(ctx, &dead_nodes) {
             self.logger.warn(
                 "delete dead nodes from dist_framework_meta failed",
-                &[Field::new("error", Value::Str(error.to_string()))],
+                &[Field::string("error", error.to_string())],
             );
             return;
         }
@@ -121,7 +121,7 @@ impl NodeManager {
         let new_nodes = match task_mgr.get_all_nodes(ctx) {
             Ok(nodes) => nodes,
             Err(error) => {
-                self.sample_logger.warn("get managed nodes met error", &[Field::new("error", Value::Str(error.to_string()))]);
+                self.sample_logger.warn("get managed nodes met error", &[Field::string("error", error.to_string())]);
                 return;
             }
         };

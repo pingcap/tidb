@@ -15,9 +15,8 @@
 //! Go `pkg/statistics/handle/storage`: reading a table's statistics out of
 //! `mysql.stats_*` (`read`), the analyze result types (`cluster_stats_load`),
 //! Go's write statements on a statistics session (`save`, `update`, `gc`,
-//! `stats_read_writer`) and their SQL text (`cluster_stats_write`), the
-//! JSON dump (`json`) and `LoadStatsFromJSON` (`cluster_load_stats`,
-//! `real_tikv_load_stats`).
+//! `stats_read_writer`) and their SQL text (`cluster_stats_write`), and the
+//! JSON dump (`json`).
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -26,10 +25,8 @@ use tidb_jemalloc as _;
 pub mod table_size_stats;
 pub mod cluster_stats_load;
 pub mod cluster_stats_write;
-pub mod cluster_load_stats;
 pub mod gc;
 pub mod json;
-pub mod real_tikv_load_stats;
 pub mod read;
 pub mod save;
 pub mod stats_read_writer;

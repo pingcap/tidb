@@ -69,6 +69,13 @@ impl CatalogTableKey {
     }
 }
 
+/// The part of Go's `sessionctx.Context` that reads the domain's schema.
+pub trait LatestInfoSchema {
+    /// Go `GetLatestInfoSchema`: the domain's latest schema, not the one the
+    /// session's last statement read.
+    fn get_latest_info_schema(&self) -> std::sync::Arc<SessionExtendedInfoSchema>;
+}
+
 /// A `(database, table)` key a catalog map is probed with without owning
 /// either string: [`CatalogTableKey`] borrows as one, so
 /// `map.get(&("db", "t") as &dyn CatalogTableKeyRef)` finds its entry. Both
@@ -490,6 +497,17 @@ impl Clone for SharedCopy {
     }
 }
 
+/// Go `SessionTables.TableByID`.
+fn session_table_by_id(
+    tables: &[(CatalogTableKey, Arc<TableEntry>)],
+    id: i64,
+) -> Option<(&str, &Arc<crate::TableCommon>)> {
+    tables.iter().find_map(|(key, entry)| match entry.as_ref() {
+        TableEntry::Kv(table) if table.table_id() == id => Some((key.database.as_str(), table)),
+        _ => None,
+    })
+}
+
 impl SessionExtendedInfoSchema {
     /// Whether this staged schema carries a V2 diff origin from the previous image.
     #[must_use]
@@ -897,9 +915,11 @@ impl SessionExtendedInfoSchema {
         self.try_table_by_key(key).map(|entry| entry.cloned())
     }
 
-    /// Go `InfoSchema.TableInfoByID` (storage failures return not found).
+    /// Go `SessionExtendedInfoSchema.TableInfoByID` (storage failures return
+    /// not found): the session's LOCAL temporary tables, the tables the
+    /// transaction pinned, then the schema.
     pub fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        if let Some((_, table)) = self.mdl_table_by_id(id) {
+        if let Some((_, table)) = session_table_by_id(&self.local_temporary, id).or_else(|| session_table_by_id(&self.mdl_tables, id)) {
             return Some(table.meta());
         }
         if let Some(v2) = self.v2() { return v2.table_by_id(id, None).map(|t| t.info.clone()); }
@@ -909,13 +929,15 @@ impl SessionExtendedInfoSchema {
         self.all_schemas().iter().flat_map(|db| db.read().deprecated_tables.iter_deref()).find(|t| t.read().id == id)
     }
 
-    /// The table that is `id` or has it as a partition.
+    /// Go `tableInfoGetterImpl.TableInfoByID`: the table that is `id`, else
+    /// the one that has it as a partition.
     pub fn physical_table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        if let Some(v2) = self.v2() { return self.table_info_by_id(v2.table_id_by_partition_id(id).unwrap_or(id)); }
-        self.stored_schemas().iter().flat_map(|db| db.read().deprecated_tables.iter_deref()).find(|t| {
-            let t = t.read();
-            t.id == id || t.get_partition_info().is_some_and(|pi| {
-                pi.read().definitions.with_visible(|partitions| partitions.iter().any(|part| part.id == id))
+        self.table_info_by_id(id).or_else(|| {
+            if let Some(v2) = self.v2() { return self.table_info_by_id(v2.table_id_by_partition_id(id)?); }
+            self.stored_schemas().iter().flat_map(|db| db.read().deprecated_tables.iter_deref()).find(|t| {
+                t.read().get_partition_info().is_some_and(|pi| {
+                    pi.read().definitions.with_visible(|partitions| partitions.iter().any(|part| part.id == id))
+                })
             })
         })
     }
@@ -1963,18 +1985,10 @@ impl SessionExtendedInfoSchema {
         &self.gone_foreign_key_tables
     }
 
-    /// Go `MdlTables.TableByID`.
-    fn mdl_table_by_id(&self, id: i64) -> Option<(&str, &Arc<crate::TableCommon>)> {
-        self.mdl_tables.iter().find_map(|(key, entry)| match entry.as_ref() {
-            TableEntry::Kv(table) if table.table_id() == id => Some((key.database.as_str(), table)),
-            _ => None,
-        })
-    }
-
     /// The pinned table that is `physical_id` or has it as a partition: a
     /// partition the DDL made is in no other schema of the transaction.
     fn mdl_table_by_physical_id(&self, physical_id: i64) -> Option<(&str, &Arc<crate::TableCommon>)> {
-        self.mdl_table_by_id(physical_id).or_else(|| {
+        session_table_by_id(&self.mdl_tables, physical_id).or_else(|| {
             self.mdl_tables.iter().find_map(|(key, entry)| match entry.as_ref() {
                 TableEntry::Kv(table)
                     if table.read_meta().get_partition_info().is_some_and(|partitions| {
@@ -2686,13 +2700,7 @@ impl SessionExtendedInfoSchema {
         &self,
         physical_id: i64,
     ) -> Option<(&str, &Arc<crate::TableCommon>)> {
-        let local = self.local_temporary.iter().find_map(|(key, entry)| match entry.as_ref() {
-            TableEntry::Kv(table) if table.table_id() == physical_id => {
-                Some((key.database.as_str(), table))
-            }
-            _ => None,
-        });
-        local.or_else(|| self.mdl_table_by_physical_id(physical_id)).or_else(|| {
+        session_table_by_id(&self.local_temporary, physical_id).or_else(|| self.mdl_table_by_physical_id(physical_id)).or_else(|| {
             if let Some(v2) = self.v2() {
                 if let Some((key, table)) = self.v2_pins.get_entry_by_id(v2, physical_id).ok()? {
                     return match self.stored_table_or(key, &table.table) {

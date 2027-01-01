@@ -128,12 +128,8 @@ impl tidb_executor::show::exec::ShowExec for Session {
         Ok(tidb_infoschema::selected_database(&self.vars.current_db)?)
     }
 
-    fn column_stats_usage_provider(&self) -> Option<std::sync::Arc<dyn ColumnStatsUsageProvider>> {
-        self.column_stats_usage.clone()
-    }
-
-    fn analyze_status_provider(&self) -> Option<std::sync::Arc<dyn AnalyzeStatusProvider>> {
-        self.analyze_status.clone()
+    fn stats_usage(&self) -> Option<std::sync::Arc<tidb_stats_handle_usage::Tracker>> {
+        self.domain_handle().map(|domain| std::sync::Arc::clone(domain.stats_handle().usage()))
     }
 
     fn sem_hides_status_var(&self, name: &str) -> bool {

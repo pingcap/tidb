@@ -93,7 +93,7 @@ set_global! {
         if tidb_vardef::ENABLE_RESOURCE_CONTROL_STRICT_MODE.swap(enable, SeqCst) != enable {
             tidb_logutil::bg_logger().info(
                 "change resource control strict mode",
-                &[tidb_log::Field::new("enable", tidb_log::Value::Bool(enable))],
+                &[tidb_log::Field::bool("enable", enable)],
             );
         }
     };
@@ -262,7 +262,7 @@ set_global! {
             crate::vars::set_global_resource_control(enable);
             tidb_logutil::bg_logger().info(
                 "set resource control",
-                &[tidb_log::Field::new("enable", tidb_log::Value::Bool(enable))],
+                &[tidb_log::Field::bool("enable", enable)],
             );
         }
     };

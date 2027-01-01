@@ -54,7 +54,7 @@ impl TableAutoId {
     }
 
     /// A table-bound AutoID service allocator; transport is shared by the process.
-    pub fn service(service: Arc<dyn tidb_autoid::AutoIdService>) -> Self {
+    pub fn service(service: Arc<tidb_autoid::cluster_auto_id::SinglePointAlloc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>) -> Self {
         Self(AutoIdAllocator::service(service))
     }
 

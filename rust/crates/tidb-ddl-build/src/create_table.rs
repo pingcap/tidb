@@ -790,7 +790,7 @@ fn handle_engine_attribute_for_create_table(attribute: String, tb_info: &mut Tab
         tidb_logutil::bg_logger().info(
             "storage class: create table with settings",
             &[
-                tidb_log::Field::new("tableID", tidb_log::Value::I64(tb_info.id)),
+                tidb_log::Field::int("tableID", tb_info.id),
                 crate::storage_class::settings_field(&settings),
             ],
         );

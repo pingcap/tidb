@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use tidb_gocontext::Context;
 use tidb_kv::Key;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::{kvrpcpb, metapb, pdpb};
 use tikv_client::pd_http;
 
@@ -282,7 +282,7 @@ pub fn is_scatter_region_finished(resp: &pdpb::GetOperatorResponse) -> Result<(b
 }
 
 fn info_fields(region: &metapb::Region) -> Field {
-    Field::new("region", Value::Str(format!("{{id: {}}}", region.id)))
+    Field::string("region", format!("{{id: {}}}", region.id))
 }
 
 impl PdSplitClient {
@@ -313,7 +313,7 @@ impl PdSplitClient {
             Err(err) => {
                 tidb_log::warn(
                     "failed to check whether need to scatter, use permissive strategy: always scatter",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 true
             }
@@ -339,8 +339,8 @@ impl PdSplitClient {
         tidb_log::info(
             "checking whether need to scatter",
             &[
-                Field::new("store", Value::I64(store_count as i64)),
-                Field::new("max-replica", Value::I64(max_replica as i64)),
+                Field::int("store", store_count as i64),
+                Field::int("max-replica", max_replica as i64),
             ],
         );
         Ok(store_count >= max_replica && store_count > 1)
@@ -351,7 +351,7 @@ impl PdSplitClient {
     pub(crate) fn scatter_regions(&self, ctx: &Context, new_regions: &[RegionInfo]) -> Result<()> {
         tidb_log::info(
             "scatter regions",
-            &[Field::new("regions", Value::I64(new_regions.len() as i64))],
+            &[Field::int("regions", new_regions.len())],
         );
         let mut regions = new_regions.to_vec();
         let res = with_retry(
@@ -363,7 +363,7 @@ impl PdSplitClient {
                 {
                     tidb_log::warn(
                         "failed to batch scatter regions, rollback to sequentially scatter",
-                        &[Field::new("error", Value::Str(err.to_string()))],
+                        &[Field::string("error", err.to_string())],
                     );
                     self.scatter_regions_sequentially(
                         ctx,
@@ -396,7 +396,7 @@ impl PdSplitClient {
             Err(err) if errors::is(err.as_ref(), &errors::ERR_PD_NOT_FULLY_SCATTER) => {
                 tidb_log::warn(
                     "some regions haven't been scattered",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 Ok(())
             }
@@ -455,7 +455,7 @@ impl PdSplitClient {
             || {
                 tidb_log::info(
                     "trying to scatter regions...",
-                    &[Field::new("remain", Value::I64(set.len() as i64))],
+                    &[Field::int("remain", set.len())],
                 );
                 let mut errs: Option<Error> = None;
                 let regions: Vec<RegionInfo> = set.values().cloned().collect();
@@ -469,7 +469,7 @@ impl PdSplitClient {
                                 tidb_log::warn(
                                     "scatter meet error cannot be retried, skipping",
                                     &[
-                                        Field::new("error", Value::Str(err.to_string())),
+                                        Field::string("error", err.to_string()),
                                         info_fields(&region.region),
                                     ],
                                 );
@@ -489,9 +489,9 @@ impl PdSplitClient {
             tidb_log::warn(
                 "Some regions haven't been scattered because errors.",
                 &[
-                    Field::new("count", Value::I64(set.len() as i64)),
-                    Field::new("error", Value::Str(err.to_string())),
-                    Field::new("failed-regions", Value::Str(ids.join(","))),
+                    Field::int("count", set.len()),
+                    Field::string("error", err.to_string()),
+                    Field::string("failed-regions", ids.join(",")),
                 ],
             );
         }
@@ -574,7 +574,7 @@ impl PdSplitClient {
             "fail to split region",
             &[
                 info_fields(&region.region),
-                Field::new("regionErr", Value::Str(text.clone())),
+                Field::string("regionErr", text.clone()),
             ],
         );
         *split_errors = Some(multierr_append(
@@ -602,7 +602,7 @@ impl PdSplitClient {
                 };
                 tidb_log::info(
                     "find new leader",
-                    &[Field::new("new leader", Value::U64(leader.id))],
+                    &[Field::uint("new leader", leader.id)],
                 );
                 // Go rebinds its local `regionInfo` here: the next attempt
                 // still sends to the caller's region.
@@ -611,9 +611,9 @@ impl PdSplitClient {
             tidb_log::info(
                 "split region meet not leader error, retrying",
                 &[
-                    Field::new("retry times", Value::I64(retry as i64)),
-                    Field::new("regionID", Value::U64(logged.region.id)),
-                    Field::new("new leader", Value::Str(format!("{:?}", logged.leader))),
+                    Field::int("retry times", retry as i64),
+                    Field::uint("regionID", logged.region.id),
+                    Field::string("new leader", format!("{:?}", logged.leader)),
                 ],
             );
             return (true, Ok(None));
@@ -622,9 +622,9 @@ impl PdSplitClient {
             tidb_log::warn(
                 "a error occurs on split region",
                 &[
-                    Field::new("retry times", Value::I64(retry as i64)),
-                    Field::new("regionID", Value::U64(region.region.id)),
-                    Field::new("error", Value::Str(region_err.message.clone())),
+                    Field::int("retry times", retry as i64),
+                    Field::uint("regionID", region.region.id),
+                    Field::string("error", region_err.message.clone()),
                 ],
             );
             return (true, Ok(None));
@@ -743,8 +743,8 @@ impl PdSplitClient {
                                 tidb_log::warn(
                                     "wait for split failed",
                                     &[
-                                        Field::new("regionID", Value::U64(r.region.id)),
-                                        Field::new("error", Value::Str(err.to_string())),
+                                        Field::uint("regionID", r.region.id),
+                                        Field::string("error", err.to_string()),
                                     ],
                                 );
                             }
@@ -835,7 +835,7 @@ impl PdSplitClient {
                 tidb_log::info(
                     "paginate scan regions",
                     &[
-                        Field::new("count", Value::I64(regions.len() as i64)),
+                        Field::int("count", regions.len()),
                         crate::logutil::key("start", &scan_start),
                         crate::logutil::key("end", &scan_end),
                     ],
@@ -869,8 +869,8 @@ impl PdSplitClient {
                                     tidb_log::warn(
                                         "split and scatter region meet error, will retry",
                                         &[
-                                            Field::new("region_id", Value::U64(region.region.id)),
-                                            Field::new("error", Value::Str(err.to_string())),
+                                            Field::uint("region_id", region.region.id),
+                                            Field::string("error", err.to_string()),
                                         ],
                                     );
                                     retry_split_keys.lock().unwrap().extend(keys);
@@ -881,14 +881,8 @@ impl PdSplitClient {
                                         tidb_log::warn(
                                             "split key count and new region count mismatch",
                                             &[
-                                                Field::new(
-                                                    "new region count",
-                                                    Value::I64(new_regions.len() as i64),
-                                                ),
-                                                Field::new(
-                                                    "split key count",
-                                                    Value::I64(keys.len() as i64),
-                                                ),
+                                                Field::int("new region count", new_regions.len()),
+                                                Field::int("split key count", keys.len()),
                                             ],
                                         );
                                     }
@@ -958,7 +952,7 @@ impl PdSplitClient {
                 if let Err(err) = self.wait_regions_split(ctx, &batch) {
                     tidb_log::warn(
                         "wait regions split failed, will continue anyway",
-                        &[Field::new("error", Value::Str(err.to_string()))],
+                        &[Field::string("error", err.to_string())],
                     );
                 }
                 if let Some(err) = ctx.err() {
@@ -968,7 +962,7 @@ impl PdSplitClient {
                     if let Err(err) = self.scatter_regions(ctx, &batch) {
                         tidb_log::warn(
                             "scatter regions failed, will continue anyway",
-                            &[Field::new("error", Value::Str(err.to_string()))],
+                            &[Field::string("error", err.to_string())],
                         );
                     }
                 }
@@ -1054,9 +1048,9 @@ impl SplitAndScatter for PdSplitClient {
                         tidb_log::info(
                             "retried many times to wait for scattering regions, checking operator",
                             &[
-                                Field::new("retryCnt", Value::I64(retry_cnt)),
-                                Field::new("firstRegionID", Value::U64(region_id)),
-                                Field::new("response", Value::Str(format!("{resp:?}"))),
+                                Field::int("retryCnt", retry_cnt),
+                                Field::uint("firstRegionID", region_id),
+                                Field::string("response", format!("{resp:?}")),
                             ],
                         );
                     }
@@ -1072,7 +1066,7 @@ impl SplitAndScatter for PdSplitClient {
                                     "wait for scatter region encountered non-retryable error",
                                     &[
                                         info_fields(&region.region),
-                                        Field::new("error", Value::Str(err.to_string())),
+                                        Field::string("error", err.to_string()),
                                     ],
                                 );
                                 need_recheck.extend(regions[i..].iter().cloned());
@@ -1082,7 +1076,7 @@ impl SplitAndScatter for PdSplitClient {
                                 "wait for scatter region encountered error, will retry again",
                                 &[
                                     info_fields(&region.region),
-                                    Field::new("error", Value::Str(err.to_string())),
+                                    Field::string("error", err.to_string()),
                                 ],
                             );
                             need_recheck.push(region.clone());

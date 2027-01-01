@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use tidb_lightning_log::Logger;
-use tidb_log::{Field, Level, Value};
+use tidb_log::{Field, Level};
 use tidb_logutil::zap_error;
 
 /// Go `StoreHelper`: what the engine manager needs of the store.
@@ -148,7 +148,7 @@ impl EngineManager {
         let engines: Vec<_> = self.engines.lock().unwrap().keys().copied().collect();
         let task = self
             .logger
-            .with(&[Field::new("engineCount", Value::I64(engines.len() as i64))])
+            .with(&[Field::int("engineCount", engines.len())])
             .begin(Level::Info, "cleanup all local engines");
         let mut errors = Vec::new();
         for id in engines {

@@ -65,10 +65,7 @@ impl<S: StoreClient> BackendCtx for MockBackendCtx<S> {
             if let Err(error) = commit_mem_buffer(transaction, &self.buffer, Vec::new()) {
                 tidb_log::warn(
                     "mock backend ctx unregister",
-                    &[tidb_log::Field::new(
-                        "error",
-                        tidb_log::Value::Str(error.message.clone()),
-                    )],
+                    &[tidb_log::Field::string("error", error.message.clone())],
                 );
             }
         }

@@ -306,12 +306,7 @@ fn auto_analyze_fills_missing_partition_statistics_like_go() {
         "ANALYZE TABLE missing_partition_stats PARTITION p1",
     );
 
-    factory.handle_auto_analyze_tick(true, Duration::ZERO);
-    let refresher = factory.auto_analyze_refresher(Duration::ZERO);
-    refresher
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .wait_auto_analyze_finished_for_test();
+    assert!(factory.handle_auto_analyze(Duration::ZERO));
 
     let meta = displayed(rows(
         &mut session,

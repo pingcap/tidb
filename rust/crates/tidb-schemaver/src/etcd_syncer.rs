@@ -46,7 +46,7 @@ use prometheus::HistogramVec;
 use tidb_domain_serverinfo::serverinfo_syncer::{
     delete_key_from_etcd, join_host_port,
 };
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_ddl_util::watcher::Watcher;
 use tidb_ddl_util::{log_put_kv_failed, put_kv_to_etcd};
 use tidb_pd_client::{EtcdClient, WatchOptions, KEY_OP_RETRY_INTERVAL};
@@ -404,12 +404,12 @@ impl EtcdSyncer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let job_fields = [
-            Field::new("ddl job id", Value::I64(job_id)),
-            Field::new("ver", Value::I64(latest_ver)),
+            Field::int("ddl job id", job_id),
+            Field::int("ver", latest_ver),
         ];
         match info {
             Some(info) => {
-                let mut fields = vec![Field::new("info", Value::Str(info))];
+                let mut fields = vec![Field::string("info", info)];
                 fields.extend(job_fields);
                 ddl_logger().info("syncer check all versions, someone is not synced", &fields)
             }
@@ -674,8 +674,8 @@ impl EtcdSyncer {
             ddl_logger().error(
                 "invalid job version kv",
                 &[
-                    Field::new("kv", Value::Str(kv)),
-                    Field::new("type", Value::Str(event_type.to_owned())),
+                    Field::string("kv", kv),
+                    Field::string("type", event_type),
                 ],
             );
             return;
@@ -736,8 +736,8 @@ fn is_updated_latest_version(
             ddl_logger().info(
                 "syncer check all versions, convert value to int failed, continue checking.",
                 &[
-                    Field::new("ddl", Value::Str(key.to_owned())),
-                    Field::new("value", Value::Str(val.to_owned())),
+                    Field::string("ddl", key),
+                    Field::string("value", val),
                     zap_error(error),
                 ],
             );
@@ -749,9 +749,9 @@ fn is_updated_latest_version(
             ddl_logger().info(
                 "syncer check all versions, someone is not synced, continue checking",
                 &[
-                    Field::new("ddl", Value::Str(key.to_owned())),
-                    Field::new("currentVer", Value::I64(ver)),
-                    Field::new("latestVer", Value::I64(latest_ver)),
+                    Field::string("ddl", key),
+                    Field::int("currentVer", ver),
+                    Field::int("latestVer", latest_ver),
                 ],
             );
         }

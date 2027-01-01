@@ -284,8 +284,8 @@ fn warn_unlock(err: Option<tidb_objstore::Error>) {
         tidb_log::warn(
             "Failed to unlock a lock, you may need to manually delete it.",
             &[
-                tidb_log::Field::new("pid", tidb_log::Value::U64(u64::from(std::process::id()))),
-                tidb_log::Field::new("error", tidb_log::Value::Str(err.to_string())),
+                tidb_log::Field::uint("pid", std::process::id()),
+                tidb_log::Field::string("error", err.to_string()),
             ],
         );
     }

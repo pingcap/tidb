@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use tidb_goruntime::chan::{Receiver, SendUnlessError, Sender, TrySendError, bounded};
 use tidb_goruntime::select_biased;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 use tidb_metrics::timer::timer_hook_worker_counter;
 use prometheus::Counter;
@@ -226,8 +226,8 @@ impl HookWorker {
 
     fn logger_fields(&self) -> Vec<Field> {
         vec![
-            Field::new("groupID", Value::Str(self.group_id.clone())),
-            Field::new("hookClass", Value::Str(self.hook_class.clone())),
+            Field::string("groupID", self.group_id.clone()),
+            Field::string("hookClass", self.hook_class.clone()),
         ]
     }
 

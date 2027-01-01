@@ -440,8 +440,8 @@ fn split_by_colon(line: &str) -> (Vec<String>, Vec<String>) {
         tidb_logutil::bg_logger().warn(
             "slow query parse slow log error",
             &[
-                tidb_log::Field::new("field_count", tidb_log::Value::I64(fields.len() as i64)),
-                tidb_log::Field::new("value_count", tidb_log::Value::I64(values.len() as i64)),
+                tidb_log::Field::int("field_count", fields.len()),
+                tidb_log::Field::int("value_count", values.len()),
                 tidb_log::Field::string("Log", line),
             ],
         );
@@ -984,7 +984,7 @@ impl Parser<'_> {
             };
             tidb_logutil::bg_logger().warn(
                 "slow query parse slow log panic",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
+                &[tidb_log::Field::string("error", error.clone())],
             );
             error
         })

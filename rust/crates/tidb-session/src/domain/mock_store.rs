@@ -80,8 +80,8 @@ impl MockStoreDomain {
         let pool = factory.advanced_sys_session_pool();
         tidb_stats_handle_syncload::real_tikv_stats::load_needed_histograms(
             &tidb_domain_core::sys_session::StatsPool { session_pool: Some(&pool) },
-            &crate::domain::real_tikv_node::schema_following::current_stats_targets(&factory.catalog)?,
-            &factory.stats,
+            &factory.catalog.get_latest(),
+            factory.stats_handle().cache(),
         )
         .map_err(|error| error.to_string())
     }
@@ -546,16 +546,16 @@ impl NodeConn {
         Ok(())
     }
 
-    /// columns its sessions recorded into `mysql.column_stats_usage`.
+    /// Go `dom.StatsHandle().Usage().DumpColStatsUsageToKV()`.
     #[cfg(test)]
-    pub(crate) fn dump_col_stats_usage(&self) -> Result<(), String> {
+    pub(crate) fn dump_col_stats_usage(&self) -> Result<(), tidb_terror::MysqlError> {
         self.mock_store()
             .stack
             .factory
-            .dump_col_stats_usage_to_kv()
+            .stats_handle().usage().dump_col_stats_usage_to_kv()
     }
 
-    /// removes the observer).
+    /// Installs the observer of the store's requests (`None` removes it).
     #[cfg(test)]
     pub(crate) fn set_store_send_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>) {
         self.mock_store().stack.rpc.set_send_hook(hook);

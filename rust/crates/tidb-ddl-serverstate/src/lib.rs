@@ -191,10 +191,7 @@ impl EtcdSyncer {
                     tidb_ddl_logutil::ddl_logger().info(
                         "get key failed",
                         &[
-                            Field::new(
-                                "key",
-                                Value::Str(self.path.clone()),
-                            ),
+                            Field::string("key", self.path.clone()),
                             Field::new(
                                 "error",
                                 Value::Error {
@@ -262,10 +259,7 @@ impl Syncer for EtcdSyncer {
             tidb_ddl_logutil::ddl_logger().warn(
                 "get global state failed",
                 &[
-                    Field::new(
-                        "key",
-                        Value::Str(self.path.clone()),
-                    ),
+                    Field::string("key", self.path.clone()),
                     Field::new("value", Value::ByteString(value)),
                     Field::new(
                         "error",

@@ -25,7 +25,7 @@ use std::time::Duration;
 use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::logbackup;
 
 use super::advancer_env::{FlushEventStream, LogBackupService, TiKVClusterMeta};
@@ -127,8 +127,8 @@ impl FlushSubscriber {
         tidb_log::info(
             "Clearing.",
             &[
-                Field::new("category", Value::Str("log backup flush subscriber".into())),
-                Field::new("timeout", Value::Str(format!("{timeout:?}"))),
+                Field::string("category", "log backup flush subscriber"),
+                Field::string("timeout", format!("{timeout:?}")),
             ],
         );
         let (cx, cancel) = Context::with_timeout(&Context::background(), timeout);
@@ -154,9 +154,9 @@ impl FlushSubscriber {
                 tidb_log::warn(
                     "Meet error.",
                     &[
-                        Field::new("category", Value::Str("log backup flush subscriber".into())),
-                        Field::new("error", Value::Str(err.to_string())),
-                        Field::new("store", Value::U64(*id)),
+                        Field::string("category", "log backup flush subscriber"),
+                        Field::string("error", err.to_string()),
+                        Field::uint("store", *id),
                     ],
                 );
                 if retry {
@@ -164,17 +164,17 @@ impl FlushSubscriber {
                         tidb_log::warn(
                             "failed to clear cached store connection before retrying subscription",
                             &[
-                                Field::new("category", Value::Str("log backup flush subscriber".into())),
-                                Field::new("store", Value::U64(*id)),
-                                Field::new("error", Value::Str(err.to_string())),
+                                Field::string("category", "log backup flush subscriber"),
+                                Field::uint("store", *id),
+                                Field::string("error", err.to_string()),
                             ],
                         );
                     }
                     tidb_log::info(
                         "retry connecting to store to add subscription",
                         &[
-                            Field::new("category", Value::Str("log backup flush subscriber".into())),
-                            Field::new("store", Value::U64(*id)),
+                            Field::string("category", "log backup flush subscriber"),
+                            Field::uint("store", *id),
                         ],
                     );
                     sub.connect(&self.master_ctx, self.dialer.as_ref());
@@ -200,8 +200,8 @@ impl FlushSubscriber {
             tidb_log::info(
                 "Removing subscription.",
                 &[
-                    Field::new("category", Value::Str("log backup subscription manager".into())),
-                    Field::new("store", Value::U64(store)),
+                    Field::string("category", "log backup subscription manager"),
+                    Field::uint("store", store),
                 ],
             );
             subs.close(ctx);
@@ -276,10 +276,10 @@ impl Subscription {
         tidb_log::info(
             "Adding subscription.",
             &[
-                Field::new("category", Value::Str("log backup subscription manager".into())),
-                Field::new("store", Value::U64(self.store_id)),
-                Field::new("boot", Value::U64(self.store_boot_at)),
-                Field::new("client-id", Value::Str(client_id.clone())),
+                Field::string("category", "log backup subscription manager"),
+                Field::uint("store", self.store_id),
+                Field::uint("boot", self.store_boot_at),
+                Field::string("client-id", client_id.clone()),
             ],
         );
         // Stop the old worker first, so an error it yields while stopping
@@ -362,8 +362,8 @@ impl Listener {
                     tidb_log::warn(
                         "Listen idle timeout.",
                         &[
-                            Field::new("store", Value::U64(self.store_id)),
-                            Field::new("idle-timeout", Value::Str(format!("{:?}", self.idle_timeout))),
+                            Field::uint("store", self.store_id),
+                            Field::string("idle-timeout", format!("{:?}", self.idle_timeout)),
                         ],
                     );
                     self.cancel.cancel();
@@ -378,8 +378,8 @@ impl Listener {
         tidb_log::info(
             "Listen starting.",
             &[
-                Field::new("store", Value::U64(store_id)),
-                Field::new("idle-timeout", Value::Str(format!("{:?}", self.idle_timeout))),
+                Field::uint("store", store_id),
+                Field::string("idle-timeout", format!("{:?}", self.idle_timeout)),
             ],
         );
         let (activity_tx, activity_rx) = tidb_goruntime::chan::bounded::<()>(1);
@@ -398,7 +398,7 @@ impl Listener {
                 let msg = tidb_goruntime::recovered::sprint(&*p);
                 tidb_log::warn(
                     "Subscriber paniked.",
-                    &[Field::new("store", Value::U64(store_id)), Field::new("panic-data", Value::Str(msg.clone()))],
+                    &[Field::uint("store", store_id), Field::string("panic-data", msg.clone())],
                 );
                 Subscription::emit_error(
                     &self.err,
@@ -431,7 +431,7 @@ impl Listener {
                 Err(err) => {
                     tidb_log::info(
                         "Listen stopped.",
-                        &[Field::new("store", Value::U64(store_id)), Field::new("error", Value::Str(err.to_string()))],
+                        &[Field::uint("store", store_id), Field::string("error", err.to_string())],
                     );
                     Subscription::emit_error(&self.err, errors::annotate(err, format!("while receiving from store id {store_id}")));
                     return;
@@ -439,7 +439,7 @@ impl Listener {
             };
             let _ = activity.try_send(());
             let event_count = msg.events.len();
-            tidb_log::debug("Sending events.", &[Field::new("size", Value::U64(event_count as u64))]);
+            tidb_log::debug("Sending events.", &[Field::uint("size", event_count as u64)]);
             for m in msg.events {
                 let start = match decode_key(&m.start_key) {
                     Ok(k) => k,
@@ -447,11 +447,8 @@ impl Listener {
                         tidb_log::warn(
                             "start key not encoded, skipping",
                             &[
-                                Field::new(
-                                    "event",
-                                    Value::Str(tidb_redact::key_owned(&m.start_key)),
-                                ),
-                                Field::new("error", Value::Str(err)),
+                                Field::string("event", tidb_redact::key_owned(&m.start_key)),
+                                Field::string("error", err),
                             ],
                         );
                         continue;
@@ -463,11 +460,8 @@ impl Listener {
                         tidb_log::warn(
                             "end key not encoded, skipping",
                             &[
-                                Field::new(
-                                    "event",
-                                    Value::Str(tidb_redact::key_owned(&m.end_key)),
-                                ),
-                                Field::new("error", Value::Str(err)),
+                                Field::string("event", tidb_redact::key_owned(&m.end_key)),
+                                Field::string("error", err),
                             ],
                         );
                         continue;
@@ -478,7 +472,7 @@ impl Listener {
                 tidb_goruntime::select! {
                     send(self.output, evt) -> _ => {}
                     recv(ctx.done()) -> _ => {
-                        tidb_log::warn("Context canceled while sending events.", &[Field::new("store", Value::U64(store_id))]);
+                        tidb_log::warn("Context canceled while sending events.", &[Field::uint("store", store_id)]);
                         if idle_timed_out.load(Ordering::SeqCst) {
                             Subscription::emit_error(
                                 &self.err,

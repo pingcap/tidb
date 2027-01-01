@@ -66,7 +66,7 @@ fn set_first_err(first_error: &mut Result<(), ExecError>, new_error: Result<(), 
         tidb_logutil::bg_logger().error(
             "cte got error",
             &[
-                tidb_log::Field::new("err", tidb_log::Value::Str(error.error_string())),
+                tidb_log::Field::string("err", error.error_string()),
                 tidb_log::Field::string("extra msg", message),
             ],
         );

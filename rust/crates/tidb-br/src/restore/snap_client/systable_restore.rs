@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use tidb_ast::CiString;
 use tidb_datatype::FieldTypeFlags;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::{ColumnInfo, TableInfo};
 use tidb_mysql::consts::{SysDB, SystemDB, WorkloadSchema};
 use tidb_table_filter::Filter;
@@ -313,7 +313,7 @@ fn remove_user_resource_group(
         }
         tidb_log::warn(
             "remove resource group meta failed, please ensure target cluster is newer than v6.6.0",
-            &[Field::new("error", Value::Str(err.to_string()))],
+            &[Field::string("error", err.to_string())],
         );
     }
     Ok(())
@@ -467,21 +467,21 @@ impl SnapClient {
         if !f.match_schema(sys_db) || !self.with_sys_table() {
             tidb_log::info(
                 "system database filtered out",
-                &[Field::new("database", Value::Str(sys_db.into()))],
+                &[Field::string("database", sys_db)],
             );
             return Ok(());
         }
         let Some(origin) = self.databases.get(&temporary_db_name(sys_db)) else {
             tidb_log::info(
                 "system database not backed up, skipping",
-                &[Field::new("database", Value::Str(sys_db.into()))],
+                &[Field::string("database", sys_db)],
             );
             return Ok(());
         };
         let Some(db) = self.get_system_database_by_name(sys_db)? else {
             tidb_log::warn(
                 "target database not exist, aborting",
-                &[Field::new("database", Value::Str(sys_db.into()))],
+                &[Field::string("database", sys_db)],
             );
             return Ok(());
         };
@@ -498,8 +498,8 @@ impl SnapClient {
                 tidb_log::warn(
                     "error during merging temporary tables into system tables",
                     &[
-                        Field::new("error", Value::Str(err.to_string())),
-                        Field::new("table", Value::Str(name.to_string())),
+                        Field::string("error", err.to_string()),
+                        Field::string("table", name.to_string()),
                     ],
                 );
                 return Err(errors::annotate(
@@ -568,7 +568,7 @@ impl SnapClient {
                     Err(serr) => {
                         tidb_log::warn(
                             "failed to delete duplicated pseudo binding",
-                            &[Field::new("error", Value::Str(serr.to_string()))],
+                            &[Field::string("error", serr.to_string())],
                         );
                         err = append_err(
                             err,
@@ -597,12 +597,12 @@ impl SnapClient {
         let exec_sql = |ctx: &Context, sql: &str| -> Result<()> {
             let fields = |err: Option<&errors::Error>| {
                 let mut f = vec![
-                    Field::new("table", Value::Str(table_name.into())),
-                    Field::new("database", Value::Str(db.name.to_string())),
-                    Field::new("sql", Value::Str(sql.into())),
+                    Field::string("table", table_name),
+                    Field::string("database", db.name.to_string()),
+                    Field::string("sql", sql),
                 ];
                 if let Some(e) = err {
-                    f.push(Field::new("error", Value::Str(e.to_string())));
+                    f.push(Field::string("error", e.to_string()));
                 }
                 f
             };
@@ -631,8 +631,8 @@ impl SnapClient {
             tidb_log::info(
                 "replace into existing table",
                 &[
-                    Field::new("table", Value::Str(table_name.into())),
-                    Field::new("schema", Value::Str(db.name.to_string())),
+                    Field::string("table", table_name),
+                    Field::string("schema", db.name.to_string()),
                 ],
             );
             if self.privilege_table_rows_collate_compatibility {
@@ -673,7 +673,7 @@ impl SnapClient {
         let database = temporary_db_name(origin_db).to_lowercase();
         tidb_log::debug(
             "dropping temporary database",
-            &[Field::new("database", Value::Str(database.clone()))],
+            &[Field::string("database", database.clone())],
         );
         let sql = format!("DROP DATABASE IF EXISTS {}", enclose_name(&database));
         let res = self
@@ -683,8 +683,8 @@ impl SnapClient {
             tidb_log::warn(
                 "failed to drop temporary database, it should be dropped manually",
                 &[
-                    Field::new("database", Value::Str(database)),
-                    Field::new("error", Value::Str(err.to_string())),
+                    Field::string("database", database),
+                    Field::string("error", err.to_string()),
                 ],
             );
         }
@@ -718,7 +718,7 @@ pub fn check_sys_table_compatibility(
         let Ok(ti) = get_table_schema(dom, sys_db.original(), backup_ti.name.original()) else {
             tidb_log::error(
                 "missing table on target cluster",
-                &[Field::new("table", Value::Str(backup_ti.name.to_string()))],
+                &[Field::string("table", backup_ti.name.to_string())],
             );
             return Err(errors::annotate(
                 errors::new(&ERR_RESTORE_INCOMPATIBLE_SYS),
@@ -744,11 +744,8 @@ pub fn check_sys_table_compatibility(
                     tidb_log::warn(
                         "missing column in backup data",
                         &[
-                            Field::new("table", Value::Str(backup_ti.name.to_string())),
-                            Field::new(
-                                "col",
-                                Value::Str(format!("{} {}", col.name, col.field_type)),
-                            ),
+                            Field::string("table", backup_ti.name.to_string()),
+                            Field::string("col", format!("{} {}", col.name, col.field_type)),
                         ],
                     );
                     can_load_physical = false;
@@ -774,8 +771,8 @@ pub fn check_sys_table_compatibility(
                 tidb_log::warn(
                     "nullable column in backup data is NOT NULL in cluster",
                     &[
-                        Field::new("table", Value::Str(backup_ti.name.to_string())),
-                        Field::new("col", Value::Str(format!("{} {}", col.name, col.field_type))),
+                        Field::string("table", backup_ti.name.to_string()),
+                        Field::string("col", format!("{} {}", col.name, col.field_type)),
                     ],
                 );
                 backup_field_type = backup_field_type.with_added_flags(FieldTypeFlags::NOT_NULL);

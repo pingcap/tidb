@@ -564,7 +564,7 @@ fn match_identity_with_variants(
     user: &mut String,
     host: &str,
 ) -> Result<(), MysqlError> {
-    let log = |name: &str, value: &str| tidb_log::Field::new(name, tidb_log::Value::Str(value.to_owned()));
+    let log = |name: &str, value: &str| tidb_log::Field::string(name, value);
     for variant in policy.get_username_variants(user) {
         if users.match_identity(&variant, host).is_some() {
             tidb_logutil::bg_logger().info(
@@ -1355,13 +1355,13 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
 
     /// Go `clientConn.handleHandshakeError`: a refused or broken handshake.
     fn handle_handshake_error(&mut self, error: &MysqlConnectionError) {
-        use tidb_log::{Field, Value};
+        use tidb_log::Field;
         let text = match error {
             MysqlConnectionError::Sql(error) => error.error_string(),
             error => error.to_string(),
         };
         self.on_extension_conn_event(tidb_extension::ConnEventTp::HandshakeRejected, Some(text));
-        let remote_addr = Field::new("remote addr", Value::Str(self.peer.remote_addr()));
+        let remote_addr = Field::string("remote addr", self.peer.remote_addr());
         match error {
             MysqlConnectionError::Packet(PacketError::EndOfStream) => self.logger.debug("EOF", &[remote_addr]),
             MysqlConnectionError::Sql(refused) if refused.code == tidb_errno::errcode::ErrConCount => {
@@ -1475,8 +1475,8 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             self.logger.warn(
                 "account verification failed during connection reset",
                 &[
-                    tidb_log::Field::new("user", tidb_log::Value::Str(current.username().to_owned())),
-                    tidb_log::Field::new("host", tidb_log::Value::Str(current.host().to_owned())),
+                    tidb_log::Field::string("user", current.username()),
+                    tidb_log::Field::string("host", current.host()),
                     crate::zap_error(error.error_string()),
                 ],
             );
@@ -1533,7 +1533,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
                     "failed to increase the count of connections",
                     &[
                         crate::zap_error(error.error_string()),
-                        tidb_log::Field::new("remote addr", tidb_log::Value::Str(self.peer.remote_addr())),
+                        tidb_log::Field::string("remote addr", self.peer.remote_addr()),
                     ],
                 );
                 return Ok(self.report(ConnectionExit::SessionRejected));
@@ -1584,8 +1584,8 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         self.logger.error(
             "connection running loop panic",
             &[
-                tidb_log::Field::new("lastSQL", tidb_log::Value::Str(last_sql)),
-                tidb_log::Field::new("err", tidb_log::Value::Str(message.clone())),
+                tidb_log::Field::string("lastSQL", last_sql),
+                tidb_log::Field::string("err", message.clone()),
                 crate::zap_stack(),
             ],
         );
@@ -1705,7 +1705,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
                     "read packet timeout, close this connection",
                     &[
                         tidb_log::Field::duration("idle", start.elapsed()),
-                        tidb_log::Field::new("waitTimeout", tidb_log::Value::U64(wait_timeout.as_secs())),
+                        tidb_log::Field::uint("waitTimeout", wait_timeout.as_secs()),
                         crate::zap_error(io),
                     ],
                 );
@@ -1776,7 +1776,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         error: &MysqlConnectionError,
         identity: Option<tidb_terror::TerrorIdentity>,
     ) {
-        use tidb_log::{Field, Value};
+        use tidb_log::Field;
         // Go `logutil.Logger(ctx)`.
         let alias = self.ctx.as_ref().expect("an open session").session_alias();
         let logger = tidb_logutil::with_session_alias(&self.logger, alias);
@@ -1811,21 +1811,18 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         logger.warn(
             "command dispatched failed",
             &[
-                Field::new("connInfo", Value::Str(conn_info)),
-                Field::new("command", Value::Str(command_name(command[0]).unwrap_or_default().to_owned())),
-                Field::new("status", Value::Str(status)),
-                Field::new("sql", Value::Str(sql)),
-                Field::new(
+                Field::string("connInfo", conn_info),
+                Field::string("command", command_name(command[0]).unwrap_or_default()),
+                Field::string("status", status),
+                Field::string("sql", sql),
+                Field::string(
                     "txn_mode",
-                    Value::Str(session.map_or_else(|| "OPTIMISTIC".to_owned(), |session| session.get_readable_txn_mode())),
+                    session.map_or_else(|| "OPTIMISTIC".to_owned(), |session| session.get_readable_txn_mode()),
                 ),
-                Field::new(
-                    "timestamp",
-                    Value::U64(session.map_or(0, |session| session.dispatch_failure_timestamp())),
-                ),
-                Field::new(
+                Field::uint("timestamp", session.map_or(0, |session| session.dispatch_failure_timestamp())),
+                Field::string(
                     "err",
-                    Value::Str(session.map_or_else(|| error.clone(), |session| session.err_str_for_log(&error, identity))),
+                    session.map_or_else(|| error.clone(), |session| session.err_str_for_log(&error, identity)),
                 ),
             ],
         );
@@ -2355,12 +2352,12 @@ fn log_connection_event<S: QuerySession>(
     tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id).info(
         "connection event",
         &[
-            tidb_log::Field::new("event", tidb_log::Value::Str(event.to_owned())),
-            tidb_log::Field::new("user", tidb_log::Value::Str(engine.session_user_for_log())),
-            tidb_log::Field::new("remoteAddr", tidb_log::Value::Str(peer.remote_addr())),
-            tidb_log::Field::new("connectionType", tidb_log::Value::Str(conn_type.to_owned())),
-            tidb_log::Field::new("tlsVersion", tidb_log::Value::Str(tls_version)),
-            tidb_log::Field::new("cipherSuite", tidb_log::Value::Str(cipher_suite)),
+            tidb_log::Field::string("event", event),
+            tidb_log::Field::string("user", engine.session_user_for_log()),
+            tidb_log::Field::string("remoteAddr", peer.remote_addr()),
+            tidb_log::Field::string("connectionType", conn_type),
+            tidb_log::Field::string("tlsVersion", tls_version),
+            tidb_log::Field::string("cipherSuite", cipher_suite),
         ],
     );
 }
@@ -2441,7 +2438,7 @@ fn connection_panic_message(payload: Box<dyn std::any::Any + Send>, connection_i
     tidb_logutil::with_conn_id(&tidb_logutil::bg_logger(), connection_id).error(
         "connection running loop panic",
         &[
-            tidb_log::Field::new("err", tidb_log::Value::Str(message.clone())),
+            tidb_log::Field::string("err", message.clone()),
             crate::zap_stack(),
         ],
     );

@@ -165,14 +165,14 @@ fn ttl_job_trigger_response(r: &Request<'_>) -> Result<String, String> {
         Ok(body) => tidb_logutil::bg_logger().info(
             "trigger TTL job manually successfully",
             &[
-                tidb_log::Field::new("dbName", tidb_log::Value::Str(db_name)),
-                tidb_log::Field::new("tableName", tidb_log::Value::Str(table_name)),
+                tidb_log::Field::string("dbName", db_name),
+                tidb_log::Field::string("tableName", table_name),
                 tidb_log::Field::new("response", tidb_log::Value::Reflect(body.clone())),
             ],
         ),
         Err(error) => tidb_logutil::bg_logger().error(
             "failed to trigger new TTL job",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
+            &[tidb_log::Field::string("error", error.clone())],
         ),
     }
     response
@@ -417,10 +417,7 @@ fn traceevent_response(body: &str) -> axum::response::Response {
     }
     tidb_logutil::bg_logger().info(
         "http api /debug/traceevent called",
-        &[tidb_log::Field::new(
-            "config",
-            tidb_log::Value::Str(serde_json::to_string(&config).unwrap_or_default()),
-        )],
+        &[tidb_log::Field::string("config", serde_json::to_string(&config).unwrap_or_default())],
     );
     let (events_tx, events_rx) = tidb_goruntime::chan::bounded(256);
     let recorder = match tidb_traceevent::start_http_flight_recorder(events_tx, config) {
@@ -477,7 +474,7 @@ fn ddl_hook_response(r: &Request<'_>) -> Result<String, String> {
                 };
                 tidb_logutil::bg_logger().info(
                     "on job run before",
-                    &[tidb_log::Field::new("job", tidb_log::Value::Str(job.to_string()))],
+                    &[tidb_log::Field::string("job", job.to_string())],
                 );
                 // Only block the ctc type ddl here.
                 if job.type_ != tidb_model::ActionType::ACTION_MODIFY_COLUMN {
@@ -502,7 +499,7 @@ fn ddl_hook_response(r: &Request<'_>) -> Result<String, String> {
     }
     tidb_logutil::bg_logger().info(
         "change ddl hook success",
-        &[tidb_log::Field::new("to_ddl_hook", tidb_log::Value::Str(hook))],
+        &[tidb_log::Field::string("to_ddl_hook", hook)],
     );
     Ok("\"success!\"".to_owned())
 }
@@ -532,7 +529,7 @@ fn test_handler_response(r: &Request<'_>) -> Result<String, String> {
             .map_err(|_| format!("parse safePoint({safe_point}) failed"))?;
         tidb_logutil::bg_logger().info(
             "start resolving locks",
-            &[tidb_log::Field::new("safePoint", tidb_log::Value::U64(parsed))],
+            &[tidb_log::Field::uint("safePoint", parsed)],
         );
         let resolve_locks = r.server.gc_resolve_locks.as_ref().ok_or_else(|| "resolveLocks failed: no store".to_owned())?;
         resolve_locks(parsed).map_err(|error| format!("resolveLocks failed: {error}"))?;
@@ -879,14 +876,14 @@ fn covdata_response() -> axum::response::Response {
 /// Go `withProfilingRequestLog`.
 fn with_profiling_request_log(r: &Request<'_>) {
     let mut fields = vec![
-        tidb_log::Field::new("method", tidb_log::Value::Str(r.method.to_owned())),
-        tidb_log::Field::new("path", tidb_log::Value::Str(r.path.to_owned())),
-        tidb_log::Field::new("remote-addr", tidb_log::Value::Str(r.peer.remote_addr.clone())),
+        tidb_log::Field::string("method", r.method),
+        tidb_log::Field::string("path", r.path),
+        tidb_log::Field::string("remote-addr", r.peer.remote_addr.clone()),
     ];
     for key in ["seconds", "debug", "gc"] {
         let value = query_value(r.query, key);
         if !value.is_empty() {
-            fields.push(tidb_log::Field::new(key, tidb_log::Value::Str(value)));
+            fields.push(tidb_log::Field::string(key, value));
         }
     }
     tidb_logutil::bg_logger().info("profiling request received", &fields);
@@ -936,7 +933,7 @@ fn debug_zip_response(r: &Request<'_>) -> axum::response::Response {
         .and_then(|()| zw.create_file("version", tidb_printer::get_tidb_info().as_bytes()))
         .and_then(|()| zw.close());
     if let Err(error) = written {
-        tidb_logutil::bg_logger().error("write debug zip", &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))]);
+        tidb_logutil::bg_logger().error("write debug zip", &[tidb_log::Field::string("error", error.to_string())]);
     }
     axum::http::Response::builder()
         .status(200)
@@ -985,7 +982,7 @@ fn plan_replayer_response(r: &Request<'_>) -> axum::response::Response {
         // statistics to be injected at download time."
         tidb_logutil::bg_logger().warn(
             "legacy plan replayer capture file may have no statistics",
-            &[tidb_log::Field::new("filename", tidb_log::Value::Str(name.to_owned()))],
+            &[tidb_log::Field::string("filename", name)],
         );
     }
     let file = DownloadFile {
@@ -1088,8 +1085,8 @@ fn handle_download_file(file: &DownloadFile, r: &Request<'_>) -> axum::response:
                 tidb_logutil::bg_logger().warn(
                     "forward request failed",
                     &[
-                        tidb_log::Field::new("remote-addr", tidb_log::Value::Str(remote_addr)),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                        tidb_log::Field::string("remote-addr", remote_addr),
+                        tidb_log::Field::string("error", error.to_string()),
                     ],
                 );
                 continue;
@@ -2355,7 +2352,7 @@ fn labels_response(
             if let Err(error) = syncer.update_server_label(&labels) {
                 tidb_logutil::bg_logger().error(
                     "update etcd labels failed",
-                    &[labels_field(&config.labels), tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[labels_field(&config.labels), tidb_log::Field::string("error", error)],
                 );
             }
         }

@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::TableInfo;
 
 use crate::checkpoint::restore::PreallocIDs as CheckpointPreallocIDs;
@@ -211,7 +211,7 @@ impl PreallocIDs {
         let current = m.get_global_id().inspect_err(|err| {
             tidb_log::error(
                 "failed to get global ID",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
         })?;
         self.start = current + 1;

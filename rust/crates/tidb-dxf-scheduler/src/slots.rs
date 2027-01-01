@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 
 use tidb_dxf::TaskBase;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::{NodeManager, TaskManager};
 
@@ -206,11 +206,11 @@ impl SlotManager {
         if cpu_count > 0 && cpu_count != old {
             self.capacity.store(cpu_count as i32, Ordering::SeqCst);
             if old == 0 {
-                tidb_logutil::bg_logger().info("initialize slot capacity", &[Field::new("capacity", Value::I64(cpu_count as i64))]);
+                tidb_logutil::bg_logger().info("initialize slot capacity", &[Field::int("capacity", cpu_count as i64)]);
             } else {
                 tidb_logutil::bg_logger().info(
                     "update slot capacity",
-                    &[Field::new("old", Value::I64(old as i64)), Field::new("new", Value::I64(cpu_count as i64))],
+                    &[Field::int("old", old as i64), Field::int("new", cpu_count as i64)],
                 );
             }
         }

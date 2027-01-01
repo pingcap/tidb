@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::metapb;
 use tikv_client::pd_http;
 
@@ -69,10 +69,7 @@ fn load_restore_stores(ctx: &Context, pd_client: &dyn PdClient) -> Result<Vec<u6
         .collect();
     tidb_log::info(
         "load restore stores",
-        &[Field::new(
-            "store-ids",
-            Value::Str(format!("{restore_stores:?}")),
-        )],
+        &[Field::string("store-ids", format!("{restore_stores:?}"))],
     );
     Ok(restore_stores)
 }
@@ -98,8 +95,8 @@ pub fn new_placement_rule_manager(
         tidb_log::warn(
             "The cluster has not any TiKV node with the specify label, so skip setting placement rules",
             &[
-                Field::new("label-key", Value::Str(RESTORE_LABEL_KEY.into())),
-                Field::new("label-value", Value::Str(RESTORE_LABEL_VALUE.into())),
+                Field::string("label-key", RESTORE_LABEL_KEY),
+                Field::string("label-value", RESTORE_LABEL_VALUE),
             ],
         );
         return Ok(Box::new(OfflinePlacementRuleManager));
@@ -264,13 +261,13 @@ impl PlacementRuleManager for OnlinePlacementRuleManager {
         self.setup_placement_rules(ctx).inspect_err(|err| {
             tidb_log::error(
                 "setup placement rules failed",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
         })?;
         self.wait_placement_schedule(ctx).inspect_err(|err| {
             tidb_log::error(
                 "wait placement schedule failed",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
         })
     }
@@ -286,7 +283,7 @@ impl PlacementRuleManager for OnlinePlacementRuleManager {
             {
                 tidb_log::info(
                     "failed to delete placement rule for table",
-                    &[Field::new("table-id", Value::I64(table_id))],
+                    &[Field::int("table-id", table_id)],
                 );
                 failed_tables.push(table_id);
             }

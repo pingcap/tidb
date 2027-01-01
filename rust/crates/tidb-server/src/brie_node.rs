@@ -22,6 +22,8 @@ use std::sync::Arc;
 
 use tidb_br::errors::{errorf, Result};
 use tidb_domain_core::domain::Domain;
+use tidb_domain_core::sys_session::StatsPool;
+use tidb_stats_handle_storage::stats_read_writer;
 use tidb_store_driver_txn::transaction::TikvStorage;
 
 /// The BRIE node over this server's TiKV store.
@@ -126,78 +128,55 @@ impl tidb_br::glue::Domain for BrDomain {
         Ok(Arc::new(BrInfoSchema(self.0.catalog.get_latest())))
     }
 
-    /// Go `LoadStatsFromJSONNoUpdate`, through the node's `LOAD STATS`
-    /// writer (which also refreshes this node's statistics cache).
+    /// Go `Storage().LoadStatsFromJSONNoUpdate(ctx, dom.InfoSchema(), json, 0)`.
     fn load_stats_from_json_no_update(
         &self,
-        _ctx: &tidb_gocontext::Context,
+        ctx: &tidb_gocontext::Context,
         json_table: &tidb_stats_util::JsonTable,
     ) -> Result<()> {
-        self.load_stats(json_table)
+        let pool = self.0.advanced_sys_session_pool();
+        stats_read_writer::load_stats_from_json_no_update(
+            ctx,
+            &StatsPool { session_pool: Some(&pool) },
+            self.0.stats_handle().lease(),
+            &self.0.catalog.get_latest(),
+            json_table,
+            0,
+        )
+        .map_err(sql_error)
     }
 
-    /// Go `LoadStatsFromJSONConcurrently`: the partition tasks as one dump
-    /// of `table`, each named by its partition (the table's own ID being
-    /// its global statistics).
+    /// Go `Storage().LoadStatsFromJSONConcurrently(ctx, table, taskCh, 0)`.
     fn load_partition_stats_from_json(
         &self,
-        _ctx: &tidb_gocontext::Context,
+        ctx: &tidb_gocontext::Context,
         table: &tidb_model::TableInfo,
         tasks: Vec<(i64, tidb_stats_util::JsonTable)>,
     ) -> Result<()> {
-        let is = self.0.catalog.get_latest();
-        let db_name = is
-            .stored_schemas()
+        let pool = self.0.advanced_sys_session_pool();
+        let tasks: Vec<_> = tasks
             .iter()
-            .map(|db| db.read())
-            .find(|db| db.id == table.db_id)
-            .map(|db| db.name.original().to_owned())
-            .ok_or_else(|| errorf(format!("the database of table {} is not found", table.name)))?;
-        let definitions = table
-            .get_partition_info()
-            .map(|p| p.read().definitions.snapshot())
-            .unwrap_or_default();
-        if definitions.is_empty() {
-            for (_, mut json) in tasks {
-                json.database_name.clone_from(&db_name);
-                json.table_name = table.name.original().to_owned();
-                self.load_stats(&json)?;
-            }
-            return Ok(());
-        }
-        let mut partitions = std::collections::BTreeMap::new();
-        for (id, json) in tasks {
-            let name = if id == table.id {
-                tidb_stats_util::TIDB_GLOBAL_STATS.to_owned()
-            } else {
-                definitions
-                    .iter()
-                    .find(|d| d.id == id)
-                    .map(|d| d.name.lowercase().to_owned())
-                    .ok_or_else(|| {
-                        errorf(format!(
-                            "partition {id} of table {} is not found",
-                            table.name
-                        ))
-                    })?
-            };
-            partitions.insert(name, Some(json));
-        }
-        self.load_stats(&tidb_stats_util::JsonTable {
-            database_name: db_name,
-            table_name: table.name.original().to_owned(),
-            partitions: Some(partitions),
-            ..Default::default()
-        })
+            .map(|(physical_id, json_table)| tidb_stats_handle_types::PartitionStatisticLoadTask {
+                physical_id: *physical_id,
+                json_table: Some(json_table),
+            })
+            .collect();
+        stats_read_writer::load_stats_from_json_concurrently(
+            ctx,
+            &StatsPool { session_pool: Some(&pool) },
+            self.0.stats_handle().lease(),
+            table,
+            &tasks,
+            0,
+        )
+        .map_err(sql_error)
     }
 
     /// Go `StatsHandle().SaveMetaToStorage(false, updates...)`.
     fn save_meta_to_storage(&self, updates: &[tidb_stats_handle_types::MetaUpdate]) -> Result<()> {
         let pool = self.0.advanced_sys_session_pool();
-        tidb_stats_handle_storage::stats_read_writer::save_meta_to_storage(
-            &tidb_domain_core::sys_session::StatsPool {
-                session_pool: Some(&pool),
-            },
+        stats_read_writer::save_meta_to_storage(
+            &StatsPool { session_pool: Some(&pool) },
             false,
             updates,
         )
@@ -246,22 +225,6 @@ impl tidb_br::glue::Domain for BrDomain {
         tidb_domain_infosync::label_manager::label_rule_manager()
             .update_label_rules(patch)
             .map_err(errorf)
-    }
-}
-
-impl BrDomain {
-    fn load_stats(&self, json: &tidb_stats_util::JsonTable) -> Result<()> {
-        let pool = self.0.advanced_sys_session_pool();
-        tidb_session::domain::cluster_session_node::node_services(&self.0)
-            .analyze()
-            .load_stats(
-                json,
-                &tidb_domain_core::sys_session::StatsPool {
-                    session_pool: Some(&pool),
-                },
-            )
-            .map(|_| ())
-            .map_err(sql_error)
     }
 }
 

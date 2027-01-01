@@ -26,7 +26,6 @@ use std::time::Duration;
 use chrono::TimeZone;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_model::TableInfo;
-use tidb_sqlexec::SqlExecError;
 use tidb_sqlkiller::SqlKiller;
 use tidb_stats::histogram::Histogram;
 use tidb_stats::{FmSketch, PartitionNdvMerger, StatsLoadedStatus, TopN};
@@ -36,7 +35,7 @@ use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
 use tidb_stats_handle_util::StatsSessionContext;
 use tidb_terror::MysqlError;
 
-use crate::{unique_global_ndv, GlobalStatsMergeError};
+use crate::unique_global_ndv;
 
 /// Go `statstypes.GlobalStatsInfo`: what one global merge covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,49 +91,19 @@ pub struct MergeSession<'a, TZ> {
     pub opts: tidb_stats::analyze::HistogramOptions,
 }
 
-/// A global merge's failure.
-#[derive(Debug)]
-pub enum GlobalStatsError {
-    /// A statistics-session statement failed (`storage.*FromStorage`).
-    Exec(SqlExecError),
-    /// The statistics session pool or a save failed.
-    Sql(MysqlError),
-    /// Go `types.ErrPartitionColumnStatsMissing`, which ANALYZE reports as a
-    /// warning.
-    Mysql(tidb_terror::MysqlError),
-    /// The TopN and histogram merge failed.
-    Merge(GlobalStatsMergeError),
-    /// Go `errors.New(...)`: a worker panic or an inconsistency.
-    Other(String),
-}
-
-impl std::fmt::Display for GlobalStatsError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Exec(error) => error.fmt(formatter),
-            Self::Sql(error) => formatter.write_str(&error.message),
-            Self::Mysql(error) => formatter.write_str(&error.message),
-            Self::Merge(error) => error.fmt(formatter),
-            Self::Other(detail) => formatter.write_str(detail),
-        }
-    }
-}
-
-impl std::error::Error for GlobalStatsError {}
-
 /// Go `MergePartitionStats2GlobalStats`.
 ///
 /// # Errors
 ///
 /// The merge's failure; a missing column or index of a partition is
-/// [`GlobalStatsError::Mysql`] unless `skip_missing_partition_stats`.
+/// `ErrPartitionColumnStatsMissing` unless `skip_missing_partition_stats`.
 pub fn merge_partition_stats_2_global_stats<TZ: TimeZone + Sync + 'static>(
     session: &MergeSession<'_, TZ>,
     stats_pool: &dyn StatsSessionPool,
     global_table_info: &TableInfo,
     is_index: bool,
     hist_ids: &[i64],
-) -> Result<GlobalStats, GlobalStatsError> {
+) -> Result<GlobalStats, MysqlError> {
     let mut worker = GlobalStatsMerger::new(global_table_info, hist_ids);
     worker.merge_partition_stats_2_global_stats(session, stats_pool, is_index)?;
     Ok(worker.result())
@@ -152,7 +121,7 @@ pub fn merge_partition_stats_2_global_stats_by_table_id<TZ: TimeZone + Sync + 's
     global_table_info: &TableInfo,
     is_index: bool,
     hist_ids: &[i64],
-) -> Result<GlobalStats, GlobalStatsError> {
+) -> Result<GlobalStats, MysqlError> {
     let global_stats =
         merge_partition_stats_2_global_stats(session, stats_pool, global_table_info, is_index, hist_ids)?;
     if !global_stats.missing_partition_stats.is_empty() {
@@ -167,12 +136,9 @@ pub fn merge_partition_stats_2_global_stats_by_table_id<TZ: TimeZone + Sync + 's
         tidb_logutil::bg_logger().warn(
             "missing partition stats when merging global stats",
             &[
-                tidb_log::Field::new("table", tidb_log::Value::Str(global_table_info.name.lowercase().to_owned())),
-                tidb_log::Field::new("item", tidb_log::Value::Str(item)),
-                tidb_log::Field::new(
-                    "missing",
-                    tidb_log::Value::Str(format!("{:?}", global_stats.missing_partition_stats)),
-                ),
+                tidb_log::Field::string("table", global_table_info.name.lowercase()),
+                tidb_log::Field::string("item", item),
+                tidb_log::Field::string("missing", format!("{:?}", global_stats.missing_partition_stats)),
             ],
         );
     }
@@ -227,9 +193,9 @@ pub fn write_global_stats_to_storage(
             tidb_stats_handle_logutil::stats_logger().warn(
                 "save global-level stats to storage failed",
                 &[
-                    tidb_log::Field::new("histID", tidb_log::Value::I64(hist_id)),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.message.clone())),
-                    tidb_log::Field::new("tableID", tidb_log::Value::I64(gid)),
+                    tidb_log::Field::int("histID", hist_id),
+                    tidb_log::Field::string("error", error.message.clone()),
+                    tidb_log::Field::int("tableID", gid),
                 ],
             );
         }
@@ -291,7 +257,7 @@ impl<'a> GlobalStatsMerger<'a> {
     /// Go `prepare`: the partitions' counts and which partition items are
     /// missing. Go reads each partition's `TableInfo` through
     /// `TableInfoByID`, which is the global table's.
-    fn prepare(&mut self, sctx: &dyn StatsSessionContext, is_index: bool) -> Result<(), GlobalStatsError> {
+    fn prepare(&mut self, sctx: &dyn StatsSessionContext, is_index: bool) -> Result<(), MysqlError> {
         if self.hist_ids.is_empty() {
             for column in self.global_table_info.cols().iter_deref() {
                 let column = column.read();
@@ -317,7 +283,7 @@ impl<'a> GlobalStatsMerger<'a> {
             self.partition_definition
                 .insert(partition_id, definition.name.lowercase().to_owned());
             let (realtime_count, modify_count, is_null) =
-                read::stats_meta_count_and_modify_count(sctx, partition_id, false).map_err(GlobalStatsError::Exec)?;
+                read::stats_meta_count_and_modify_count(sctx, partition_id, false).map_err(|error| MysqlError::of_cause(&*error))?;
             if !is_null {
                 // In a partition, we will only update globalStats.Count once.
                 self.global_stats.count = self.global_stats.count.wrapping_add(realtime_count);
@@ -354,7 +320,7 @@ impl<'a> GlobalStatsMerger<'a> {
         is_index: bool,
         partition_id: i64,
         idx: usize,
-    ) -> Result<(), GlobalStatsError> {
+    ) -> Result<(), MysqlError> {
         let partition = &self.partition_definition[&partition_id];
         let missing_part = if is_index {
             format!(
@@ -368,13 +334,13 @@ impl<'a> GlobalStatsMerger<'a> {
             )
         };
         if !self.skip_missing_partition_stats {
-            return Err(GlobalStatsError::Mysql(tidb_terror::MysqlError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_datatype::types_errors::ERR_PARTITION_COLUMN_STATS_MISSING.gen_with_stack_by_args(&[format!(
                     "table `{}` {missing_part}",
                     self.global_table_info.name.lowercase()
                 )
                 .into()]),
-            )));
+            ));
         }
         self.global_stats.missing_partition_stats.push(missing_part);
         self.skip_partition.insert((self.hist_ids[idx], partition_id));
@@ -394,8 +360,8 @@ impl<'a> GlobalStatsMerger<'a> {
         fmsketch: Sender<MergeItem<Option<FmSketch>>>,
         histogram_and_topn: Sender<MergeItem<StatsWrapper>>,
         io_worker_exit_when_err: &AtomicBool,
-    ) -> Result<(), GlobalStatsError> {
-        let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), GlobalStatsError> {
+    ) -> Result<(), MysqlError> {
+        let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), MysqlError> {
             self.load_fmsketch(sctx, is_index, fmsketch)?;
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicSameTime", |value| {
                 if value.as_bool() == Some(true) {
@@ -418,7 +384,7 @@ impl<'a> GlobalStatsMerger<'a> {
         sctx: &dyn StatsSessionContext,
         is_index: bool,
         fmsketch: Sender<MergeItem<Option<FmSketch>>>,
-    ) -> Result<(), GlobalStatsError> {
+    ) -> Result<(), MysqlError> {
         // Only the limit of a sampled NDV reads NotNullRows. not_null holds
         // the values of one histID, so a merge of full-input sketches keeps
         // none of them.
@@ -431,7 +397,7 @@ impl<'a> GlobalStatsMerger<'a> {
                     continue;
                 }
                 let sketch = read::fm_sketch_from_storage(sctx, *partition_id, is_index, self.hist_ids[i])
-                    .map_err(GlobalStatsError::Exec)?;
+                    .map_err(|error| MysqlError::of_cause(&*error))?;
                 not_null.insert(*partition_id, sketch.as_ref().map_or(0, FmSketch::not_null_rows));
                 sampled = sampled || sketch.as_ref().is_some_and(FmSketch::sampled);
                 if fmsketch.send((i, sketch)).is_err() {
@@ -454,13 +420,13 @@ impl<'a> GlobalStatsMerger<'a> {
         sctx: &dyn StatsSessionContext,
         is_index: bool,
         histogram_and_topn: Sender<MergeItem<StatsWrapper>>,
-    ) -> Result<(), GlobalStatsError> {
+    ) -> Result<(), MysqlError> {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicInIOWorker");
         let mut injected = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/ErrorSameTime", |value| {
             if value.as_bool() == Some(true) {
                 tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
-                injected = Some(GlobalStatsError::Other("ErrorSameTime returned error".to_owned()));
+                injected = Some(MysqlError::unknown("ErrorSameTime returned error".to_owned()));
             }
         });
         if let Some(error) = injected {
@@ -475,9 +441,9 @@ impl<'a> GlobalStatsMerger<'a> {
                     continue;
                 }
                 let hist = read::load_histogram(sctx, *partition_id, is_index, self.hist_ids[i], self.global_table_info)
-                    .map_err(GlobalStatsError::Exec)?;
+                    .map_err(|error| MysqlError::of_cause(&*error))?;
                 let t = read::top_n_from_storage(sctx, *partition_id, is_index, self.hist_ids[i])
-                    .map_err(GlobalStatsError::Exec)?;
+                    .map_err(|error| MysqlError::of_cause(&*error))?;
                 if top_n_hist_not_null(hist.as_ref(), t.as_ref()) == 0 {
                     missed_not_null += self.sketch_not_null.get(&(self.hist_ids[i], *partition_id)).copied().unwrap_or(0);
                 }
@@ -509,8 +475,8 @@ impl<'a> GlobalStatsMerger<'a> {
         fmsketch: Receiver<MergeItem<Option<FmSketch>>>,
         histogram_and_topn: Receiver<MergeItem<StatsWrapper>>,
         io_worker_exit_when_err: &AtomicBool,
-    ) -> Result<(), GlobalStatsError> {
-        catch_unwind(AssertUnwindSafe(|| -> Result<(), GlobalStatsError> {
+    ) -> Result<(), MysqlError> {
+        catch_unwind(AssertUnwindSafe(|| -> Result<(), MysqlError> {
             let ndv_mergers = self.deal_fm_sketch(&fmsketch);
             if io_worker_exit_when_err.load(Ordering::SeqCst) {
                 return Ok(());
@@ -552,11 +518,11 @@ impl<'a> GlobalStatsMerger<'a> {
         session: &MergeSession<'_, TZ>,
         is_index: bool,
         histogram_and_topn: &Receiver<MergeItem<StatsWrapper>>,
-    ) -> Result<(), GlobalStatsError> {
+    ) -> Result<(), MysqlError> {
         let mut injected = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/dealHistogramAndTopNErr", |value| {
             if value.as_bool() == Some(true) {
-                injected = Some(GlobalStatsError::Other("dealHistogramAndTopNErr returned error".to_owned()));
+                injected = Some(MysqlError::unknown("dealHistogramAndTopNErr returned error".to_owned()));
             }
         });
         if let Some(error) = injected {
@@ -565,7 +531,7 @@ impl<'a> GlobalStatsMerger<'a> {
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/ErrorSameTime", |value| {
             if value.as_bool() == Some(true) {
                 tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
-                injected = Some(GlobalStatsError::Other("ErrorSameTime returned error".to_owned()));
+                injected = Some(MysqlError::unknown("ErrorSameTime returned error".to_owned()));
             }
         });
         if let Some(error) = injected {
@@ -590,7 +556,7 @@ impl<'a> GlobalStatsMerger<'a> {
                         let column = column.read();
                         (column.id == hist_id).then(|| column.field_type.clone())
                     })
-                    .ok_or_else(|| GlobalStatsError::Other(format!("unknown analyzed column ID {hist_id}")))?
+                    .ok_or_else(|| MysqlError::unknown(format!("unknown analyzed column ID {hist_id}")))?
             };
             // Combined TopN + histogram merge.
             let all_hg: Vec<Option<&Histogram>> = wrapper.all_hg.iter().map(Option::as_ref).collect();
@@ -603,8 +569,7 @@ impl<'a> GlobalStatsMerger<'a> {
                 &field_type,
                 session.opts,
                 is_index,
-            )
-            .map_err(|error| GlobalStatsError::Merge(GlobalStatsMergeError::from(error)))?;
+            )?;
             // MergePartTopNAndHistToGlobal already leaves bucket NDV = 0;
             // here we just set the table-level NDV.
             hist.ndv = if !unique && self.sampled_ndv[idx] {
@@ -630,25 +595,15 @@ impl<'a> GlobalStatsMerger<'a> {
         session: &MergeSession<'_, TZ>,
         stats_pool: &dyn StatsSessionPool,
         is_index: bool,
-    ) -> Result<(), GlobalStatsError> {
+    ) -> Result<(), MysqlError> {
         self.skip_missing_partition_stats = session.skip_missing_partition_stats;
-        let mut outcome: Result<(), GlobalStatsError> = Ok(());
-        stats_pool
-            .call_with_sctx(
-                &mut |sctx| {
-                    outcome = match self.prepare(sctx, is_index) {
-                        // A statement error leaves through the pool, as Go's
-                        // callback returns it.
-                        Err(GlobalStatsError::Exec(error)) => return Err(error),
-                        Err(error) => Err(error),
-                        Ok(()) => self.run_workers(sctx, session, is_index),
-                    };
-                    Ok(())
-                },
-                &[],
-            )
-            .map_err(GlobalStatsError::Sql)?;
-        outcome
+        stats_pool.call_with_sctx(
+            &mut |sctx| {
+                self.prepare(sctx, is_index)?;
+                Ok(self.run_workers(sctx, session, is_index)?)
+            },
+            &[],
+        )
     }
 
     fn run_workers<TZ: TimeZone + Sync + 'static>(
@@ -656,7 +611,7 @@ impl<'a> GlobalStatsMerger<'a> {
         sctx: &dyn StatsSessionContext,
         session: &MergeSession<'_, TZ>,
         is_index: bool,
-    ) -> Result<(), GlobalStatsError> {
+    ) -> Result<(), MysqlError> {
         // These capacities are Go's channel sizes.
         let (fm_sender, fm_receiver) = bounded(5);
         let (hist_sender, hist_receiver) = bounded(0);
@@ -709,7 +664,7 @@ impl<'a> GlobalStatsMerger<'a> {
             (Ok(()), result) => result,
             (Err(io), Ok(())) => Err(io),
             // Go `stderrors.Join(err, err1)`.
-            (Err(io), Err(cpu)) => Err(GlobalStatsError::Other(format!("{io}\n{cpu}"))),
+            (Err(io), Err(cpu)) => Err(MysqlError::unknown(format!("{}\n{}", io.error_string(), cpu.error_string()))),
         }
     }
 }
@@ -734,8 +689,8 @@ fn top_n_hist_not_null(hist: Option<&Histogram>, topn: Option<&TopN>) -> i64 {
 
 /// Go `skipPartition`: whether the partition has statistics of the kind
 /// (`false` is Go's `ErrPartitionStatsMissing`).
-fn skip_partition(sctx: &dyn StatsSessionContext, partition_id: i64, is_index: bool) -> Result<bool, GlobalStatsError> {
-    read::check_skip_partition(sctx, partition_id, is_index).map_err(GlobalStatsError::Exec)
+fn skip_partition(sctx: &dyn StatsSessionContext, partition_id: i64, is_index: bool) -> Result<bool, MysqlError> {
+    read::check_skip_partition(sctx, partition_id, is_index).map_err(|error| MysqlError::of_cause(&*error))
 }
 
 /// Go `skipColumnPartition`: whether the partition has the item's statistics
@@ -745,15 +700,15 @@ fn skip_column_partition(
     partition_id: i64,
     is_index: bool,
     hist_id: i64,
-) -> Result<bool, GlobalStatsError> {
-    read::check_skip_column_partiion(sctx, partition_id, is_index, hist_id).map_err(GlobalStatsError::Exec)
+) -> Result<bool, MysqlError> {
+    read::check_skip_column_partiion(sctx, partition_id, is_index, hist_id).map_err(|error| MysqlError::of_cause(&*error))
 }
 
 /// What `ioWorker` and `cpuWorker` make of their recovered panic.
 #[cold]
-fn recovered_worker(message: &str, panic: &(dyn std::any::Any + Send)) -> GlobalStatsError {
+fn recovered_worker(message: &str, panic: &(dyn std::any::Any + Send)) -> MysqlError {
     tidb_stats_handle_logutil::stats_logger()
         .warn(message, &[tidb_logutil::zap_stack(), tidb_logutil::panic_field("error", panic)]);
-    GlobalStatsError::Other(tidb_logutil::panic_text(panic))
+    MysqlError::unknown(tidb_logutil::panic_text(panic))
 }
 

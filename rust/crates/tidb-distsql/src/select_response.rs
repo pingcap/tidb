@@ -31,10 +31,9 @@ use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_proto::{Chunk as ResponseChunk, EncodeType, ExecutorExecutionSummary, SelectResponse};
 
 use crate::chunk_decode::decode_default_rows;
-use crate::distsql_runtime::{SelectResultMetadata};
+use crate::distsql_runtime::SelectResultMetadata;
 use crate::select_result_stats::{DistSqlStats, SelectResultRuntimeStats};
 use tidb_kv::LimiterWaitStats;
-use crate::query_runtime::QueryResponse;
 use tidb_kv::QueryResponseError;
 use tidb_kv::ResponseRuntimeStats;
 use tidb_kv::storage::StorageError;
@@ -56,7 +55,7 @@ fn response_channel_error(error: QueryResponseError) -> ResponseChannelError {
 
 enum SelectResponseSource {
     Channel(ResponseChannel<prost::bytes::Bytes>),
-    Query(Box<dyn QueryResponse + Send>),
+    Query(Box<dyn tidb_kv::Response + Send>),
 }
 
 impl SelectResponseSource {
@@ -562,7 +561,7 @@ impl SelectResponseIter {
     /// Go `distsql.Select`'s result over `response`, decoding rows of
     /// `final_field_types`.
     pub fn from_query_response(
-        response: Box<dyn QueryResponse + Send>,
+        response: Box<dyn tidb_kv::Response + Send>,
         final_field_types: Vec<FieldType>,
         intermediate_output_types: Vec<Vec<FieldType>>,
         time_zone: SessionTimeZone,

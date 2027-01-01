@@ -194,7 +194,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
             Err(error) => {
                 tidb_logutil::bg_logger().warn(
                     "failed to get all stores for calculating max node count",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    &[tidb_log::Field::string("error", error.to_string())],
                 );
                 0
             }

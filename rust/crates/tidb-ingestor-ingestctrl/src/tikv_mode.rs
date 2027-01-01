@@ -41,17 +41,17 @@ impl Switcher {
     /// Go `switchTiKVMode`. A store that misses the switch is fine, since it
     /// is run periodically, so failures are only logged.
     fn switch_tikv_mode(&self, ctx: &Context, mode: sst::SwitchMode, ranges: &[sst::Range]) {
-        let mode_field = || tidb_log::Field::new("mode", tidb_log::Value::Str(mode.as_str_name().to_owned()));
+        let mode_field = || tidb_log::Field::string("mode", mode.as_str_name());
         tidb_log::info("switch tikv mode", &[mode_field()]);
         let _ = for_all_stores(ctx, self.client.as_ref(), STORE_STATE_OFFLINE, &|address| {
             let request = sst::SwitchModeRequest { mode: mode as i32, ranges: ranges.to_vec() };
             let result = self.client.switch_mode(address, request);
-            let tikv = tidb_log::Field::new("tikv", tidb_log::Value::Str(address.to_owned()));
+            let tikv = tidb_log::Field::string("tikv", address);
             match &result {
                 Ok(()) => tidb_log::info("switch mode completed", &[mode_field(), tikv]),
                 Err(e) => tidb_log::warn(
                     "switch mode failed",
-                    &[mode_field(), tikv, tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))],
+                    &[mode_field(), tikv, tidb_log::Field::string("error", e.to_string())],
                 ),
             }
             result

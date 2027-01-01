@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup;
 
 /// Go `retryableErrorMsg`.
@@ -163,7 +163,7 @@ pub fn handle_unknown_backup_error(msg: &str, uuid: u64, ec: &ErrorContext) -> E
     if message_is_retryable_storage_error(msg) {
         tidb_log::warn(
             RETRYABLE_STORAGE_ERROR_MSG,
-            &[Field::new("description", Value::Str(ec.description.clone())), Field::new("error", Value::Str(msg.into()))],
+            &[Field::string("description", ec.description.clone()), Field::string("error", msg)],
         );
         return result(ErrorHandlingStrategy::Retry, RETRYABLE_STORAGE_ERROR_MSG);
     }

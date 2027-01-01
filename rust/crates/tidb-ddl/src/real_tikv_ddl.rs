@@ -26,6 +26,7 @@
 //! every other node's etcd watch fires instead of waiting out its lease. The
 //! watch side is documented in [`tidb_infoschema_issyncer::catalog_watch`]'s module doc.
 
+use crate::worker::{IndexBackfiller, IngestChunkEncoder};
 use tidb_logutil::zap_error;
 use std::fmt;
 use std::sync::Arc;
@@ -89,7 +90,7 @@ fn deliver_placement_bundles(
 
 /// Go `w.sessPool`, which a step's statements run on.
 fn sess_pool_of_worker(
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
 ) -> Result<Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>, ClusterDdlError> {
     backfiller
         .session_pool()
@@ -343,10 +344,7 @@ use tidb_context::WarningLevel;
 /// `IF [NOT] EXISTS` files, carrying the Go error `proto` it suppressed.
 #[must_use]
 pub fn ddl_note(error: tidb_terror::TerrorError) -> tidb_context::SqlWarn {
-    tidb_context::SqlWarn::new(
-        WarningLevel::Note,
-        tidb_context::WarnErr::Terror(error),
-    )
+    tidb_context::SqlWarn::raised(WarningLevel::Note, error)
 }
 
 /// What one catalog change did.
@@ -372,88 +370,6 @@ pub enum ClusterDdlReport {
         /// The warnings the statement raises even though it changed nothing.
         warnings: Vec<tidb_context::SqlWarn>,
     },
-}
-
-/// Stages the index entries an index change owes for the rows a table already
-/// holds.
-///
-/// It is a trait because the walk itself is NOT this crate's to own: the entry
-/// for a row is exactly what an `INSERT` would have written, and that single
-/// definition lives in the executor's `TableCommon` over the same
-/// [`ClusterTableStorage`] seam the session writes through. Implementing the
-/// walk here would be a second index-entry writer, and two of those drift —
-/// which on an index means a query returns rows that are not there, or misses
-/// rows that are, with no error either way.
-///
-/// [`ClusterTableStorage`]: tidb_store_driver_txn::cluster_storage::ClusterTableStorage
-pub trait IndexBackfiller: Sync {
-    /// The worker's backfiller as Go's asynchronous `reorgFn` holds it (the
-    /// closure captures the worker and its `ddlCtx`).
-    fn shared(&self) -> Arc<dyn IndexBackfiller + Send>;
-
-    /// Go `isReorgRunnable`'s owner half for a local reorganization: the
-    /// worker is not closed (`ddlCtx.ctx`) and this node owns DDL
-    /// (`ddlCtx.isOwner`).
-    ///
-    /// # Errors
-    /// The worker stopped or lost the ownership.
-    fn check_owner(&self) -> Result<(), String>;
-
-    /// Go `w.sessPool`: the worker's sessions, which a RECOVER step reaches
-    /// GC through. `None` for a worker without one.
-    fn session_pool(&self) -> Option<Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>>;
-
-    /// Go `jobCtx.oldDDLCtx.startMode`.
-    fn start_mode(&self) -> crate::StartMode;
-
-    /// Go `ddlCtx.schemaVersionManager`: the DDL's one, shared by every job.
-    fn schema_version_manager(&self) -> Arc<crate::SchemaVersionManager>;
-
-    /// Go `jobScheduler.seqAllocator`: the owner term's counter of finished
-    /// jobs.
-    fn seq_allocator(&self) -> Arc<std::sync::atomic::AtomicU64>;
-
-    /// Go `jobScheduler.unSyncedTracker` of the delivering owner term.
-    fn unsynced_jobs(&self) -> Arc<crate::ddl_job_scheduler::UnSyncedJobTracker>;
-
-    /// Go `jobCtx.store`'s region cache and PD client. `None` for a worker
-    /// without one.
-    fn region_store(&self) -> Option<Arc<dyn tidb_kv::region_map::RegionStore>>;
-
-    /// Go `ddlCtx.autoidCli`: the AutoID service a job's rebase goes
-    /// through. `None` for a worker without one.
-    fn auto_id_client(&self) -> Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>;
-
-    /// Go `checkForNullValue`'s query: whether `schema`.`table` holds a
-    /// NULL in column `column_id`, read on a pooled session.
-    fn has_null_value(
-        &self,
-        schema: &str,
-        table: &tidb_model::TableInfo,
-        column_id: i64,
-    ) -> Result<bool, MysqlError>;
-
-    /// Go's backfill workers' `BackfillData` for one batch: reads and writes
-    /// through `store`, the batch's transaction, which the caller commits with
-    /// the batch's row locks.
-    fn backfill_data(
-        &self,
-        reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
-        work: AddIndexReorgWork<'_>,
-        store: &dyn tidb_kv::storage::TableStorage,
-    ) -> Result<tidb_ddl_build::backfilling::ReorgBatch, MysqlError>;
-
-    /// Go `indexIngestWorker`'s table and index condition checkers, which
-    /// `writeChunk` encodes a scanned chunk's rows with.
-    fn ingest_chunk_encoder(
-        &self,
-        reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
-        cop_ctx: Arc<tidb_ddl_copr::CopContext>,
-    ) -> Result<Box<dyn IngestChunkEncoder>, MysqlError>;
-
-    /// The node's live row-ID allocators, for the `mysql.*` rows the owner
-    /// inserts (Go's internal INSERTs: the reorg handle, the delete ranges).
-    fn system_row_ids(&self) -> Arc<dyn tidb_table::table_from_meta::TableAutoIds>;
 }
 
 /// See [`IndexBackfiller::backfill_data`].
@@ -522,22 +438,6 @@ pub enum AddIndexReorgWork<'a> {
         /// Go `backfillCtx.batchCnt`: the rows of one batch.
         batch_size: usize,
     },
-}
-
-/// See [`IndexBackfiller::ingest_chunk_encoder`].
-pub trait IngestChunkEncoder: Send {
-    /// Go `writeChunk`: the index KVs of a chunk of `physical_id`'s rows,
-    /// which the cop context's scan read. `skip_conditions` is Go's nil
-    /// `indexConditionCheckers`.
-    ///
-    /// # Errors
-    /// A row's index entry could not be encoded.
-    fn encode(
-        &mut self,
-        physical_id: i64,
-        chunk: &tidb_chunk::chunk::Chunk,
-        skip_conditions: bool,
-    ) -> Result<Vec<tidb_ddl_build::table_backfill::IndexKV>, MysqlError>;
 }
 
 /// Owner-side synchronization between committed DDL schema phases.
@@ -799,7 +699,7 @@ pub enum PersistedDdlJobOutcome {
 
 /// Go `systable.Manager.GetJobByID`: delivery reads on a pooled session.
 pub(crate) fn get_job_by_id(
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     job_id: i64,
 ) -> Result<tidb_model::JobW, tidb_ddl_systable::SystemTableManagerError> {
     let pool = backfiller.session_pool()
@@ -810,7 +710,7 @@ pub(crate) fn get_job_by_id(
 /// The end of one round of Go `jobScheduler.deliveryJob`: refresh after a step, retry transient read
 /// failures every 500ms, and end delivery on `systable.ErrNotFound`.
 fn refresh_delivered_job(
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     job_w: &mut tidb_model::JobW,
     check_owner: &dyn Fn() -> Result<(), String>,
     wait_retry: &dyn Fn(Duration) -> Result<(), String>,
@@ -836,14 +736,14 @@ fn refresh_delivered_job(
             Some(tidb_ddl_systable::SystemTableManagerError::NotFound) => {
                 tidb_ddl_logutil::ddl_logger().info(
                     "job not found, might already finished",
-                    &[tidb_log::Field::new("job_id", tidb_log::Value::I64(job_id))],
+                    &[tidb_log::Field::int("job_id", job_id)],
                 );
                 return Ok(false);
             }
             Some(error) => {
                 tidb_ddl_logutil::ddl_logger().error(
                     "get job failed",
-                    &[tidb_log::Field::new("job_id", tidb_log::Value::I64(job_id)), zap_error(error)],
+                    &[tidb_log::Field::int("job_id", job_id), zap_error(error)],
                 );
                 wait_retry(Duration::from_millis(500)).map_err(ClusterDdlError::SchemaSync)?;
             }
@@ -863,7 +763,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     job_w: tidb_model::JobW,
     job_done: Option<&JobDoneCh>,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     schema_sync: &dyn DdlSchemaSync,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     wait_retry: &dyn Fn(Duration) -> Result<(), String>,
@@ -887,7 +787,7 @@ fn run_delivered_job<S: StoreClient>(
     opener: Arc<TikvStorage<S>>,
     mut job_w: tidb_model::JobW,
     job_done: Option<&JobDoneCh>,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     schema_sync: &dyn DdlSchemaSync,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     wait_retry: &dyn Fn(Duration) -> Result<(), String>,
@@ -957,9 +857,9 @@ fn run_delivered_job<S: StoreClient>(
                     "transit one job step and wait sync failed",
                     &[
                         zap_error(error),
-                        tidb_log::Field::new(
+                        tidb_log::Field::string(
                             "job",
-                            tidb_log::Value::Str(job_w.job.as_ref().map_or_else(String::new, |job| job.read().to_string())),
+                            job_w.job.as_ref().map_or_else(String::new, |job| job.read().to_string()),
                         ),
                     ],
                 );
@@ -985,7 +885,7 @@ fn run_delivered_job<S: StoreClient>(
         {
             tidb_ddl_logutil::ddl_logger().info(
                 "job involves other schema objects now, reschedule it",
-                &[tidb_log::Field::new("job_id", tidb_log::Value::I64(job_w.job.as_ref().map_or(0, |job| job.read().id)))],
+                &[tidb_log::Field::int("job_id", job_w.job.as_ref().map_or(0, |job| job.read().id))],
             );
             return Ok(PersistedDdlJobOutcome::Rescheduled);
         }
@@ -994,7 +894,7 @@ fn run_delivered_job<S: StoreClient>(
         tidb_ddl_logutil::ddl_logger().error(
             "panic in deliveryJob",
             &[
-                tidb_log::Field::new("recover", tidb_log::Value::Str(tidb_logutil::panic_text(payload.as_ref()))),
+                tidb_log::Field::string("recover", tidb_logutil::panic_text(payload.as_ref())),
                 tidb_logutil::zap_stack(),
             ],
         );
@@ -1041,11 +941,11 @@ fn wait_before_retry(
 ) -> Result<(), ClusterDdlError> {
     let wait_time = crate::worker::get_wait_time_when_error_occurred();
     let mut fields = vec![
-        tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
+        tidb_log::Field::int("jobID", job_id),
         tidb_log::Field::duration("waitTime", wait_time),
     ];
     fields.extend(error.map(|error| zap_error(error)));
-    fields.push(tidb_log::Field::new("panicked", tidb_log::Value::Bool(panicked)));
+    fields.push(tidb_log::Field::bool("panicked", panicked));
     tidb_ddl_logutil::ddl_logger().info("run DDL job failed, sleeps a while then retries it.", &fields);
     wait_retry(wait_time).map_err(ClusterDdlError::SchemaSync)
 }
@@ -1071,13 +971,13 @@ fn clean_mdl_info(
         match cleaned {
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "unexpected error when clean mdl info",
-                &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job.id)), zap_error(error)],
+                &[tidb_log::Field::int("job ID", job.id), zap_error(error)],
             ),
             Ok(_) if job.state == tidb_model::JobState::SYNCED => {
                 if let Err(error) = schema_sync.clean_job_versions(job.id) {
                     tidb_ddl_logutil::ddl_logger().warn(
                         "delete versions failed",
-                        &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job.id)), zap_error(error)],
+                        &[tidb_log::Field::int("job ID", job.id), zap_error(error)],
                     );
                 }
             }
@@ -1111,8 +1011,8 @@ fn wait_version_synced(
     let started = std::time::Instant::now();
     let check_assumed_svr = should_check_assumed_server(job);
     let logger = tidb_ddl_logutil::ddl_logger().with_fields(&[
-        tidb_log::Field::new("ver", tidb_log::Value::I64(latest_schema_version)),
-        tidb_log::Field::new("checkAssumedSvr", tidb_log::Value::Bool(check_assumed_svr)),
+        tidb_log::Field::int("ver", latest_schema_version),
+        tidb_log::Field::bool("checkAssumedSvr", check_assumed_svr),
     ]);
     let synced = schema_sync.wait_version_synced(job.id, latest_schema_version, check_assumed_svr);
     tidb_metrics::ddl::observe_ddl_worker_operation(
@@ -1125,7 +1025,7 @@ fn wait_version_synced(
         logger.info(
             "wait schema version synced encounter error",
             &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
+                tidb_log::Field::int("jobID", job.id),
                 tidb_log::Field::duration("take time", started.elapsed()),
                 zap_error(error),
             ],
@@ -1173,7 +1073,7 @@ fn log_unchanged_schema_version(job: &tidb_model::Job) {
     if job.state != tidb_model::JobState::RUNNING || job.schema_state != tidb_model::SchemaState::WRITE_REORGANIZATION {
         tidb_ddl_logutil::ddl_logger().info(
             "schema version doesn't change",
-            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id))],
+            &[tidb_log::Field::int("jobID", job.id)],
         );
     }
 }
@@ -1198,7 +1098,7 @@ fn wait_previous_version_synced<S: StoreClient>(
             log_job(
                 job,
                 "the job have schema version un-synced",
-                vec![tidb_log::Field::new("version", tidb_log::Value::I64(version))],
+                vec![tidb_log::Field::int("version", version)],
             );
             wait_version_synced(schema_sync, job, version)?;
             clean_mdl_info(schema_state, schema_sync, job);
@@ -1225,7 +1125,7 @@ fn wait_version_synced_without_mdl(
     let failed = |message: &'static str, error: String| {
         tidb_ddl_logutil::ddl_logger().warn(
             message,
-            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)), zap_error(&error)],
+            &[tidb_log::Field::int("jobID", job.id), zap_error(&error)],
         );
         ClusterDdlError::SchemaSync(error)
     };
@@ -1259,7 +1159,7 @@ fn update_global_version_and_wait_synced(
         tidb_ddl_logutil::ddl_logger().info(
             "update latest schema version failed",
             &[
-                tidb_log::Field::new("ver", tidb_log::Value::I64(latest_schema_version)),
+                tidb_log::Field::int("ver", latest_schema_version),
                 zap_error(&error),
             ],
         );
@@ -1279,7 +1179,7 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     job_w: &tidb_model::JobW,
     schema_state: &mut crate::cluster_ddl::DdlJobSchemaState,
     job_done: Option<&JobDoneCh>,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     schema_sync: &dyn DdlSchemaSync,
     check_owner: &(dyn Fn() -> Result<(), String> + Sync),
     wait_retry: &dyn Fn(Duration) -> Result<(), String>,
@@ -1490,7 +1390,7 @@ where
             Err(error) if error.is_txn_retryable() => {
                 tidb_ddl_logutil::ddl_logger().warn(
                     "insert job meet retryable error",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    &[tidb_log::Field::string("error", error.to_string())],
                 );
                 tidb_kv::back_off(i);
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", &mut ());
@@ -1598,7 +1498,7 @@ fn lock_global_id_key(
 /// Go `executor.AlterTableCache` and `genPlacementPolicyID` before submission.
 pub(crate) fn prepare_executor_job<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     spec: &tidb_ddl_jobsubmit::JobSpec,
 ) -> Result<(), ClusterDdlError> {
     // Go `AlterTableCache`: `checkCacheTableSize`, then `replace into
@@ -1692,7 +1592,7 @@ fn deliver_external(write: &DdlWrite) -> Result<ExternalDelivery, ClusterDdlErro
 fn run_step_transaction<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
     schema_state: &crate::cluster_ddl::DdlJobSchemaState,
-    backfiller: &dyn IndexBackfiller,
+    backfiller: &IndexBackfiller,
     check_owner: &dyn Fn() -> Result<(), String>,
     owner_id: &str,
 ) -> Result<DdlStepResult, ClusterDdlError> {

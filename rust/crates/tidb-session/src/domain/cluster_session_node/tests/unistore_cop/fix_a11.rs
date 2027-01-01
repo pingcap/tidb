@@ -125,7 +125,7 @@ fn a_dump_waits_for_the_bucket_of_a_blocked_dump_with_no_row_locked() {
     q(&mut tk, "insert into t1 values (2)");
     let dump = |table_id: i64| {
         let factory = Arc::clone(&stack.factory);
-        std::thread::spawn(move || factory.dump_stats_delta_to_kv(true, &[table_id]))
+        std::thread::spawn(move || factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[table_id]))
     };
     let first = dump(t1);
     tidb_goruntime::proc::sleep(std::time::Duration::from_millis(500));

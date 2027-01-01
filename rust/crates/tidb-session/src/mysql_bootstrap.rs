@@ -32,7 +32,7 @@ use tidb_metadef::BootstrapTable;
 use tidb_model::table_info::TableInfo;
 
 use tidb_infoschema::cluster_catalog::ClusterCatalogError;
-use tidb_ddl_build::table_info_build::{build_table_info_from_ast};
+use tidb_ddl_build::table_info_build::build_table_info_from_ast;
 use tidb_mysql::consts::{SysDB, SystemDB};
 
 /// Go `mysql.DefaultCharset` / the collation TiDB's own `mysql` schema carries.
@@ -317,8 +317,8 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
             tidb_logutil::bg_logger().info(
                 "bootstrap tables",
                 &[
-                    tidb_log::Field::new("currVer", tidb_log::Value::I64(current)),
-                    tidb_log::Field::new("targetVer", tidb_log::Value::I64(*version)),
+                    tidb_log::Field::int("currVer", current),
+                    tidb_log::Field::int("targetVer", *version),
                 ],
             );
             mutator.create_sys_database_by_id_if_not_exists(
@@ -489,8 +489,8 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
             tidb_logutil::bg_logger().info(
                 "init DDL tables",
                 &[
-                    tidb_log::Field::new("currVer", tidb_log::Value::I64(current)),
-                    tidb_log::Field::new("targetVer", tidb_log::Value::I64(*version)),
+                    tidb_log::Field::int("currVer", current),
+                    tidb_log::Field::int("targetVer", *version),
                 ],
             );
             largest = largest.max(*version);

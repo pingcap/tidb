@@ -51,10 +51,6 @@ fn extract_names(events: &[Event]) -> Vec<String> {
     events.iter().map(|event| event.name.clone()).collect()
 }
 
-fn int_field(key: &str, value: i64) -> Field {
-    Field::new(key, Value::I64(value))
-}
-
 // Go `TestSuite`. The six subtests run in order, under one lock, exactly as
 // Go's `t.Run` sequence does.
 #[test]
@@ -104,7 +100,7 @@ fn trace_event_category_filtering() {
         &ctx,
         TXN_LIFECYCLE,
         "should-not-record",
-        vec![int_field("value", 1)],
+        vec![tidb_log::Field::int("value", 1)],
     );
     assert!(flight_recorder().snapshot().is_empty());
     assert!(recorder.snapshot().is_empty());
@@ -129,8 +125,8 @@ fn trace_event_records_event() {
         TXN_LIFECYCLE,
         "test-event",
         vec![
-            int_field("count", 42),
-            Field::new("scope", Value::Str("unit-test".to_owned())),
+            tidb_log::Field::int("count", 42),
+            Field::string("scope", "unit-test"),
         ],
     );
 
@@ -161,7 +157,7 @@ fn trace_event_carries_trace_id() {
 
     let raw_trace = [0x01_u8, 0x10, 0xFE, 0xAA];
     let ctx = context_with_trace_id(&TraceContext::background(), &raw_trace);
-    trace_event(&ctx, TXN_2PC, "trace-id-check", vec![int_field("value", 7)]);
+    trace_event(&ctx, TXN_2PC, "trace-id-check", vec![tidb_log::Field::int("value", 7)]);
 
     let events = flight_recorder().snapshot();
     assert_eq!(events.len(), 1);
@@ -189,7 +185,7 @@ fn trace_event_logging_switch() {
         &ctx,
         TXN_LIFECYCLE,
         "disabled-log",
-        vec![int_field("value", 1)],
+        vec![tidb_log::Field::int("value", 1)],
     );
     assert_eq!(flight_recorder().snapshot().len(), flight_before + 1);
     let disabled_logged = recorder.snapshot().len();
@@ -199,7 +195,7 @@ fn trace_event_logging_switch() {
         &ctx,
         TXN_LIFECYCLE,
         "enabled-log",
-        vec![int_field("value", 2)],
+        vec![tidb_log::Field::int("value", 2)],
     );
     assert_eq!(flight_recorder().snapshot().len(), flight_before + 2);
     let recorded = recorder.snapshot();
@@ -226,7 +222,7 @@ fn flight_recorder_cooling_off() {
         &ctx,
         TXN_LIFECYCLE,
         "cooloff-test-event",
-        vec![int_field("value", 1)],
+        vec![tidb_log::Field::int("value", 1)],
     );
 
     // First dump should succeed.
@@ -315,8 +311,8 @@ fn ring_buffer_flush_to() {
         Phase::Instant,
         Vec::new(),
         vec![
-            Field::new("status", Value::Str("ok".to_owned())),
-            int_field("count", 2),
+            Field::string("status", "ok"),
+            tidb_log::Field::int("count", 2),
         ],
         TXN_LIFECYCLE,
     );
@@ -338,7 +334,7 @@ fn snapshots_share_payloads_until_edited() {
         "original",
         Phase::Instant,
         vec![1, 2, 3],
-        vec![int_field("count", 1)],
+        vec![tidb_log::Field::int("count", 1)],
         TXN_LIFECYCLE,
     );
     let context = TraceContext::background();

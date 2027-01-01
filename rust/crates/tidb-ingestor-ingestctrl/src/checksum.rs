@@ -95,7 +95,7 @@ impl Keeper {
     }
     /// Go `gcTTLManager.doUpdateGCTTL`.
     fn update(&self, ctx: &Context, ttl: i64, ts: u64) -> Result<()> {
-        tidb_log::debug("update PD safePoint limit with TTL", &[Field::new("currnet_ts", Value::U64(ts))]);
+        tidb_log::debug("update PD safePoint limit with TTL", &[Field::uint("currnet_ts", ts)]);
         if ts > 0 {
             self.last_sp.store(ts, Ordering::SeqCst);
             self.client
@@ -461,8 +461,8 @@ impl TiDBChecksumExecutor {
             task.info(
                 "increase tidb_backoff_weight",
                 &[
-                    Field::new("original", Value::I64(*weight)),
-                    Field::new("new", Value::I64(DEFAULT_BACKOFF_WEIGHT)),
+                    Field::int("original", *weight),
+                    Field::int("new", DEFAULT_BACKOFF_WEIGHT),
                 ],
             );
             conn.exec(ctx, &set_weight(DEFAULT_BACKOFF_WEIGHT), &[])
@@ -803,7 +803,7 @@ impl TiKVChecksumManager {
                     if retry_time % 60 == 0 {
                         tidb_log::warn(
                             "fetch tso from pd failed and retrying",
-                            &[Field::new("retryTime", Value::I64(retry_time)), zap_error(&error)],
+                            &[Field::int("retryTime", retry_time), zap_error(&error)],
                         );
                     }
                     if ctx.sleep(self.retry_get_ts_interval) {
@@ -851,8 +851,8 @@ impl TiKVChecksumManager {
                 &[
                     Field::string("db", schema),
                     Field::string("table", table),
-                    Field::new("distSQLConcurrency", Value::I64(concurrency as i64)),
-                    Field::new("backoffWeight", Value::I64(self.backoff_weight.into())),
+                    Field::int("distSQLConcurrency", concurrency as i64),
+                    Field::int("backoffWeight", self.backoff_weight),
                 ],
             );
             executor.each(|request| request.concurrency = concurrency as isize);
@@ -873,8 +873,8 @@ impl TiKVChecksumManager {
                             Field::string("db", schema),
                             Field::string("table", table),
                             zap_error(&error),
-                            Field::new("concurrency", Value::I64(concurrency as i64)),
-                            Field::new("retry", Value::I64(retry)),
+                            Field::int("concurrency", concurrency as i64),
+                            Field::int("retry", retry),
                         ],
                     );
                     let retryable = tidb_lightning_common::is_retryable_error(&error);

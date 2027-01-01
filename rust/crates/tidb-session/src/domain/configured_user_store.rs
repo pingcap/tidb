@@ -207,7 +207,7 @@ impl AuthenticatedIdentity {
 /// and the session factory's `CREATE USER`/`GRANT` executor be one store.
 #[derive(Clone)]
 pub struct ConfiguredUserStore {
-    login_storage: Arc<tidb_goruntime::sync::RwLock<Option<Arc<dyn LoginPolicyStorage>>>>,
+    login_storage: Arc<tidb_goruntime::sync::RwLock<Option<Arc<crate::domain::cluster_session_node::login_policy::LoginStorage>>>>,
     accounts: PrivilegeRegistry,
     /// The shared `SET GLOBAL`-scope sysvar table, so a `default_password_lifetime`
     /// a session sets is what this login path reads back for the NEXT login
@@ -220,36 +220,16 @@ pub struct ConfiguredUserStore {
     skip_with_grant: bool,
 }
 
-/// Where login-failure accounting is persisted (Go's
-/// `mysql.user.User_attributes` updates).
-pub trait LoginPolicyStorage: Send + Sync {
-    /// Records `action` for `user`@`host`.
-    fn apply(
-        &self,
-        user: &str,
-        host: &str,
-        action: tidb_privilege::LoginPolicyAction,
-    ) -> Result<(), AuthenticationFailure>;
-
-    /// The committed `Password_locking` of `user`@`host`, read without
-    /// locking the row; `None` when the account or its attributes are gone.
-    fn password_locking(
-        &self,
-        user: &str,
-        host: &str,
-    ) -> Result<Option<tidb_privilege::PasswordLocking>, tidb_terror::MysqlError>;
-}
-
 impl ConfiguredUserStore {
     /// Installs where login failures are recorded.
-    pub fn attach_login_storage(&self, storage: Arc<dyn LoginPolicyStorage>) {
+    pub(crate) fn attach_login_storage(&self, storage: Arc<crate::domain::cluster_session_node::login_policy::LoginStorage>) {
         *self
             .login_storage
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(storage);
     }
 
-    fn login_storage(&self) -> Option<Arc<dyn LoginPolicyStorage>> {
+    fn login_storage(&self) -> Option<Arc<crate::domain::cluster_session_node::login_policy::LoginStorage>> {
         self.login_storage
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -559,8 +539,8 @@ impl ConfiguredUserStore {
             tidb_logutil::bg_logger().error(
                 "get user privilege record fail",
                 &[
-                    tidb_log::Field::new("user", tidb_log::Value::Str(user.to_owned())),
-                    tidb_log::Field::new("host", tidb_log::Value::Str(host.to_owned())),
+                    tidb_log::Field::string("user", user),
+                    tidb_log::Field::string("host", host),
                 ],
             );
             return Err("Failed to get user record".to_owned());
@@ -861,8 +841,8 @@ pub fn lookup_addr(host: &str) -> Vec<String> {
             tidb_log::warn(
                 "net.LookupAddr returned an error during auth check",
                 &[
-                    tidb_log::Field::new("host", tidb_log::Value::Str(host.to_owned())),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(format!("lookup {host}: {error}"))),
+                    tidb_log::Field::string("host", host),
+                    tidb_log::Field::string("error", format!("lookup {host}: {error}")),
                 ],
             );
             Vec::new()

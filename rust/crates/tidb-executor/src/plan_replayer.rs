@@ -704,7 +704,7 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
                         "load bindings failed",
                         &[
                             tidb_logutil::zap_error(error.error_string()),
-                            tidb_log::Field::new("sql", tidb_log::Value::Str(sql)),
+                            tidb_log::Field::string("sql", sql),
                         ],
                     );
                 }

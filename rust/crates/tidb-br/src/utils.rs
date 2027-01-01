@@ -33,7 +33,7 @@ mod tests;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 /// Go `logBackupTaskCount`.
 static LOG_BACKUP_TASK_COUNT: AtomicI32 = AtomicI32::new(0);
@@ -41,13 +41,13 @@ static LOG_BACKUP_TASK_COUNT: AtomicI32 = AtomicI32::new(0);
 /// Go `LogBackupTaskCountInc`.
 pub fn log_backup_task_count_inc() {
     let count = LOG_BACKUP_TASK_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
-    tidb_log::info("inc log backup task", &[Field::new("count", Value::I64(i64::from(count)))]);
+    tidb_log::info("inc log backup task", &[Field::int("count", count)]);
 }
 
 /// Go `LogBackupTaskCountDec`.
 pub fn log_backup_task_count_dec() {
     let count = LOG_BACKUP_TASK_COUNT.fetch_sub(1, Ordering::SeqCst) - 1;
-    tidb_log::info("dec log backup task", &[Field::new("count", Value::I64(i64::from(count)))]);
+    tidb_log::info("dec log backup task", &[Field::int("count", count)]);
 }
 
 /// Go `CheckLogBackupTaskExist`.

@@ -66,8 +66,8 @@ fn top_n_equal(left: Option<&TopN>, right: Option<&TopN>) -> bool {
     }
 }
 
-/// Go `AssertTableEqual`.
-pub fn assert_table_equal(left: &Table, right: &Table) {
+/// Go `storage_test.requireTableEqual`: the counts, histograms and sketches.
+pub fn require_table_equal(left: &Table, right: &Table) {
     assert_eq!(
         left.hist_coll.realtime_count,
         right.hist_coll.realtime_count
@@ -111,7 +111,11 @@ pub fn assert_table_equal(left: &Table, right: &Table) {
         ));
         false
     });
+}
 
+/// Go `AssertTableEqual`: [`require_table_equal`] and the existence maps.
+pub fn assert_table_equal(left: &Table, right: &Table) {
+    require_table_equal(left, right);
     let left_existence = left
         .existence_map
         .as_ref()

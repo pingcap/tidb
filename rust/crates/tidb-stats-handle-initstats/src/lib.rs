@@ -57,10 +57,7 @@ static SAMPLE_LOGGER: LazyLock<SampledLogger> = LazyLock::new(|| {
     sample_logger_factory(
         Duration::from_secs(60),
         1,
-        vec![Field::new(
-            LOG_FIELD_CATEGORY,
-            Value::Str("stats".to_owned()),
-        )],
+        vec![Field::string(LOG_FIELD_CATEGORY, "stats")],
     )()
 });
 

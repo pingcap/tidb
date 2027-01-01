@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use prost::Message as _;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_objstore::storeapi::{CopySpec, Storage};
 use tidb_proto::backup::{File, IngestedSsTs, RewrittenTableId, StorageBackend};
 
@@ -128,8 +128,8 @@ impl PitrCollDep {
         tidb_log::info(
             "Load max copy concurrency",
             &[
-                Field::new("maxCopyConcurrency", Value::U64(self.max_copy_concurrency as u64)),
-                Field::new("stores", Value::U64(stores.len() as u64)),
+                Field::uint("maxCopyConcurrency", self.max_copy_concurrency as u64),
+                Field::uint("stores", stores.len()),
             ],
         );
         Ok(())
@@ -270,9 +270,9 @@ impl Inner {
         tidb_log::info(
             "Persisting extra backup meta.",
             &[
-                Field::new("uuid", Value::Str(self.restore_uuid.lock().unwrap().to_string())),
-                Field::new("path", Value::Str(self.meta_path())),
-                Field::new("takes", Value::Str(format!("{:?}", begin.elapsed()))),
+                Field::string("uuid", self.restore_uuid.lock().unwrap().to_string()),
+                Field::string("path", self.meta_path()),
+                Field::string("takes", format!("{:?}", begin.elapsed())),
             ],
         );
         self.task_storage
@@ -321,8 +321,8 @@ impl Inner {
         tidb_log::info(
             "Copy SST to log backup storage success.",
             &[
-                Field::new("file", Value::Str(f.name.clone())),
-                Field::new("takes", Value::Str(format!("{:?}", copy_start.elapsed()))),
+                Field::string("file", f.name.clone()),
+                Field::string("takes", format!("{:?}", copy_start.elapsed())),
             ],
         );
         f.name = out;
@@ -463,14 +463,14 @@ impl PitrCollector {
         let (inner, ctx) = (Arc::clone(inner), ctx.clone());
         Ok(Some(Box::new(move || {
             if let Err(err) = eg.wait() {
-                tidb_log::warn("Failed to upload SSTs for future PiTR.", &[Field::new("error", Value::Str(err.to_string()))]);
+                tidb_log::warn("Failed to upload SSTs for future PiTR.", &[Field::string("error", err.to_string())]);
                 return Err(err);
             }
             tidb_log::info(
                 "Uploaded a batch of SSTs for future PiTR.",
                 &[
-                    Field::new("take", Value::Str(format!("{:?}", begin.elapsed()))),
-                    Field::new("file-count", Value::U64(file_count)),
+                    Field::string("take", format!("{:?}", begin.elapsed())),
+                    Field::uint("file-count", file_count),
                 ],
             );
             inner
@@ -493,8 +493,8 @@ impl PitrCollector {
                     tidb_log::info(
                         "Log backup SSTs are committed.",
                         &[
-                            Field::new("commitTS", Value::U64(commit_ts)),
-                            Field::new("committedTo", Value::Str(inner.output_path(&[]))),
+                            Field::uint("commitTS", commit_ts),
+                            Field::string("committedTo", inner.output_path(&[])),
                         ],
                     );
                     Ok(())
@@ -504,7 +504,7 @@ impl PitrCollector {
         } else {
             tidb_log::warn(
                 "Backup not success, put a half-finished metadata to the log backup.",
-                &[Field::new("uuid", Value::Str(inner.restore_uuid.lock().unwrap().to_string()))],
+                &[Field::string("uuid", inner.restore_uuid.lock().unwrap().to_string())],
             );
             inner.persist_extra_backup_meta(&cx).map_err(|e| errors::annotate(e, "failed to persist the meta"))
         };

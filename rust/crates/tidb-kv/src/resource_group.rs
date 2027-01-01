@@ -45,12 +45,6 @@ fn decode_table_id(key: &[u8]) -> i64 {
     DECODE_TABLE_ID_FUNC.get().map_or(0, |decoder| decoder(key))
 }
 
-/// Request mutation consumed by the resource-group tagger.
-pub trait ResourceGroupTaggedRequest: FirstKeyRequest {
-    /// Replaces the encoded resource-group tag.
-    fn set_resource_group_tag(&mut self, tag: Vec<u8>);
-}
-
 /// Builds the wire-compatible `tipb.ResourceGroupTag` carried by a KV request.
 ///
 /// `table_id` is always present on the wire, including the default zero, which
@@ -174,13 +168,13 @@ impl ResourceGroupTagBuilder {
     }
 
     /// Builds and attaches a tag to a request.
-    pub fn build<R: ResourceGroupTaggedRequest + ?Sized>(&self, request: Option<&mut R>) {
+    pub fn build(&self, request: Option<&mut ClientRequest<'_>>) {
         let Some(request) = request else {
             return;
         };
         let encoded = self.encode_tag_with_key(get_first_key_from_request(Some(&*request)));
         if !encoded.is_empty() {
-            request.set_resource_group_tag(encoded);
+            request.0.set_resource_group_tag(encoded);
         }
     }
 }
@@ -228,12 +222,6 @@ impl FirstKeyRequest for ClientRequest<'_> {
         } else {
             &[]
         }
-    }
-}
-
-impl ResourceGroupTaggedRequest for ClientRequest<'_> {
-    fn set_resource_group_tag(&mut self, tag: Vec<u8>) {
-        self.0.set_resource_group_tag(tag);
     }
 }
 

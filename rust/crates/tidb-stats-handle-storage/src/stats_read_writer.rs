@@ -18,24 +18,29 @@
 //! util.FlagWrapTxn)`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
+use tidb_gocontext::Context;
+use tidb_goruntime::sync::Mutex;
+use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_datatype::{parse_time, Time, TimeType, MAX_FSP};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::{TableInfo, TableItemID};
 use tidb_stats::Table;
 use tidb_sqlexec::SqlExecError;
 use tidb_stats_handle_usage_predicatecolumn::cluster_predicate_column::ColStatsTimeInfo;
 use tidb_stats_handle_usage_predicatecolumn::predicate_column::save_column_stats_usage_for_table;
-use tidb_stats_handle_util::{StatsSessionContext, FLAG_WRAP_TXN};
-use tidb_stats_util::JsonPredicateColumn;
+use tidb_stats_handle_util::{LeaseHolder, StatsSessionContext, FLAG_WRAP_TXN};
+use tidb_stats_util::{JsonPredicateColumn, JsonTable, TIDB_GLOBAL_STATS};
 use tidb_terror::MysqlError;
 
 use crate::cluster_stats_load::ClusterStatsItem;
 use crate::gc;
+use crate::json::table_stats_from_json;
 use crate::save::{self, AnalyzeResults};
-use tidb_stats_handle_types::{stats_cache::PhysicalTableStatsGetter, MetaUpdate};
+use tidb_stats_handle_types::{stats_cache::{AnalyzeVersionChecker, PhysicalTableStatsGetter}, MetaUpdate, PartitionStatisticLoadTask};
 use crate::update;
 
 /// Go `statsHandler.SPool()` with `util.CallWithSCtx`: `f` runs on one of
@@ -52,26 +57,26 @@ pub trait StatsSessionPool: Send + Sync {
 
 /// Go `AnalyzeStorage`: reads the stats of ANALYZE in the storage, for a
 /// session that has no stats cache.
-pub struct AnalyzeStorage<'a> {
-    pool: &'a dyn StatsSessionPool,
-    lease: Duration,
+pub struct AnalyzeStorage {
+    pool: Arc<dyn StatsSessionPool>,
+    lease: Arc<LeaseHolder>,
 }
 
 /// Go `NewAnalyzeStorage`: an [`AnalyzeStorage`] that runs its SQL in the
 /// sessions of `pool`.
 #[must_use]
-pub fn new_analyze_storage(pool: &dyn StatsSessionPool, lease: Duration) -> AnalyzeStorage<'_> {
+pub fn new_analyze_storage(pool: Arc<dyn StatsSessionPool>, lease: Arc<LeaseHolder>) -> AnalyzeStorage {
     AnalyzeStorage { pool, lease }
 }
 
-impl PhysicalTableStatsGetter for AnalyzeStorage<'_> {
+impl PhysicalTableStatsGetter for AnalyzeStorage {
     /// Pseudo stats (`None`) when the storage has none, as with a cache, and
     /// when the read fails, as the interface has no error.
     fn get_physical_table_stats(&self, physical_id: i64, table: &TableInfo, _db: &str) -> Option<Arc<Table>> {
         let mut stats = None;
         let read = self.pool.call_with_sctx(
             &mut |sctx| {
-                stats = crate::read::table_stats_from_storage(sctx, 0, table, physical_id, false, self.lease, None)?;
+                stats = crate::read::table_stats_from_storage(sctx, 0, table, physical_id, false, self.lease.lease(), None)?;
                 Ok(())
             },
             &[FLAG_WRAP_TXN],
@@ -80,7 +85,7 @@ impl PhysicalTableStatsGetter for AnalyzeStorage<'_> {
             tidb_stats_handle_logutil::stats_logger().warn(
                 "failed to read table stats",
                 &[
-                    tidb_log::Field::new("physicalID", tidb_log::Value::I64(physical_id)),
+                    tidb_log::Field::int("physicalID", physical_id),
                     tidb_logutil::zap_error(&error.message),
                 ],
             );
@@ -89,14 +94,11 @@ impl PhysicalTableStatsGetter for AnalyzeStorage<'_> {
     }
 }
 
-impl AnalyzeStorage<'_> {
+impl AnalyzeVersionChecker for AnalyzeStorage {
     /// Go `AnalyzeVersionMatches`: reads all the versions in two queries. A
     /// failed read is an error, because a false match can keep stats of
     /// another version in the partitions or columns that ANALYZE skips.
-    ///
-    /// # Errors
-    /// The versions could not be read.
-    pub fn analyze_version_matches(&self, physical_ids: &[i64], requested_version: i64) -> Result<bool, MysqlError> {
+    fn analyze_version_matches(&self, physical_ids: &[i64], requested_version: i64) -> Result<bool, MysqlError> {
         let mut versions = HashMap::new();
         self.pool.call_with_sctx(
             &mut |sctx| {
@@ -230,7 +232,7 @@ pub fn handle_slow_stats_saving(
         "Update stats cache is too slow",
         &[
             Field::duration("duration", elapsed),
-            Field::new("physicalID", Value::I64(table_id)),
+            Field::int("physicalID", table_id),
         ],
     );
     match update_stats_meta_ver_and_last_hist_update_ver(pool, table_id) {
@@ -238,8 +240,8 @@ pub fn handle_slow_stats_saving(
             logger.info(
                 "Successfully updated stats meta version for slow saving",
                 &[
-                    Field::new("statsVer", Value::U64(stats_ver)),
-                    Field::new("physicalID", Value::I64(table_id)),
+                    Field::uint("statsVer", stats_ver),
+                    Field::int("physicalID", table_id),
                 ],
             );
             Ok(())
@@ -248,7 +250,7 @@ pub fn handle_slow_stats_saving(
             logger.error(
                 "Failed to update stats meta version for slow saving, the stats cache on other TiDB nodes may be inconsistent",
                 &[
-                    Field::new("physicalID", Value::I64(table_id)),
+                    Field::int("physicalID", table_id),
                     tidb_logutil::zap_error(error.to_string()),
                 ],
             );
@@ -283,6 +285,139 @@ pub fn save_meta_to_storage(
         Ok(0)
     })
     .map(|_| ())
+}
+
+/// Go `TestLoadStatsErr`: the context key under which a test puts the
+/// [`LoadStatsFunc`] that loads each table instead of the storage.
+pub struct TestLoadStatsErr;
+
+/// Go `loadStatsFromJSON`'s signature, as [`TestLoadStatsErr`] carries it.
+pub type LoadStatsFunc =
+    Box<dyn Fn(&TableInfo, i64, Option<&JsonTable>) -> Result<(), MysqlError> + Send + Sync>;
+
+/// Go `ReadWriter.LoadStatsFromJSONConcurrently`: the workers take the tasks
+/// in order and stop at the first error. A worker's panic is its error.
+///
+/// # Errors
+/// The first error of a worker.
+pub fn load_stats_from_json_concurrently(
+    ctx: &Context,
+    pool: &dyn StatsSessionPool,
+    lease: Duration,
+    table_info: &TableInfo,
+    tasks: &[PartitionStatisticLoadTask<'_>],
+    concurrency_for_partition: usize,
+) -> Result<(), MysqlError> {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let concurrency = match concurrency_for_partition {
+        0 => processors.div_ceil(2),
+        // for safety
+        concurrency => concurrency.min(processors),
+    };
+    let test_load = ctx.value::<TestLoadStatsErr, LoadStatsFunc>().filter(|_| tidb_intest::in_test());
+    let load = |task: &PartitionStatisticLoadTask<'_>| match test_load {
+        Some(load) => load(table_info, task.physical_id, task.json_table),
+        None => load_stats_from_json(pool, lease, table_info, task.physical_id, task.json_table),
+    };
+    let tasks = Mutex::new(tasks.iter());
+    let first_error = Mutex::new(None);
+    let worker = || loop {
+        let task = tasks.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some(task) = task else { return };
+        let loaded = catch_unwind(AssertUnwindSafe(|| load(task)))
+            .unwrap_or_else(|panic| Err(MysqlError::unknown(tidb_logutil::panic_text(&*panic))));
+        let mut first_error = first_error.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = loaded {
+            first_error.get_or_insert(error);
+        }
+        if first_error.is_some() {
+            return;
+        }
+    };
+    tidb_goruntime::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            scope
+                .spawn_with(std::thread::Builder::new()
+                        .name("load-stats-partition".to_owned())
+                        .stack_size(tidb_worker_stack::WORKER_STACK_BYTES), &worker)
+                .expect("the worker starts");
+        }
+    });
+    first_error.into_inner().unwrap_or_else(PoisonError::into_inner).map_or(Ok(()), Err)
+}
+
+/// Go `ReadWriter.LoadStatsFromJSONNoUpdate`: saves the statistics of the
+/// table the dump names, or of its partitions and its `global` entry, and
+/// leaves the statistics cache alone.
+///
+/// # Errors
+/// `is` has no such table, or a load failed.
+pub fn load_stats_from_json_no_update(
+    ctx: &Context,
+    pool: &dyn StatsSessionPool,
+    lease: Duration,
+    is: &SessionExtendedInfoSchema,
+    json_tbl: &JsonTable,
+    concurrency_for_partition: usize,
+) -> Result<(), MysqlError> {
+    let table = is
+        .table_by_name(&json_tbl.database_name, &json_tbl.table_name)
+        .map_err(|error| MysqlError::from_terror(&error))?;
+    let table_info = table.meta().read().clone();
+    let (Some(pi), Some(partitions)) = (table_info.get_partition_info(), json_tbl.partitions.as_ref()) else {
+        return load_stats_from_json(pool, lease, &table_info, table_info.id, Some(json_tbl));
+    };
+    let mut tasks = Vec::new();
+    for def in pi.read().definitions.snapshot() {
+        if let Some(Some(json_table)) = partitions.get(def.name.lowercase()) {
+            tasks.push(PartitionStatisticLoadTask { physical_id: def.id, json_table: Some(json_table) });
+        }
+    }
+    // load global-stats if existed
+    if let Some(global_stats) = partitions.get(TIDB_GLOBAL_STATS) {
+        tasks.push(PartitionStatisticLoadTask { physical_id: table_info.id, json_table: global_stats.as_ref() });
+    }
+    load_stats_from_json_concurrently(ctx, pool, lease, &table_info, &tasks, concurrency_for_partition)
+}
+
+/// Go `ReadWriter.loadStatsFromJSON`: each histogram, then the predicate
+/// columns, then the counts, each in a transaction of its own.
+fn load_stats_from_json(
+    pool: &dyn StatsSessionPool,
+    lease: Duration,
+    table_info: &TableInfo,
+    physical_id: i64,
+    json_tbl: Option<&JsonTable>,
+) -> Result<(), MysqlError> {
+    let json_tbl = json_tbl
+        .ok_or_else(|| MysqlError::unknown(tidb_goruntime::go_runtime::NIL_POINTER_DEREFERENCE))?;
+    let tbl = table_stats_from_json(table_info, physical_id, json_tbl)
+        .map_err(|error| MysqlError::unknown(error.to_string()))?
+        .hist_coll;
+    let (columns, indexes) = (tbl.stable_order_col_slice(), tbl.stable_order_idx_slice());
+    let columns = columns.iter().map(|column| ClusterStatsItem::from(&**column));
+    let indexes = indexes.iter().map(|index| ClusterStatsItem::from(&**index));
+    for item in columns.chain(indexes) {
+        // The table level count and modify_count would be overridden by the
+        // `save_meta_to_storage` below, so we don't need to care about them
+        // here.
+        save_col_or_idx_stats_to_storage(
+            pool,
+            lease,
+            physical_id,
+            tbl.realtime_count,
+            0,
+            &item,
+            item.stats_ver,
+            false,
+        )?;
+    }
+    save_column_stats_usage_to_storage(pool, physical_id, json_tbl.predicate_columns.as_deref().unwrap_or_default())?;
+    save_meta_to_storage(
+        pool,
+        true,
+        &[MetaUpdate { physical_id, count: tbl.realtime_count, modify_count: tbl.modify_count }],
+    )
 }
 
 /// Go `statsReadWriter.SaveColumnStatsUsageToStorage`.

@@ -225,7 +225,7 @@ fn log_endpoint_check_warning(input: &EndpointCheckInput, result: &EndpointCheck
 }
 
 fn endpoint_warning_fields(input: &EndpointCheckInput, result: &EndpointCheckResult) -> Vec<tidb_log::Field> {
-    let string = |key: &str, value: &str| tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()));
+    let string = |key: &str, value: &str| tidb_log::Field::string(key, value);
     let reason = result.reason.map_or("", EndpointCheckReason::as_str);
     let action = result
         .reason

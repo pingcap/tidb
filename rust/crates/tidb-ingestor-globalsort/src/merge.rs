@@ -18,7 +18,7 @@ use tidb_ingestor_simplesst::{
 };
 use tidb_objstore::storeapi::Storage;
 
-use crate::{int_field, Result};
+use crate::Result;
 
 /// Go `MaxMergingFilesPerThread`.
 pub const MAX_MERGING_FILES_PER_THREAD: usize = 250;
@@ -96,7 +96,7 @@ impl MergeOperator {
         let total_reader_memory_size = get_merge_reader_memory(memory_per_core, concurrency);
         tidb_log::info(
             "create merge operator",
-            &[int_field("memory-per-core", memory_per_core), int_field("total-reader-memory-size", total_reader_memory_size)],
+            &[tidb_log::Field::int("memory-per-core", memory_per_core), tidb_log::Field::int("total-reader-memory-size", total_reader_memory_size)],
         );
         // Go's workers run under the workerpool context itself, which an
         // operator error cancels; here a failing worker cancels the
@@ -217,9 +217,9 @@ pub fn merge_overlapping_files(ctx: &Context, paths: &[String], op: &MergeOperat
     tidb_log::info(
         "start to merge overlapping files",
         &[
-            int_field("file-count", paths.len() as i64),
-            int_field("file-groups", data_files_slice.len() as i64),
-            int_field("concurrency", concurrency as i64),
+            tidb_log::Field::int("file-count", paths.len() as i64),
+            tidb_log::Field::int("file-groups", data_files_slice.len() as i64),
+            tidb_log::Field::int("concurrency", concurrency as i64),
         ],
     );
     let active_group_count = data_files_slice.len().min(concurrency);
@@ -339,7 +339,7 @@ fn merge_overlapping_files_internal(
     task.end(
         tidb_log::Level::Error,
         result.as_ref().err().map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
-        &[tidb_log::Field::string("writer-id", writer_id), int_field("file-count", paths.len() as i64)],
+        &[tidb_log::Field::string("writer-id", writer_id), tidb_log::Field::int("file-count", paths.len() as i64)],
     );
     result
 }
@@ -373,9 +373,9 @@ fn merge_into_one_file(
     tidb_log::info(
         "calculated merge writer part size",
         &[
-            int_field("input-size", iter.input_size()),
-            int_field("part-size", part_size),
-            int_field("file-count", paths.len() as i64),
+            tidb_log::Field::int("input-size", iter.input_size()),
+            tidb_log::Field::int("part-size", part_size),
+            tidb_log::Field::int("file-count", paths.len() as i64),
         ],
     );
     let mut writer = WriterBuilder::new()

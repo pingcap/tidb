@@ -15,7 +15,7 @@
 use std::fmt;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 
 use tidb_datatype::{Datum, UNSPECIFIED_LENGTH};
@@ -61,18 +61,35 @@ pub static STATS_CONTEXT: LazyLock<TraceContext> = LazyLock::new(|| {
 
 /// What this package reads of `sessionctx.Context` beside the session's
 /// variables and SQL.
-pub trait StatsSessionContext: SessionContext {
+pub trait StatsSessionContext: SessionContext + tidb_infoschema::LatestInfoSchema {
     /// Go `Txn(true).StartTS`.
     fn transaction_start_ts(&self, active: bool) -> Result<u64, SqlExecError>;
     /// Go `GetStore().GetOracle().GetTimestamp`: a fresh timestamp.
     fn current_ts(&self) -> Result<u64, SqlExecError>;
-    /// Go `sctx.GetLatestInfoSchema().TableByID(tableID)`'s `Meta()`; `None`
-    /// when the latest schema has no such table.
-    fn latest_table_meta_by_id(&self, table_id: i64) -> Option<tidb_model::GoShared<TableInfo>>;
+    /// Go `GetSessionVars().SnapshotInfoschema = schema` while `SnapshotTS`
+    /// is 0: the statements plan with `schema` and read the current data.
+    fn set_snapshot_info_schema(&self, schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>);
     /// The value stored under Go `mock.RestrictedSQLExecutorKey`.
     fn mock_restricted_sql_executor(&self) -> Option<Arc<MockRestrictedSqlExecutor>> {
         None
     }
+}
+
+/// Go `vars.SnapshotInfoschema = is` with its deferred `= nil`: the binding
+/// ends when the answer drops.
+#[must_use]
+pub fn with_snapshot_info_schema<'a, C: StatsSessionContext + ?Sized>(
+    sctx: &'a C,
+    schema: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> impl Drop + 'a {
+    struct Clear<'a, C: StatsSessionContext + ?Sized>(&'a C);
+    impl<C: StatsSessionContext + ?Sized> Drop for Clear<'_, C> {
+        fn drop(&mut self) {
+            self.0.set_snapshot_info_schema(None);
+        }
+    }
+    sctx.set_snapshot_info_schema(Some(schema));
+    Clear(sctx)
 }
 
 #[derive(Debug)]
@@ -146,7 +163,7 @@ fn restore_stats_vars(vars: &mut SessionVars, snapshot: StatsSessionVarsSnapshot
                 TIME_ZONE => "restore statistics session time zone failed",
                 _ => "restore statistics session variable failed",
             };
-            bg_logger().warn(message, &[Field::new("name", Value::Str(name.to_owned())), Field::new("error", Value::Str(err.to_string()))]);
+            bg_logger().warn(message, &[Field::string("name", name), Field::string("error", err.to_string())]);
         }
     }
 }
@@ -587,14 +604,13 @@ mod tests {
 
     }
 
-    impl StatsSessionContext for MockContext {
-        fn latest_table_meta_by_id(
-            &self,
-            _table_id: i64,
-        ) -> Option<tidb_model::GoShared<TableInfo>> {
-            None
+    impl tidb_infoschema::LatestInfoSchema for MockContext {
+        fn get_latest_info_schema(&self) -> Arc<tidb_infoschema::SessionExtendedInfoSchema> {
+            unimplemented!("no test reads the schema")
         }
+    }
 
+    impl StatsSessionContext for MockContext {
         fn transaction_start_ts(&self, active: bool) -> Result<u64, SqlExecError> {
             assert!(active);
             Ok(self.start_ts)
@@ -602,6 +618,10 @@ mod tests {
 
         fn current_ts(&self) -> Result<u64, SqlExecError> {
             Ok(self.start_ts)
+        }
+
+        fn set_snapshot_info_schema(&self, _schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>) {
+            unimplemented!("no test plans with a snapshot schema")
         }
 
         fn mock_restricted_sql_executor(&self) -> Option<Arc<MockRestrictedSqlExecutor>> {

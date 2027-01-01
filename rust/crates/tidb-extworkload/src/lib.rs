@@ -29,7 +29,7 @@ use tidb_config::external_workload::{
     ExternalWorkload, ExternalWorkloadRole, ROLE_AUTO_ANALYZE_WORKER, ROLE_GCV2_WORKER, ROLE_MASTER,
     ROLE_TTL_TASK_WORKER,
 };
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tikv_client::proto::keyspacepb::KeyspaceMeta;
 
 use client::{CallContext, CallLabels, Client, ClientError, ClientOption};
@@ -235,9 +235,9 @@ pub fn new_manager(
     tidb_logutil::bg_logger().info(
         "external workload manager installed",
         &[
-            Field::new("role", Value::Str(cfg.role.0.clone())),
-            Field::new("keyspace", Value::Str(keyspace_meta.name.clone())),
-            Field::new("keyspace-id", Value::U64(u64::from(keyspace_meta.get_id()))),
+            Field::string("role", cfg.role.0.clone()),
+            Field::string("keyspace", keyspace_meta.name.clone()),
+            Field::uint("keyspace-id", keyspace_meta.get_id()),
         ],
     );
     Ok(Some(new_manager_with_client(cli, cfg.role.clone(), keyspace_meta.clone())))

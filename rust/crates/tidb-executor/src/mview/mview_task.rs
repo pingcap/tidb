@@ -271,7 +271,7 @@ fn warn(msg: &str, monitor: &str, error: &DriverError) {
     tidb_logutil::bg_logger().warn(
         msg,
         &[
-            tidb_log::Field::new("monitor", tidb_log::Value::Str(monitor.to_owned())),
+            tidb_log::Field::string("monitor", monitor),
             tidb_logutil::zap_error(super::mview_refresh::driver_message(error)),
         ],
     );

@@ -315,6 +315,15 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         );
         value
     }
+
+    /// The current, unexpired resident value, for a caller that is not a
+    /// reader: it counts for neither the admission policy nor the metrics.
+    pub fn peek<K: Key + ?Sized>(&self, key: &K) -> Option<V> {
+        let _operation = self.core.operation()?;
+        let (key, conflict) = self.core.hash(key);
+        self.core.store.get_with(key, conflict, V::clone)
+    }
+
     /// Queue a new value or immediately replace a resident; admission may reject it.
     pub fn set<K: Key + ?Sized>(&self, key: &K, value: V, cost: i64) -> bool {
         self.set_with_ttl(key, value, cost, 0)

@@ -79,8 +79,6 @@ impl DomainSessions for Domain {
         session.attach_privileges(self.privileges.clone());
         session.install_domain_services(crate::domain_services::DomainServices {
             ddl: Arc::clone(&self.ddl),
-            analyze: super::statistics::analyze_handle(self),
-            stats: super::statistics::stats_statement_service(self),
             domain: self.binding_session_factory.clone(),
         });
         // Go `GetBindingHandle(sctx)` reads the domain's handle at match time:
@@ -213,11 +211,11 @@ impl DomainSessions for Domain {
         // and every session takes a clone.
         let loaded = self.catalog.get_latest();
         let statistics_loading = ClusterStatisticsLoading {
-            view: Arc::clone(&self.statistics_view),
+            stats: Arc::clone(self.stats_handle().cache()),
             loader: Arc::new(ClusterStatisticsItemLoader {
                 domain: self.binding_session_factory.clone(),
                 catalog: Arc::clone(&self.catalog),
-                stats: Arc::clone(&self.stats),
+                stats: Arc::clone(self.stats_handle().cache()),
                 global_vars: self.global_vars.clone(),
             }),
             workers: Arc::clone(
@@ -247,15 +245,12 @@ impl DomainSessions for Domain {
                 loaded.schema_meta_version(),
                 loaded.skipped_tables().to_vec(),
             ),
-            commit_hooks: Arc::new({
-                let shared = Arc::new(super::NodeCommitShared {
-                    schema_validator: self.schema_validator.clone(),
-                    schema_pins: Arc::clone(&self.schema_pins),
-                    connection_id,
-                    catalog: std::sync::OnceLock::new(),
-                    pin_slot: std::sync::OnceLock::new(),
-                });
-                move |session, schema_version| NodeCommitHooks::boxed(&shared, schema_version, || session.shared_catalog())
+            commit_hooks: Arc::new(crate::txn_manager::NodeCommitShared {
+                schema_validator: self.schema_validator.clone(),
+                schema_pins: Arc::clone(&self.schema_pins),
+                connection_id,
+                catalog: std::sync::OnceLock::new(),
+                pin_slot: std::sync::OnceLock::new(),
             }),
             connection_id: connection_id,
             parked_local_infile: None,
@@ -291,8 +286,6 @@ impl DomainSessions for Domain {
             let cached_table_session: Arc<tidb_domain_core::cluster_session::CachedTableSessionFactory> =
                 Arc::from(self.cached_table_session_factory());
             let globals = self.global_vars.clone();
-            // Go plans a stale read from the domain's current statistics.
-            let statistics_view = Arc::clone(&self.statistics_view);
             session.set_historical_read_provider(Arc::new(move |ts, resource_group, schema| {
                 let hold = Arc::new(tidb_kv::ACTIVE_START_TS.hold(ts));
                 let snapshot = tidb_domain_core::cluster_transactions::get_snapshot_for_group(transactions.store(), ts, resource_group);
@@ -310,7 +303,6 @@ impl DomainSessions for Domain {
                     let loaded = loaded.map_err(historical_catalog_error)?;
                     let built = cluster_session_catalog_with_templates(
                         &loaded,
-                        Some(Arc::clone(&statistics_view)),
                         auto_ids.as_ref(),
                         None,
                         Some(cached_table_session.as_ref()),
@@ -337,7 +329,6 @@ impl DomainSessions for Domain {
             let cached_table_session: Arc<tidb_domain_core::cluster_session::CachedTableSessionFactory> =
                 Arc::from(self.cached_table_session_factory());
             let globals = self.global_vars.clone();
-            let statistics_view = Arc::clone(&self.statistics_view);
             let restricted_sql = Arc::new(NodeRestrictedSql::of_issuer(
                 self.binding_session_factory.clone(),
                 session.restricted_sql_issuer(),
@@ -356,7 +347,6 @@ impl DomainSessions for Domain {
                     snapshot,
                     &catalogs,
                     &globals,
-                    &statistics_view,
                     auto_ids.as_ref(),
                     cached_table_session.as_ref(),
                 )
@@ -369,7 +359,7 @@ impl DomainSessions for Domain {
         if let Some(syncer) = &self.global_config_syncer {
             session.set_global_config_syncer(Arc::clone(syncer));
         }
-        session.set_index_usage_collector(self.stats_usage.index_usage_collector());
+        session.set_index_usage_collector(self.stats_handle().usage().index_usage_collector());
         if self
             .stats_usage_workers
             .get()
@@ -377,25 +367,15 @@ impl DomainSessions for Domain {
             && tidb_config::config_tree::config::get_global_config().enable_collect_execution_info
         {
             session.set_session_index_usage_collector(
-                self.stats_usage.new_session_index_usage_collector(),
+                self.stats_handle().usage().new_session_index_usage_collector(),
             );
         }
-        session.set_stats_collector(self.stats_usage.new_session_stats_item());
+        session.set_stats_collector(self.stats_handle().usage().new_session_stats_item());
         session.attach_pushdown_blacklists(self.pushdown_blacklists.clone());
         session.set_data_lock_waits_provider(self.data_lock_waits.clone());
         session.set_tiflash_client(Arc::new(
             tidb_domain_core::domain::ClusterTiFlashClient(self.transactions.kv_storage()),
         ));
-        session.set_column_stats_usage_provider(Arc::new(ClusterColumnStatsUsageProvider {
-            domain: self.binding_session_factory.clone(),
-        }));
-        session.set_approximate_table_count_provider(
-            Arc::clone(&self.approximate_table_counts) as Arc<_>,
-        );
-        session.set_analyze_status_provider(Arc::new(ClusterAnalyzeStatusProvider {
-            domain: self.binding_session_factory.clone(),
-            approximate_counts: Arc::clone(&self.approximate_table_counts),
-        }));
         session.set_table_storage_stats_provider(Arc::new(ClusterTableStorageStatsProvider {
             domain: self.binding_session_factory.clone(),
         }));
@@ -996,19 +976,11 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
 }
 
 impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext {
-    fn latest_table_meta_by_id(
-        &self,
-        table_id: i64,
-    ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        self.with_session(|session| {
-            let catalog = session.session.shared_catalog();
-            let catalog = catalog
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Ok(catalog.table_by_id(table_id).map(|(_, table)| table.meta()))
-        })
-        .ok()
-        .flatten()
+    fn set_snapshot_info_schema(&self, schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>) {
+        let _ = self.with_session(|session| {
+            session.node.follower.set_snapshot_info_schema(session.session, schema);
+            Ok(())
+        });
     }
 
     fn transaction_start_ts(&self, active: bool) -> Result<u64, tidb_sqlexec::SqlExecError> {
@@ -1207,21 +1179,11 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
             .map_err(|error| error.to_string())
     }
 
-    fn set_snapshot_info_schema(&self, schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>) {
-        let _ = self.with_session(|session| {
-            session.node.follower.set_snapshot_info_schema(session.session, schema);
-            Ok(())
-        });
-    }
-
-    fn bind_analyze_stats_handle(&self, handle: Option<tidb_domain_core::sys_session::AnalyzeHandleWithoutCache>) {
-        let _ = self.with_session(|session| {
-            let handle = handle
-                .zip(session.node.cross_ks_store.as_ref())
-                .map(|(handle, target)| super::statistics::new_handle_without_cache(target, handle));
-            session.session.bind_analyze_stats_handle(handle);
-            Ok(())
-        });
+    fn bind_analyze_stats_handle(
+        &self,
+        handle: Option<Arc<tidb_stats_handle_analyze::Handle>>,
+    ) -> Option<Arc<tidb_stats_handle_analyze::Handle>> {
+        self.with_session(|session| Ok(session.session.bind_analyze_stats_handle(handle))).ok().flatten()
     }
 
     /// Go `ddlHandlerImpl.HandleDDLEvent`'s subscriber, its statements on
@@ -1320,7 +1282,6 @@ fn load_snapshot_catalog(
     snapshot: std::sync::Arc<dyn tidb_kv::cluster_storage::ClusterSnapshot>,
     catalogs: &tidb_infoschema_issyncer::catalog_watch::InfoCache,
     globals: &tidb_domain::global_sysvars::GlobalSysvars,
-    statistics_view: &Arc<tidb_stats_handle::StatisticsView>,
     auto_ids: &dyn tidb_table::table_from_meta::TableAutoIds,
     cached_table_session: &tidb_domain_core::cluster_session::CachedTableSessionFactory,
 ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_driver_error::DriverError> {
@@ -1335,7 +1296,6 @@ fn load_snapshot_catalog(
     let loaded = loaded.map_err(historical_catalog_error)?;
     let built = cluster_session_catalog_with_templates(
         &loaded,
-        Some(Arc::clone(statistics_view)),
         auto_ids,
         None,
         Some(cached_table_session),
@@ -1399,7 +1359,6 @@ pub fn get_snapshot_info_schema(
         snapshot,
         &domain.catalog,
         &domain.global_vars,
-        &domain.statistics_view,
         domain.auto_ids.as_ref(),
         cached_table_session.as_ref(),
     )
@@ -1427,7 +1386,6 @@ pub fn build_import_query_info_schema(
         Arc::from(domain.cached_table_session_factory());
     let built = cluster_session_catalog_with_templates(
         &loaded,
-        Some(Arc::clone(&domain.statistics_view)),
         domain.auto_ids.as_ref(),
         None,
         Some(cached_table_session.as_ref()),

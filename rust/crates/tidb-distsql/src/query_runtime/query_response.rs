@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pull-based ownership boundary corresponding to Go's `kv.Response` and
-//! `selectResult`.
+//! Go `selectResult` over a `kv.Response`: read raw, or handed to the
+//! decoder.
 
 use std::sync::Arc;
 
@@ -25,21 +25,11 @@ use crate::select_result_stats::{DistSqlStats, SelectResultRuntimeStats};
 use tidb_kv::QueryResponseError;
 use crate::WarningCollector;
 
-/// Pull-based raw response owner: Go's `kv.Response` (`tidb_kv::Response`)
-/// with what DistSQL's `selectResult` reads off the coprocessor iterator
-/// behind it.
-pub trait QueryResponse: tidb_kv::Response {}
-
-/// Every `kv.Response`: the optional hooks distsql reads (Go's type
-/// assertions on `kv.Response`, e.g. `copr.CopInfo`) are the kv trait's own.
-impl<R: tidb_kv::Response + ?Sized> QueryResponse for R {}
-
-
-/// Go-shaped DistSQL result that owns one raw response until conversion or
-/// close.
-pub struct QuerySelectResult<R: QueryResponse> {
-    response: Option<R>,
-    metadata: SelectResultMetadata,
+/// Go `selectResult` before its rows are decoded: it owns the response until
+/// [`Self::into_select_iter`] or [`Self::close`].
+pub struct QuerySelectResult {
+    response: Option<Box<dyn tidb_kv::Response + Send>>,
+    pub(super) metadata: SelectResultMetadata,
     final_field_types: Vec<FieldType>,
     time_zone: SessionTimeZone,
     warnings: WarningCollector,
@@ -61,14 +51,13 @@ struct RawRuntimeStats {
     scan_detail: tikv_client::util::ScanDetail,
 }
 
-impl<R: QueryResponse> QuerySelectResult<R> {
+impl QuerySelectResult {
     pub(super) fn new(
-        response: R,
+        response: Box<dyn tidb_kv::Response + Send>,
         metadata: SelectResultMetadata,
-        final_field_types: Vec<FieldType>,
-        time_zone: SessionTimeZone,
-        warnings: WarningCollector,
+        context: super::QueryResultContext,
     ) -> Self {
+        let super::QueryResultContext { final_field_types, time_zone, warnings } = context;
         Self {
             response: Some(response),
             metadata,
@@ -115,7 +104,7 @@ impl<R: QueryResponse> QuerySelectResult<R> {
         }
     }
 
-    /// Borrows the result metadata fixed before the transport send.
+    /// The result metadata fixed before the send.
     #[must_use]
     pub const fn result_metadata(&self) -> &SelectResultMetadata {
         &self.metadata
@@ -168,17 +157,14 @@ impl<R: QueryResponse> QuerySelectResult<R> {
     pub fn into_select_iter(
         mut self,
         intermediate_output_types: Vec<Vec<FieldType>>,
-    ) -> SelectResponseIter
-    where
-        R: Send + 'static,
-    {
+    ) -> SelectResponseIter {
         let response = self
             .response
             .take()
             .expect("an open query result owns its response");
         self.closed = true;
         SelectResponseIter::from_query_response(
-            Box::new(response),
+            response,
             self.final_field_types.clone(),
             intermediate_output_types,
             self.time_zone.clone(),
@@ -237,7 +223,7 @@ impl<R: QueryResponse> QuerySelectResult<R> {
     }
 }
 
-impl<R: QueryResponse> Drop for QuerySelectResult<R> {
+impl Drop for QuerySelectResult {
     fn drop(&mut self) {
         let _ = self.close();
     }

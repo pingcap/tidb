@@ -30,7 +30,7 @@ use tidb_expr::expression::Expression;
 use tidb_gocontext::Context;
 use tidb_hack::raw_bytes::bytes_to_str;
 use tidb_lightning_mydump::{parse_compression_on_file_extension, to_storage_compress_type, CsvError, Parser};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_objstore::objectio::Reader;
 
 use crate::driver::MLogTables;
@@ -510,8 +510,8 @@ impl EncodeWorker<'_> {
                 values.ctx.logger().info(
                     "batch limit hit when inserting rows",
                     &[
-                        Field::new("maxBatchRows", Value::I64(values.ctx.executor_chunk_sizes().1 as i64)),
-                        Field::new("totalRows", Value::U64(values.row_count as u64)),
+                        Field::int("maxBatchRows", values.ctx.executor_chunk_sizes().1 as i64),
+                        Field::uint("totalRows", values.row_count as u64),
                     ],
                 );
                 return Ok(());
@@ -619,8 +619,8 @@ impl CommitWorker {
             "commit one task success",
             &[
                 Field::duration("commit time usage", start.elapsed()),
-                Field::new("keys processed", Value::U64(cnt)),
-                Field::new("taskCnt processed", Value::U64(self.task_cnt)),
+                Field::uint("keys processed", cnt),
+                Field::uint("taskCnt processed", self.task_cnt),
             ],
         );
         Ok(())

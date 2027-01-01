@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read};
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use tidb_vardef::sysvar::INNODB_LOCK_WAIT_TIMEOUT;
 use tidb_variable::sysvar::{get_sys_var, SCOPE_SESSION};
@@ -70,7 +70,7 @@ impl From<toml::de::Error> for LoadError {
 
 fn warn(message: String, error: Option<String>) {
     let fields = error
-        .map(|error| vec![Field::new("error", Value::Str(error))])
+        .map(|error| vec![Field::string("error", error)])
         .unwrap_or_default();
     tidb_logutil::bg_logger().warn(&message, &fields);
 }

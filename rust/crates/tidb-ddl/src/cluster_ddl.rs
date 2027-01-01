@@ -55,7 +55,7 @@ use tidb_hack::GoCaseCompare;
 use tidb_meta::{key, value};
 use tidb_model::action_type::ActionType;
 use tidb_model::db::DBInfo;
-use tidb_model::index::{IndexInfo};
+use tidb_model::index::IndexInfo;
 use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 use tidb_model::schema_diff::{AffectedOption, SchemaDiff};
 use tidb_model::schema_state::SchemaState;
@@ -308,7 +308,7 @@ pub fn get_mdl_ver(worker: &DdlStepWorker, ddl_job_id: i64) -> Result<Option<i64
 /// Go `jobCtx.logger`: `DDLLogger().With(zap.Int64("jobID", jobID))`.
 pub(crate) fn job_logger(job_id: i64) -> tidb_log::Logger {
     tidb_ddl_logutil::ddl_logger()
-        .with_fields(&[tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id))])
+        .with_fields(&[tidb_log::Field::int("jobID", job_id)])
 }
 
 pub(crate) use tidb_ddl_jobsubmit::wrap_key_2_string;
@@ -766,7 +766,7 @@ fn async_notify_event(
             // Go logs this after its loop whether or not the send succeeded.
             tidb_ddl_logutil::ddl_logger().warn(
                 "fail to notify DDL event",
-                &[tidb_log::Field::new("event", tidb_log::Value::Str(event.to_string()))],
+                &[tidb_log::Field::string("event", event.to_string())],
             );
         }
     }
@@ -796,8 +796,8 @@ fn async_notify_event(
     tidb_ddl_logutil::ddl_logger().error(
         "Error publish schema change event",
         &[
-            tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-            tidb_log::Field::new("subJobID", tidb_log::Value::I64(sub_job_id)),
+            tidb_log::Field::int("jobID", job.id),
+            tidb_log::Field::int("subJobID", sub_job_id),
             tidb_log::Field::string("event", event.to_string()),
             tidb_logutil::zap_error(&error),
         ],

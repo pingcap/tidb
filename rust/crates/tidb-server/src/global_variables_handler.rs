@@ -39,7 +39,7 @@ pub(crate) fn global_variables_response(r: &crate::http_status::Request<'_>) -> 
         Err(error) => {
             tidb_logutil::bg_logger().error(
                 "unable to create session for global variables",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                &[tidb_log::Field::string("error", error)],
             );
             return failed();
         }
@@ -57,8 +57,8 @@ pub(crate) fn global_variables_response(r: &crate::http_status::Request<'_>) -> 
                 tidb_logutil::bg_logger().error(
                     "unable to read global variable",
                     &[
-                        tidb_log::Field::new("name", tidb_log::Value::Str(sys_var.name.to_owned())),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(format!("{error:?}"))),
+                        tidb_log::Field::string("name", sys_var.name),
+                        tidb_log::Field::string("error", format!("{error:?}")),
                     ],
                 );
                 return failed();

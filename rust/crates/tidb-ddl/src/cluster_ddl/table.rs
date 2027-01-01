@@ -195,7 +195,7 @@ pub(super) fn revertible_point_with_table(
 
 /// The table's fields of a log line.
 fn table_id_field(info: &TableInfo) -> tidb_log::Field {
-    tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))
+    tidb_log::Field::int("tableID", info.id)
 }
 
 /// Go `onRebaseAutoIncrementIDType`.
@@ -540,7 +540,7 @@ pub(super) fn on_update_ti_flash_replica_status(
                 "TiFlash replica become unavailable",
                 &[
                     table_id_field(&info),
-                    tidb_log::Field::new("partitionID", tidb_log::Value::I64(physical_id)),
+                    tidb_log::Field::int("partitionID", physical_id),
                 ],
             );
         }

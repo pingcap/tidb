@@ -12,7 +12,6 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
 tidb-datatype = { path = "../tidb-datatype" }
-tidb-syssession = { path = "../tidb-syssession" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
@@ -48,7 +47,7 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

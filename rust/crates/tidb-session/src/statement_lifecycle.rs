@@ -27,7 +27,7 @@
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::sync::Arc;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_terror::MysqlError;
 use tidb_executor::access_path::StatementReadShape;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -362,7 +362,7 @@ impl StatementLifecycle<'_> {
             {
                 let start_ts = self.txn.explicit().and_then(|txn| txn.start_ts_if_active()).unwrap_or(0);
                 let created = self.txn.create_time().unwrap_or_else(std::time::Instant::now);
-                let txn = tidb_log::Field::new("txn", tidb_log::Value::U64(start_ts));
+                let txn = tidb_log::Field::uint("txn", start_ts);
                 if error.identity == Some(tidb_kv::ERR_SHARED_LOCK_LOST.identity()) {
                     let error = tidb_logutil::zap_error(error.error_string());
                     tidb_logutil::bg_logger().info("rollbackTxn for shared lock loss", &[txn, error]);
@@ -451,7 +451,7 @@ impl StatementLifecycle<'_> {
             &[
                 self.session.sql_label_field(),
                 tidb_logutil::zap_error(error.error_string()),
-                Field::new("txn", Value::Str(crate::txn_manager::INVALID_TXN.to_owned())),
+                Field::string("txn", crate::txn_manager::INVALID_TXN),
             ],
         );
     }
@@ -460,12 +460,12 @@ impl StatementLifecycle<'_> {
     /// first time only.
     fn log_retrying(&self, retry_cnt: u32) {
         let mut fields = vec![
-            Field::new("schemaVersion", Value::I64(self.hooks.schema_version)),
-            Field::new("retryCnt", Value::U64(retry_cnt.into())),
-            Field::new("queryNum", Value::I64(0)),
+            Field::int("schemaVersion", self.hooks.schema_version),
+            Field::uint("retryCnt", retry_cnt),
+            Field::int("queryNum", 0),
         ];
         if retry_cnt == 0 {
-            fields.push(Field::new("sql", Value::Str(self.session.sql_for_log())));
+            fields.push(Field::string("sql", self.session.sql_for_log()));
         }
         self.session.logger().warn("retrying", &fields);
     }
@@ -475,8 +475,8 @@ impl StatementLifecycle<'_> {
         self.session.logger().warn(
             "transaction association",
             &[
-                Field::new("retrying txnStartTS", Value::U64(self.session.txn_ctx_start_ts())),
-                Field::new("original txnStartTS", Value::U64(original_start_ts.unwrap_or(0))),
+                Field::uint("retrying txnStartTS", self.session.txn_ctx_start_ts()),
+                Field::uint("original txnStartTS", original_start_ts.unwrap_or(0)),
             ],
         );
     }
@@ -491,10 +491,10 @@ impl StatementLifecycle<'_> {
             self.txn.log_can_not_retry(self.session, error);
         } else {
             let (reason, field, retry_cnt) = if is_txn_retryable_error(error) {
-                let reached = Field::new("retry reached max count", Value::U64(retried.into()));
+                let reached = Field::uint("retry reached max count", retried);
                 ("reach max", vec![reached], retried)
             } else {
-                let session = Field::new("session", Value::Str(self.session.string()));
+                let session = Field::string("session", self.session.string());
                 ("unretryable", vec![session, tidb_logutil::zap_error(error.error_string())], retried - 1)
             };
             let mut fields = vec![self.session.sql_label_field()];
@@ -920,7 +920,7 @@ impl StatementLifecycle<'_> {
         self.set_explicit_txn_resource_group(&group)?;
         self.finish_snapshot()?;
         let hooks = self.hooks.build(self.session);
-        self.txn.commit(self.session, hooks.as_ref())
+        self.txn.commit(self.session, &hooks)
     }
 
     /// Drops the explicit transaction without publishing anything, along with

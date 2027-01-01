@@ -22,7 +22,7 @@ use tidb_resourcemanager_pool_workerpool::Tuner;
 
 use crate::reader::read_all_data;
 use crate::split::WRITE_STEP_MEM_SHARE_COUNT;
-use crate::{int_field, Result};
+use crate::Result;
 
 /// Go `smallBlockSize`.
 pub(crate) const SMALL_BLOCK_SIZE: usize = 1024 * 1024;
@@ -51,7 +51,7 @@ impl MemKVsAndBuffers {
         self.dropped_size = self.dropped_size_per_file.drain(..).sum();
         tidb_log::info(
             "building memKVsAndBuffers",
-            &[int_field("sumKVCnt", sum_kv_cnt as i64), int_field("droppedSize", self.dropped_size as i64)],
+            &[tidb_log::Field::int("sumKVCnt", sum_kv_cnt as i64), tidb_log::Field::int("droppedSize", self.dropped_size as i64)],
         );
         let mut kvs = Vec::with_capacity(sum_kv_cnt);
         for file in self.kvs_per_file.drain(..) {
@@ -164,7 +164,7 @@ impl EngineResource {
             tidb_log::info(
                 "update resource for external engine",
                 &[
-                    int_field("concurrency", i64::from(concurrency)),
+                    tidb_log::Field::int("concurrency", i64::from(concurrency)),
                     tidb_log::Field::string("memLimit", &tidb_config_configtypes::bytes_size(mem_limit as f64)),
                 ],
             );
@@ -195,7 +195,7 @@ impl EngineResource {
         }
         tidb_log::info(
             "wait for downstream to release loaded data before retrying read",
-            &[int_field("inFlightDataCount", in_flight)],
+            &[tidb_log::Field::int("inFlightDataCount", in_flight)],
         );
         tidb_goruntime::select! {
             recv(ctx.done()) -> _ => ctx.err().map_or(Ok(()), |e| Err(Box::new(e) as crate::Error)),
@@ -263,9 +263,9 @@ impl Engine {
             "create external engine",
             &[
                 tidb_log::Field::string("memLimitForLoadRange", &tidb_config_configtypes::bytes_size(mem_limit as f64)),
-                int_field("dataFileCount", cfg.data_files.len() as i64),
-                int_field("jobKeysCount", cfg.job_keys.len() as i64),
-                int_field("splitKeysCount", cfg.split_keys.len() as i64),
+                tidb_log::Field::int("dataFileCount", cfg.data_files.len() as i64),
+                tidb_log::Field::int("jobKeysCount", cfg.job_keys.len() as i64),
+                tidb_log::Field::int("splitKeysCount", cfg.split_keys.len() as i64),
             ],
         );
         let (resource, ready_tx) = EngineResource::new(worker_concurrency.max(1) as i32, mem_limit);
@@ -372,8 +372,8 @@ impl Engine {
             return curr_batch_size;
         }
         let sizes = [
-            int_field("prev batch size", curr_batch_size as i64),
-            int_field("new batch size", new_batch_size as i64),
+            tidb_log::Field::int("prev batch size", curr_batch_size as i64),
+            tidb_log::Field::int("new batch size", new_batch_size as i64),
         ];
         let start_time = Instant::now();
         tidb_log::info("waiting ingest data batch size change", &sizes);
@@ -517,22 +517,22 @@ impl Engine {
             }
             deduplicate_dur = dedup_start.elapsed();
         }
-        let duration = |name, d: Duration| tidb_log::Field::new(name, tidb_log::Value::Duration(d.as_nanos() as i64));
+        let duration = |name, d: Duration| tidb_log::Field::duration(name, d);
         tidb_log::info(
             "load range batch done",
             &[
                 duration("readDur", read_dur),
                 duration("sortDur", sort_dur),
-                int_field("droppedSize", self.mem_kvs_and_buffers.dropped_size as i64),
-                int_field("loadedKVs", loaded_kvs as i64),
+                tidb_log::Field::int("droppedSize", self.mem_kvs_and_buffers.dropped_size as i64),
+                tidb_log::Field::int("loadedKVs", loaded_kvs as i64),
                 tidb_log::Field::string(
                     "loadedSize",
                     &tidb_config_configtypes::human_size(self.mem_kvs_and_buffers.size as f64),
                 ),
                 tidb_log::Field::string("onDup", &self.on_dup.to_string()),
-                int_field("dupCount", dup_count as i64),
-                int_field("recordedDupCount", recorded as i64),
-                int_field("totalRecordedDupCount", self.recorded_dup_cnt as i64),
+                tidb_log::Field::int("dupCount", dup_count as i64),
+                tidb_log::Field::int("recordedDupCount", recorded as i64),
+                tidb_log::Field::int("totalRecordedDupCount", self.recorded_dup_cnt as i64),
                 tidb_log::Field::string(
                     "totalRecordedDupSize",
                     &tidb_config_configtypes::bytes_size(self.recorded_dup_size as f64),
@@ -592,7 +592,7 @@ impl Engine {
     ) -> Result<()> {
         // Try to make every worker busy for each batch.
         let mut batch_size = self.resource.worker_concurrency().max(1) as usize;
-        tidb_log::info("load ingest data", &[int_field("current batchSize", batch_size as i64)]);
+        tidb_log::info("load ingest data", &[tidb_log::Field::int("current batchSize", batch_size as i64)]);
         let read_ranges_per_key = tidb_ingestor_simplesst::get_read_range_from_props(
             ctx,
             &self.job_keys,

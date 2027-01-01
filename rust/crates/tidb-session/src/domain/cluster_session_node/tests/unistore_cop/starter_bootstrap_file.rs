@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tidb_goruntime::sync::Mutex;
 
 use super::*;
-use crate::bootstrap::{execute_internal, get_tidb_var, UpgradeSession};
+use crate::bootstrap::{execute_internal, get_tidb_var, BootstrapSession};
 use tidb_kv::kv_storage::Storage;
 use crate::starter_bootstrap_file::*;
 use tidb_config::config_tree::config::{get_global_config, store_global_config, update_global};
@@ -46,7 +46,7 @@ impl Drop for KeyspaceName {
 
 
 /// Go `CreateSessionAndSetID(t, store)`: `f` on a new internal session.
-fn with_session(stack: &UnistoreClusterStack, mut f: impl FnMut(&mut dyn UpgradeSession)) {
+fn with_session(stack: &UnistoreClusterStack, mut f: impl FnMut(&mut BootstrapSession<'_>)) {
     crate::domain::cluster_session_node::with_starter_session(
         &stack.factory,
         &stack.opener,
@@ -59,17 +59,17 @@ fn with_session(stack: &UnistoreClusterStack, mut f: impl FnMut(&mut dyn Upgrade
     .unwrap();
 }
 
-fn must_exec(s: &mut dyn UpgradeSession, sql: &str, args: &[SqlArg<'_>]) {
+fn must_exec(s: &mut BootstrapSession<'_>, sql: &str, args: &[SqlArg<'_>]) {
     execute_internal(s, sql, args).unwrap_or_else(|error| panic!("{sql}: {}", error.error_string()));
 }
 
 /// Go `mustGetTiDBVarForStarterFile`.
-fn tidb_var(s: &mut dyn UpgradeSession, name: &str) -> Option<String> {
+fn tidb_var(s: &mut BootstrapSession<'_>, name: &str) -> Option<String> {
     get_tidb_var(s, name).unwrap()
 }
 
 /// Go `mustCountStarterPrivilegeRows`.
-fn count(s: &mut dyn UpgradeSession, sql: &str, args: &[SqlArg<'_>]) -> i64 {
+fn count(s: &mut BootstrapSession<'_>, sql: &str, args: &[SqlArg<'_>]) -> i64 {
     let rows = execute_internal(s, sql, args).unwrap();
     rows[0][0].get_int64()
 }
@@ -314,7 +314,7 @@ impl StarterBootstrapStore for FakeStarterStore<'_> {
 
     fn with_domain_session(
         &self,
-        f: &mut dyn FnMut(&mut dyn UpgradeSession) -> Result<(), String>,
+        f: &mut dyn FnMut(&mut BootstrapSession<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         self.domain_sessions.fetch_add(1, Ordering::SeqCst);
         crate::domain::cluster_session_node::with_starter_session(
@@ -363,7 +363,7 @@ fn test_starter_bootstrap_store_version_gate() {
 }
 
 /// Go `seedStarterPrivilegeRows`.
-fn seed_starter_privilege_rows(se: &mut dyn UpgradeSession, user: &str) {
+fn seed_starter_privilege_rows(se: &mut BootstrapSession<'_>, user: &str) {
     let user = SqlArg::string(user.as_bytes());
     for sql in [
         "INSERT INTO mysql.columns_priv (Host, DB, User, Table_name, Column_name, Column_priv) VALUES ('%', 'test', %?, 't', 'c', 'Select')",
@@ -381,7 +381,7 @@ fn seed_starter_privilege_rows(se: &mut dyn UpgradeSession, user: &str) {
 }
 
 /// Go `requireStarterPrivilegeRows`.
-fn require_starter_privilege_rows(se: &mut dyn UpgradeSession, user: &str, expected: i64) {
+fn require_starter_privilege_rows(se: &mut BootstrapSession<'_>, user: &str, expected: i64) {
     for table in ["columns_priv", "db", "default_roles", "global_grants", "global_priv", "role_edges", "tables_priv", "user"] {
         let user_column = if table == "role_edges" { "TO_USER" } else { "User" };
         let sql = format!("SELECT COUNT(*) FROM mysql.{table} WHERE {user_column} = %?");
@@ -390,7 +390,7 @@ fn require_starter_privilege_rows(se: &mut dyn UpgradeSession, user: &str, expec
 }
 
 /// Go `requireStarterRootUser`.
-fn require_starter_root_user(se: &mut dyn UpgradeSession) {
+fn require_starter_root_user(se: &mut BootstrapSession<'_>) {
     assert_eq!(
         count(
             se,

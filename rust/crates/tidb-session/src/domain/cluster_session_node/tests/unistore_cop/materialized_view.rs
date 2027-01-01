@@ -2440,7 +2440,7 @@ fn materialized_view_service_mlog_analyze() {
     mv_setup(&mut root, &["create materialized view log on t_mvs_analyze (a)"]);
     super::drain_stats_ddl_events(&stack.factory, &mut root);
     mv_setup(&mut root, &["insert into t_mvs_analyze values (1), (2)"]);
-    stack.factory.dump_stats_delta_to_kv(true, &[]).expect("the delta flush succeeds");
+    stack.factory.stats_handle().usage().dump_stats_delta_to_kv(true, &[]).expect("the delta flush succeeds");
     root.update_stats_cache().expect("statsHandle.Update");
     stack.factory.get_mv_service().set_task_backpressure_config(tidb_mvservice::TaskBackpressureConfig::default()).unwrap();
     let _service = stack.factory.start_mv_service().unwrap();

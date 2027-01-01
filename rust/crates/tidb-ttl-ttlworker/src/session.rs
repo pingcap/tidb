@@ -24,7 +24,7 @@ use tidb_datatype::DatumRow as _;
 use std::sync::Arc;
 
 use tidb_datatype::Datum;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 use tidb_timer::go_time::GoTime;
 use tidb_ttl::cache::table::{new_physical_table, PhysicalTable};
@@ -122,7 +122,7 @@ impl PreparedSession {
             };
             bg_logger().warn(
                 "fail to restore TTL session variable",
-                &[Field::new("variable", Value::Str(name.to_owned())), Field::new("error", Value::Str(err.clone()))],
+                &[Field::string("variable", name), Field::string("error", err.clone())],
             );
             restore_err = Some(multierr_append(restore_err.take(), format!("restore {name}: {err}")));
         };

@@ -88,8 +88,8 @@ pub(crate) fn read_backup_meta_file(
     tidb_log::info(
         "retry load metadata in gcs",
         &[
-            tidb_log::Field::new("newPrefix", tidb_log::Value::Str(gcs.prefix.clone())),
-            tidb_log::Field::new("newFileName", tidb_log::Value::Str(new_file_name.clone())),
+            tidb_log::Field::string("newPrefix", gcs.prefix.clone()),
+            tidb_log::Field::string("newFileName", new_file_name.clone()),
         ],
     );
     let u = tidb_proto::backup::StorageBackend { backend: Some(Backend::Gcs(gcs)) };

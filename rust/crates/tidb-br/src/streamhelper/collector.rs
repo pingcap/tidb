@@ -24,7 +24,7 @@ use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::chan::{Receiver, Sender};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::logbackup;
 
 use super::advancer_env::LogBackupService;
@@ -98,9 +98,9 @@ impl StoreCollector {
                         tidb_log::warn(
                             "trying to request to store which isn't the leader of region.",
                             &[
-                                Field::new("region", Value::U64(r.region.id)),
-                                Field::new("target-store", Value::U64(self.store_id)),
-                                Field::new("leader", Value::U64(r.leader.store_id)),
+                                Field::uint("region", r.region.id),
+                                Field::uint("target-store", self.store_id),
+                                Field::uint("leader", r.leader.store_id),
                             ],
                         );
                     }
@@ -140,7 +140,7 @@ impl StoreCollector {
             let id = checkpoint.region.as_ref().map_or(0, |r| r.id);
             let range = self.region_map.get(&id).cloned().unwrap_or_default();
             if let Some(err) = &checkpoint.err {
-                tidb_log::debug("failed to get region checkpoint", &[Field::new("err", Value::Str(format!("{err:?}")))]);
+                tidb_log::debug("failed to get region checkpoint", &[Field::string("err", format!("{err:?}"))]);
                 if err.epoch_not_match.is_some() {
                     tidb_metrics::log_backup::REGION_CHECKPOINT_FAILURE.with_label_values(&["epoch-not-match"]).inc();
                 }
@@ -244,7 +244,7 @@ impl ClusterCollector {
                 failure_sub_ranges: std::mem::take(&mut coll.inconsistent),
             });
             if let Err(err) = &r {
-                tidb_log::warn("collector loop meet error", &[Field::new("error", Value::Str(err.to_string()))]);
+                tidb_log::warn("collector loop meet error", &[Field::string("error", err.to_string())]);
             }
             let _ = res.set(r);
             drop(done_tx);
@@ -262,7 +262,7 @@ impl ClusterCollector {
             return Ok(());
         }
         if r.leader.store_id == 0 {
-            tidb_log::warn("there are regions without leader", &[Field::new("region", Value::U64(r.region.id))]);
+            tidb_log::warn("there are regions without leader", &[Field::uint("region", r.region.id)]);
             inner.no_leaders.push(Range { start_key: r.region.start_key, end_key: r.region.end_key });
             return Ok(());
         }
@@ -294,7 +294,7 @@ impl ClusterCollector {
         let res = (|| {
             for (id, coll) in &mut inner.collectors {
                 let r = coll.wait(ctx).map_err(|e| errors::annotate(e, format!("store {id}")))?;
-                tidb_log::debug("get checkpoint", &[Field::new("checkpoint", Value::Str(r.to_string()))]);
+                tidb_log::debug("get checkpoint", &[Field::string("checkpoint", r.to_string())]);
                 result.merge(r);
             }
             Ok(result)

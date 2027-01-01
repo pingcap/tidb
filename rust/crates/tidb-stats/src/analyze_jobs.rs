@@ -23,7 +23,6 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
-use tidb_datatype::Time;
 
 /// Analyze job has been queued but has not started.
 pub const ANALYZE_PENDING: &str = "pending";
@@ -61,32 +60,6 @@ pub enum JobType {
     GlobalStatsMergeJob,
 }
 
-/// One persisted row selected for Go's `SHOW ANALYZE STATUS` helper.
-#[derive(Clone, Debug, PartialEq)]
-pub struct AnalyzeStatusJob {
-    /// `table_schema`.
-    pub table_schema: String,
-    /// `table_name`.
-    pub table_name: String,
-    /// `partition_name`.
-    pub partition_name: String,
-    /// `job_info`.
-    pub job_info: String,
-    /// `processed_rows`.
-    pub processed_rows: i64,
-    /// UTC `start_time`, if the job has started.
-    pub start_time: Option<Time>,
-    /// UTC `end_time`, if the job has finished.
-    pub end_time: Option<Time>,
-    /// The analyze-job state label.
-    pub state: String,
-    /// A terminal failure diagnostic.
-    pub fail_reason: Option<String>,
-    /// TiDB instance address.
-    pub instance: String,
-    /// The owning connection while the job is active.
-    pub process_id: Option<u64>,
-}
 
 /// Thread-safe processed-row progress for one analyze job.
 #[derive(Debug)]

@@ -205,13 +205,8 @@ impl LdapAuthState {
                     tidb_logutil::bg_logger().warn(
                         "fail to use LDAP connection bind to anonymous user. Retrying",
                         &[
-                            tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                            tidb_log::Field::new(
-                                "backoff",
-                                tidb_log::Value::Duration(
-                                    GET_CONNECTION_RETRY_INTERVAL.as_nanos() as i64
-                                ),
-                            ),
+                            tidb_log::Field::string("error", error.to_string()),
+                            tidb_log::Field::duration("backoff", GET_CONNECTION_RETRY_INTERVAL),
                         ],
                     );
                     // fail to bind to anonymous user, just release this

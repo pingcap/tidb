@@ -35,19 +35,10 @@
 //! though it is a session-scoped tracker: `ResetContextOfStmt` detaches and
 //! re-attaches a fresh statement tracker for each statement.
 //!
-//! FAITHFUL ADAPTATION (transport, not accounting): Go's `PanicOnExceed`
-//! sends `QueryMemoryExceeded` to the session's `SQLKiller` and then PANICS
-//! with the kill error, which `pkg/executor`'s recover turns back into the
-//! statement's error. Panicking across an operator is Go-runtime shaping, not
-//! observable behavior, so [`CancelOnExceed`] here sends the same kill signal
-//! to the statement's canonical killer and stops; the accounting operator
-//! then calls [`StatementMemory::check`], which polls that killer and returns
-//! the error it yields. The errno, the SQL state and the message text come
-//! from the ported `SqlKiller`/`exeerrors` path unchanged -- errno 8175,
-//! `ErrMemoryExceedForQuery` (captured: `[executor:8175]Your query has been
-//! cancelled due to exceeding the allowed memory limit for a single SQL
-//! query. Please try narrowing your query scope or increase the
-//! tidb_mem_quota_query limit and try again.[conn=1]`).
+//! Go's `PanicOnExceed` sends `QueryMemoryExceeded` to the session's
+//! `SQLKiller` and then panics with the kill error, which `pkg/executor`'s
+//! recover turns back into the statement's error. Here the consumption
+//! returns that error, and [`StatementMemory::check`] polls the killer.
 //!
 //! WHICH OPERATORS ACCOUNT: the sort (`tidb_kv::sort`), and the WRITE path --
 //! `UPDATE`, `DELETE`, `INSERT`/`REPLACE`, and the rows a foreign-key cascade
@@ -62,8 +53,8 @@ use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{estimated_mem_usage, Datum};
 use tidb_memory::{
-    ActionOnExceed, ArcAction, BaseOomAction, KillSignalTransport, LogOnExceed, Tracker,
-    DEF_MEM_QUOTA_QUERY, DEF_PANIC_PRIORITY, LABEL_FOR_SESSION, LABEL_FOR_SQL_TEXT,
+    ActionOnExceed, LogHook, LogOnExceed, PanicOnExceed, Tracker,
+    DEF_MEM_QUOTA_QUERY, LABEL_FOR_SESSION, LABEL_FOR_SQL_TEXT,
 };
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tidb_sqlkiller::{KillSignal, SqlKiller};
@@ -73,62 +64,6 @@ use tidb_vardef::OomAction;
 
 
 pub use tidb_memory::KillStop;
-
-/// Go `PanicOnExceed` in everything but its panic: it sends
-/// `QueryMemoryExceeded` to a killer, once, and logs the overrun.
-struct CancelOnExceed {
-    base: BaseOomAction,
-    killer: Arc<SqlKiller>,
-    conn_id: u64,
-    log_hook: Option<OomLogHook>,
-    acted: AtomicBool,
-}
-
-/// Go `memory.LogOnExceed.SetLogHook`'s hook: the domain's
-/// `ExpensiveQueryHandle().LogOnQueryExceedMemQuota`, called with the
-/// connection ID instead of the action's own log line.
-pub type OomLogHook = Arc<dyn Fn(u64) + Send + Sync>;
-
-impl ActionOnExceed for CancelOnExceed {
-    fn action(&self, t: &Arc<Tracker>) {
-        // Go `PanicOnExceed.Action`: the hook, or Go's log line.
-        if !self.acted.swap(true, SeqCst) {
-            match &self.log_hook {
-                Some(hook) => hook(self.conn_id),
-                None => tidb_logutil::bg_logger().warn(
-                    "memory exceeds quota",
-                    &[
-                        tidb_log::Field::new("conn", tidb_log::Value::U64(t.session_id.load(SeqCst))),
-                        tidb_logutil::zap_error(tidb_memory::mem_exceed_error(t)),
-                    ],
-                ),
-            }
-        }
-        self.killer
-            .send_kill_signal(KillSignal::QueryMemoryExceeded);
-    }
-
-    fn set_fallback(&self, a: Option<ArcAction>) {
-        self.base.set_fallback(a);
-    }
-
-    fn get_fallback(&self) -> Option<ArcAction> {
-        self.base.get_fallback()
-    }
-
-    /// Go `PanicOnExceed.GetPriority`.
-    fn get_priority(&self) -> i64 {
-        DEF_PANIC_PRIORITY
-    }
-
-    fn set_finished(&self) {
-        self.base.set_finished();
-    }
-
-    fn is_finished(&self) -> bool {
-        self.base.is_finished()
-    }
-}
 
 fn fallback_spill_storage() -> Arc<SpillStorage> {
     static STORAGE: OnceLock<Arc<SpillStorage>> = OnceLock::new();
@@ -147,7 +82,7 @@ fn fallback_spill_storage() -> Arc<SpillStorage> {
 }
 
 /// Go `ResetContextOfStmt`'s OOM action for the session tracker:
-/// `PanicOnExceed` (here [`CancelOnExceed`]) or `LogOnExceed`, each with
+/// `PanicOnExceed` or `LogOnExceed`, each with
 /// `SetLogHook(logOnQueryExceedMemQuota)`.
 fn install_oom_action(
     session: &Arc<Tracker>,
@@ -172,20 +107,14 @@ fn install_oom_action(
                         (None, None) => true,
                         _ => false,
                     }
-                    && !action.acted.load(SeqCst)
-                    && !action.base.is_finished()
-                    && action.base.get_fallback().is_none()
+                    && !action.acted()
+                    && !action.is_finished()
+                    && action.get_fallback().is_none()
             });
             let action = match reusable {
                 Some(action) => Arc::clone(action),
                 None => {
-                    let action = Arc::new(CancelOnExceed {
-                        base: BaseOomAction::default(),
-                        killer: Arc::clone(killer),
-                        conn_id: connection_id,
-                        log_hook: config.log_hook.clone(),
-                        acted: AtomicBool::new(false),
-                    });
+                    let action = Arc::new(PanicOnExceed::new(Arc::clone(killer), connection_id, config.log_hook.clone()));
                     config.cancel_action = Some(Arc::clone(&action));
                     action
                 }
@@ -196,10 +125,7 @@ fn install_oom_action(
             config.cancel_action = None;
             let mut action = LogOnExceed::default();
             action.conn_id = connection_id;
-            if let Some(hook) = &config.log_hook {
-                let hook = Arc::clone(hook);
-                action.set_log_hook(Box::new(move |conn_id| hook(conn_id)));
-            }
+            action.log_hook = config.log_hook.clone();
             session.set_action_on_exceed(Some(Arc::new(action)));
         }
     }
@@ -251,7 +177,7 @@ type SessionSpillStorage = Arc<Arc<SpillStorage>>;
 
 #[derive(Clone)]
 struct SessionMemoryConfig {
-    log_hook: Option<OomLogHook>,
+    log_hook: Option<LogHook>,
     spill_storage: Option<SessionSpillStorage>,
     tmp_storage_on_oom: bool,
     oom_action: OomAction,
@@ -259,7 +185,7 @@ struct SessionMemoryConfig {
     /// tracker, reused while it is still installed, has not fired and is
     /// built from the same inputs: Go allocates one per statement, and an
     /// unfired one with no fallback behaves as a new one.
-    cancel_action: Option<Arc<CancelOnExceed>>,
+    cancel_action: Option<Arc<PanicOnExceed>>,
     /// The scope the running command's requests derive from: Go `dispatch`'s
     /// `ctx, cancelFunc = context.WithCancel(ctx)`, kept until a kill cancels
     /// it.
@@ -367,7 +293,6 @@ impl SessionMemory {
         session.set_bytes_limit(quota);
         session.is_root_tracker_of_sess.store(true, SeqCst);
         session.session_id.store(connection_id, SeqCst);
-        session.set_kill_signal_transport(KillSignalTransport::Deferred);
 
         let disk_session = Tracker::new(LABEL_FOR_SESSION, -1);
         disk_session.session_id.store(connection_id, SeqCst);
@@ -389,7 +314,7 @@ impl SessionMemory {
 
     /// Installs the OOM actions' log hook (Go `ResetContextOfStmt`'s
     /// `sessDom.ExpensiveQueryHandle().LogOnQueryExceedMemQuota`).
-    pub fn set_log_hook(&self, hook: OomLogHook) {
+    pub fn set_log_hook(&self, hook: LogHook) {
         self.config.lock().unwrap().log_hook = Some(hook);
     }
 

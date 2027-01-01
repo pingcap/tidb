@@ -733,14 +733,14 @@ impl Ingestor {
                     tidb_log::info(
                         "write to tikv partial finish",
                         &[
-                            Field::new("count", tidb_log::Value::I64(result.count as i64)),
-                            Field::new("size", tidb_log::Value::I64(result.total_bytes as i64)),
+                            Field::int("count", result.count as i64),
+                            Field::int("size", result.total_bytes as i64),
                             logutil::key("startKey", start),
                             logutil::key("endKey", end),
                             logutil::key("remainStart", &remaining),
                             logutil::region(region),
                             logutil::leader(leader.as_ref()),
-                            Field::new("commitTS", tidb_log::Value::U64(streams.commit_ts)),
+                            Field::uint("commitTS", streams.commit_ts),
                         ],
                     );
                     result.remaining_start_key = Some(remaining);
@@ -757,8 +757,8 @@ impl Ingestor {
             result.sst_meta.clear();
         });
         let written = [
-            Field::new("kv_pairs", tidb_log::Value::I64(result.count as i64)),
-            Field::new("total_bytes", tidb_log::Value::I64(result.total_bytes as i64)),
+            Field::int("kv_pairs", result.count as i64),
+            Field::int("total_bytes", result.total_bytes as i64),
         ];
         // if there is no leader currently, we don't forward the stage to wrote and let caller
         // handle the retry.
@@ -769,7 +769,7 @@ impl Ingestor {
                 &[
                     logutil::region(region),
                     logutil::leader(leader.as_ref()),
-                    Field::new("leader_id", tidb_log::Value::U64(leader_id)),
+                    Field::uint("leader_id", leader_id),
                     logutil::sst_meta(&meta),
                     kv_pairs,
                     total_bytes,
@@ -786,12 +786,12 @@ impl Ingestor {
             "write to kv",
             &[
                 reflect("region", job.region.as_ref().unwrap()),
-                Field::new("leader", tidb_log::Value::U64(leader_id)),
+                Field::uint("leader", leader_id),
                 reflect("meta", &meta),
                 reflect("return metas", &result.sst_meta),
                 kv_pairs,
                 total_bytes,
-                Field::new("takeTime", tidb_log::Value::Duration(take_time.as_nanos() as i64)),
+                Field::duration("takeTime", take_time),
             ],
         );
         if let Some(metrics) = tidb_lightning_metric::from_context(ctx) {
@@ -838,7 +838,7 @@ impl Ingestor {
                             logutil::sst_metas(metas),
                             logutil::region(&region.region),
                             logutil::leader(region.leader.as_ref()),
-                            Field::new("retry", tidb_log::Value::I64(retry as i64)),
+                            Field::int("retry", retry as i64),
                         ],
                     );
                     last_retried_err = Some(error);
@@ -2548,7 +2548,7 @@ impl<'a> Dispatcher<'a> {
             logutil::key("startKey", &job.key_range.start),
             logutil::key("endKey", &job.key_range.end),
             field("stage", job.stage.to_string()),
-            Field::new("retryCount", tidb_log::Value::I64(job.retry_count as i64)),
+            Field::int("retryCount", job.retry_count as i64),
             Field::string("waitUntil", tidb_log::format_time(&(chrono::Local::now() + backoff).fixed_offset())),
         ];
         fields.extend(job.last_retryable_error.as_ref().map(short_error));
@@ -2629,7 +2629,7 @@ impl StoreBalancer {
         for peer in peers {
             let Some(load) = state.load.get_mut(&peer.store_id) else {
                 tidb_intest::assert_with_message(false, format!("missing key in storeLoadMap. key: {}", peer.store_id));
-                tidb_log::error("missing key in storeLoadMap", &[Field::new("storeID", tidb_log::Value::U64(peer.store_id))]);
+                tidb_log::error("missing key in storeLoadMap", &[Field::uint("storeID", peer.store_id)]);
                 continue;
             };
             *load -= 1;

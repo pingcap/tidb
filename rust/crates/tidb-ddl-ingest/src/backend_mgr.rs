@@ -12,7 +12,7 @@ use crate::{
 use std::sync::Arc;
 use tidb_gocontext::Context;
 use tidb_ingestor_ingestctrl::{local::{Backend, Ingestor}, region_job::RemoteImportClient};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::{bg_logger, zap_error};
 use tidb_model::Job;
 
@@ -109,11 +109,11 @@ impl<S: tikv_client::PdClient> BackendCtxBuilder<S> {
                 CheckpointManager::new(&self.ctx, storage, self.physical_id, &path, env::instance_addr(), oracle)
                     .map(Arc::new)
                     .inspect_err(|error| {
-                        let job_id = Field::new("jobID", Value::I64(self.job.id));
+                        let job_id = Field::int("jobID", self.job.id);
                         match subtask_id {
                             Some(subtask_id) => bg_logger().warn(
                                 "create distributed task checkpoint manager failed",
-                                &[job_id, Field::new("subtaskID", Value::I64(subtask_id)), zap_error(error)],
+                                &[job_id, Field::int("subtaskID", subtask_id), zap_error(error)],
                             ),
                             None => bg_logger().warn("create checkpoint manager failed", &[job_id, zap_error(error)]),
                         }
@@ -213,11 +213,11 @@ pub fn create_local_backend<S: tikv_client::PdClient>(
         &[
             Field::string("sortDir", cfg.local_store_dir.display().to_string()),
             keyspace_name_field(),
-            Field::new("job ID", Value::I64(job.id)),
-            Field::new("current memory usage", Value::I64(resources.mem_root.current_usage())),
-            Field::new("max memory quota", Value::I64(resources.mem_root.max_memory_quota())),
-            Field::new("has unique index", Value::Bool(has_unique)),
-            Field::new("checking duplicate", Value::Bool(check_dup)),
+            Field::int("job ID", job.id),
+            Field::int("current memory usage", resources.mem_root.current_usage()),
+            Field::int("max memory quota", resources.mem_root.max_memory_quota()),
+            Field::bool("has unique index", has_unique),
+            Field::bool("checking duplicate", check_dup),
         ],
     );
     let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
@@ -249,7 +249,7 @@ pub fn create_ingestor<S: tikv_client::PdClient>(
     let cfg = config_of(&meta, std::path::PathBuf::new(), false, concurrency, true, adjusted_worker_concurrency)?;
     tidb_ddl_logutil::ddl_ingest_logger().info(
         "create ingestor for globally sorted index data",
-        &[keyspace_name_field(), Field::new("job ID", Value::I64(job.id))],
+        &[keyspace_name_field(), Field::int("job ID", job.id)],
     );
     let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
     let ingestor = Ingestor::new(ctx, cfg, Arc::new(RemoteImportClient::new(store, security)))?;

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use serde::Serialize;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::SchemaState;
 
 use crate::Session;
@@ -135,9 +135,9 @@ fn less_than_max() -> TtlHistItem {
 }
 
 fn warn_sql(message: &str, sql: &str, error: Option<&str>) {
-    let mut fields = vec![Field::new("SQL", Value::Str(sql.to_owned()))];
+    let mut fields = vec![Field::string("SQL", sql)];
     if let Some(error) = error {
-        fields.push(Field::new("error", Value::Str(error.to_owned())));
+        fields.push(Field::string("error", error));
     }
     tidb_logutil::bg_logger().warn(message, &fields);
 }

@@ -17,7 +17,7 @@
 
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl_build::session_context::DdlSessionContext;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::action_type::ActionType;
 use tidb_model::Job;
 
@@ -100,7 +100,7 @@ pub(crate) fn init_job_reorg_meta_from_variables(
         let calc = tidb_dxf_scheduler::ResourceCalc::new_for_add_index(table_size_in_bytes, cpu_num, &factors);
         auto_conc = calc.calc_required_slots();
         auto_max_node = calc.calc_max_node_count_for_add_index();
-        factor_field = Some(Field::new("amplifyFactor", Value::F64(factors.amplify_factor)));
+        factor_field = Some(Field::float64("amplifyFactor", factors.amplify_factor));
     }
     if set_reorg_param {
         if should_cal_resource && set_dist_task_param {
@@ -144,14 +144,14 @@ pub(crate) fn init_job_reorg_meta_from_variables(
         }
     }
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", &mut meta);
-    let int = |name, value| Field::new(name, Value::I64(value));
+    let int = |name, value| Field::int(name, value);
     let mut fields = vec![
         int("jobID", job.id),
         Field::string("jobSchema", job.schema_name.to_utf8_lossy_go()),
         Field::string("jobTable", job.table_name.to_utf8_lossy_go()),
         Field::string("jobType", job.type_.to_string()),
-        Field::new("enableDistTask", Value::Bool(meta.is_dist_reorg)),
-        Field::new("enableFastReorg", Value::Bool(meta.is_fast_reorg)),
+        Field::bool("enableDistTask", meta.is_dist_reorg),
+        Field::bool("enableFastReorg", meta.is_fast_reorg),
         Field::string("targetScope", meta.target_scope.to_utf8_lossy_go()),
         int("maxNodeCount", meta.max_node_count),
         Field::string("tableSizeInBytes", tidb_config_configtypes::bytes_size(table_size_in_bytes as f64)),
@@ -190,7 +190,7 @@ pub fn get_table_size_by_id<S: tikv_client::PdClient>(
         Err(error) => {
             tidb_ddl_logutil::ddl_logger().warn(
                 "failed to get PD HTTP client for calculating table size",
-                &[Field::new("tableID", Value::I64(table.id)), Field::new("error", Value::Str(error))],
+                &[Field::int("tableID", table.id), Field::string("error", error)],
             );
             return 0;
         }
@@ -204,7 +204,7 @@ pub fn get_table_size_by_id<S: tikv_client::PdClient>(
         let size = estimate_table_size_by_id(store, &pd_cli, pid).unwrap_or_else(|error| {
             tidb_ddl_logutil::ddl_logger().warn(
                 "failed to estimate table size for calculating concurrency",
-                &[Field::new("physicalID", Value::I64(pid)), Field::new("error", Value::Str(error))],
+                &[Field::int("physicalID", pid), Field::string("error", error)],
             );
             0
         });
@@ -216,7 +216,7 @@ pub fn get_table_size_by_id<S: tikv_client::PdClient>(
                 Err(error) => {
                     tidb_ddl_logutil::ddl_logger().warn(
                         "failed to get region stats for calculating concurrency",
-                        &[Field::new("physicalID", Value::I64(pid)), Field::new("error", Value::Str(error))],
+                        &[Field::int("physicalID", pid), Field::string("error", error)],
                     );
                     return 0;
                 }

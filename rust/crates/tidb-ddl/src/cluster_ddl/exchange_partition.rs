@@ -135,8 +135,8 @@ fn check_exchange_partition_placement_policy<S: MetaSnapshot>(
 fn changed_partition_fields(job: &Job, def_id: i64, actual_id: i64) -> [tidb_log::Field; 3] {
     [
         tidb_log::Field::string("job", job.to_string()),
-        tidb_log::Field::new("defID", tidb_log::Value::I64(def_id)),
-        tidb_log::Field::new("partDef.ID", tidb_log::Value::I64(actual_id)),
+        tidb_log::Field::int("defID", def_id),
+        tidb_log::Field::int("partDef.ID", actual_id),
     ]
 }
 

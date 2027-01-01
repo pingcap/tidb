@@ -296,7 +296,7 @@ impl tidb_stmtctx::PlanRenderer for StatementPlanRenderer {
     fn hints(&self) -> Vec<tidb_ast::Hint> {
         tidb_planner::plan_hint::gen_hints_from_physical_plan(
             &self.plan,
-            &CatalogHints(&self.catalog),
+            &self.catalog,
             &self.ctx.block_as_names(),
         )
     }
@@ -562,7 +562,7 @@ fn render_physical_plan(
         // hints the statement itself wrote.
         let mut hints = tidb_planner::plan_hint::gen_hints_from_physical_plan(
             physical,
-            &CatalogHints(catalog),
+            catalog,
             &statement_context.block_as_names(),
         );
         hints.extend(statement_context.explain_table_hints().iter().cloned());

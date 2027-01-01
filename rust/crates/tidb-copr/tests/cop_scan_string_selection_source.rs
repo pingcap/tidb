@@ -36,11 +36,6 @@ use tidb_goruntime::sync::Mutex;
 
 use prost::Message;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_kv::QueryResponseError;
-use tidb_kv::QueryResultSubset;
-use tidb_copr::query_transport::send_request;
-use tidb_copr::query_transport::QueryOperation;
-use tidb_copr::query_transport::QueryTransport;
 use tidb_kv::TransportRequest;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
@@ -126,30 +121,6 @@ struct FakeRegion {
     observations: Mutex<Vec<Observation>>,
 }
 
-struct FakeTransport {
-    region: Arc<FakeRegion>,
-}
-
-struct FakeResponse {
-    subsets: Vec<QueryResultSubset>,
-}
-
-impl tidb_kv::Response for FakeResponse {
-    fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-        Ok(if self.subsets.is_empty() {
-            None
-        } else {
-            Some(self.subsets.remove(0))
-        })
-    }
-
-    fn close(&mut self) -> Result<(), QueryResponseError> {
-        self.subsets.clear();
-        Ok(())
-    }
-}
-
-
 /// Evaluates one `Selection` condition over a row, the way TiKV does it.
 ///
 /// Only the shape this lowering sends is understood: a `*String` comparison
@@ -190,14 +161,8 @@ fn admits(condition: &Expr, value: &str) -> bool {
     }
 }
 
-impl QueryTransport for FakeTransport {
-    type Response = FakeResponse;
-
-    fn send(
-        &mut self,
-        request: &TransportRequest,
-        _operation: QueryOperation,
-    ) -> Result<Option<Self::Response>, String> {
+impl FakeRegion {
+    fn send(&self, request: &TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         let bytes = request.metadata().data.clone().expect("a DAG request");
         let dag = DagRequest::decode(bytes.as_ref()).expect("the request is a TiDB DAG");
         let scan = dag.executors[0]
@@ -247,7 +212,7 @@ impl QueryTransport for FakeTransport {
             }
             sent += 1;
         }
-        self.region.observations.lock().unwrap().push(Observation {
+        self.observations.lock().unwrap().push(Observation {
             conditions: conditions.len(),
             signature: conditions.first().and_then(|condition| condition.sig),
             rows_sent: sent,
@@ -269,30 +234,7 @@ impl QueryTransport for FakeTransport {
             }],
             ..SelectResponse::default()
         };
-        Ok(Some(FakeResponse {
-            subsets: vec![QueryResultSubset {
-                data: response.encode_to_vec().into(),
-                runtime: None,
-            }],
-        }))
-    }
-}
-
-/// Go `kv.Client` over the fake region.
-#[derive(Debug)]
-struct FakeClient {
-    region: Arc<FakeRegion>,
-}
-
-impl tidb_kv::Client for FakeClient {
-    fn send(&self, request: &TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-        let mut transport = FakeTransport { region: Arc::clone(&self.region) };
-        let operation = QueryOperation::for_request_type(request.metadata().request_type).expect("a DAG request");
-        Box::new(send_request(&mut transport, request, operation, None, None).expect("the fake answers"))
-    }
-
-    fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
-        tidb_kv::RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
+        tidb_kv::mock::response([response.encode_to_vec()])
     }
 }
 
@@ -300,7 +242,10 @@ impl tidb_kv::Client for FakeClient {
 /// coprocessor reader.
 fn fixture(collation: &str) -> (SessionExtendedInfoSchema, Arc<FakeRegion>, ClusterTableStorage) {
     let region = Arc::new(FakeRegion::default());
-    let client = Arc::new(FakeClient { region: Arc::clone(&region) });
+    let client = Arc::new(tidb_kv::mock::Client({
+        let region = Arc::clone(&region);
+        move |request: &TransportRequest| region.send(request)
+    }));
     let snapshot: Arc<dyn ClusterSnapshot> = Arc::new(EmptySnapshot);
     let mut text = FieldType::new(FieldTypeCode::Varchar).with_collation_name(collation);
     text.set_flen(20);

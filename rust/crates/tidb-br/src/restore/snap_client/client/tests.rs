@@ -34,16 +34,8 @@ use crate::test_util::cluster::MockCluster;
 use crate::test_util::MockPdClient;
 
 /// A coprocessor client that must not be used.
-#[derive(Debug)]
-pub(crate) struct NoKvClient;
-
-impl tidb_kv::Client for NoKvClient {
-    fn send(&self, _: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-        panic!("the test must not scan")
-    }
-    fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
-        false
-    }
+pub(crate) fn no_kv_client() -> impl tidb_kv::Client {
+    tidb_kv::mock::Client(|_: &tidb_kv::TransportRequest| panic!("the test must not scan"))
 }
 
 /// A client over the cluster, its sessions and domain set up.
@@ -557,10 +549,10 @@ fn exec_and_validate_checksum_from_checkpoint() {
             total_bytes: 3,
         },
     );
-    rc.exec_and_validate_checksum(&ctx, &created_with_files(9, 2, 3), &NoKvClient, 4)
+    rc.exec_and_validate_checksum(&ctx, &created_with_files(9, 2, 3), &no_kv_client(), 4)
         .unwrap();
     let err = rc
-        .exec_and_validate_checksum(&ctx, &created_with_files(9, 5, 3), &NoKvClient, 4)
+        .exec_and_validate_checksum(&ctx, &created_with_files(9, 5, 3), &no_kv_client(), 4)
         .unwrap_err();
     assert!(
         err.to_string()
@@ -571,7 +563,7 @@ fn exec_and_validate_checksum_from_checkpoint() {
         "{err}"
     );
     // A backup without checksums is not scanned.
-    rc.exec_and_validate_checksum(&ctx, &created_with_files(0, 0, 0), &NoKvClient, 4)
+    rc.exec_and_validate_checksum(&ctx, &created_with_files(0, 0, 0), &no_kv_client(), 4)
         .unwrap();
 }
 

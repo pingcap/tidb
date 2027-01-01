@@ -25,18 +25,19 @@ use tidb_terror::MysqlError;
 
 use super::sessions::{cluster_stats_session, DomainSessions};
 use super::Domain;
-use crate::bootstrap::UpgradeSession;
 use tidb_kv::kv_storage::Storage;
 
 /// Go `createSession(store)` in `runInBootstrapSession`.
-struct BootstrapSession<'a> {
+pub struct BootstrapSession<'a> {
     context: Arc<dyn DomainSysSession>,
     store: &'a dyn Storage,
     state_syncer: &'a dyn tidb_ddl_serverstate::Syncer,
 }
 
-impl UpgradeSession for BootstrapSession<'_> {
-    fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, MysqlError> {
+impl BootstrapSession<'_> {
+    /// Go `ExecuteInternal` of one statement with no arguments: the rows of a
+    /// result set, none otherwise.
+    pub(crate) fn execute_internal(&mut self, sql: &str) -> Result<Vec<Vec<Datum>>, MysqlError> {
         cluster_stats_session(&*self.context)
             .with_session(|session| {
                 // Go `runInBootstrapSession` / `upgradeStarterBootstrapWithFile`:
@@ -49,7 +50,8 @@ impl UpgradeSession for BootstrapSession<'_> {
             .map_err(|error| MysqlError::unknown(error.to_string()))?
     }
 
-    fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), String> {
+    /// Go `GetSessionVars().GlobalVarsAccessor.SetGlobalSysVar`.
+    pub(crate) fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), String> {
         cluster_stats_session(&*self.context)
             .with_session(|session| {
                 tidb_executor::sessionctx::SessionContext::set_global_sys_var(
@@ -62,27 +64,33 @@ impl UpgradeSession for BootstrapSession<'_> {
             .map_err(|error| error.to_string())
     }
 
-    fn get_store(&self) -> &dyn Storage {
+    /// Go `GetStore()`.
+    pub(crate) fn get_store(&self) -> &dyn Storage {
         self.store
     }
 
-    fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer {
+    /// Go `domain.GetDomain(s).DDL().StateSyncer()`.
+    pub(crate) fn state_syncer(&self) -> &dyn tidb_ddl_serverstate::Syncer {
         self.state_syncer
     }
 
-    fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, MysqlError> {
+    /// Go `Parse`: the statements of `sql` under the session's sql_mode.
+    pub(crate) fn parse(&mut self, sql: &str) -> Result<Vec<tidb_ast::Stmt>, MysqlError> {
         cluster_stats_session(&*self.context)
             .with_session(|session| Ok(session.session.parse_statements(sql).map_err(MysqlError::from)))
             .map_err(|error| MysqlError::unknown(error.to_string()))?
     }
 
-    fn affected_rows(&mut self) -> Result<u64, MysqlError> {
+    /// Go `AffectedRows`: the last statement's count.
+    pub(crate) fn affected_rows(&mut self) -> Result<u64, MysqlError> {
         cluster_stats_session(&*self.context)
             .with_session(|session| Ok(session.session.affected_rows()))
             .map_err(|error| MysqlError::unknown(error.to_string()))
     }
 
-    fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, MysqlError> {
+    /// Go `GetSessionVars().InRestrictedSQL = restricted`: answers the
+    /// previous value.
+    pub(crate) fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, MysqlError> {
         cluster_stats_session(&*self.context)
             .with_session(|session| Ok(std::mem::replace(&mut session.session.vars.restricted_sql, restricted)))
             .map_err(|error| MysqlError::unknown(error.to_string()))
@@ -110,7 +118,7 @@ pub fn with_starter_session(
     domain: &Arc<Domain>,
     store: &dyn Storage,
     state_syncer: &dyn tidb_ddl_serverstate::Syncer,
-    f: &mut dyn FnMut(&mut dyn UpgradeSession) -> Result<(), String>,
+    f: &mut dyn FnMut(&mut BootstrapSession<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
     f(&mut bootstrap_session(domain, store, state_syncer)?)
 }
@@ -170,7 +178,7 @@ pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, 
         _ => {
             tidb_logutil::bg_logger().warn(
                 "Unexpected value of 'new_collation_enabled' in 'mysql.tidb', use 'False' instead",
-                &[tidb_log::Field::new("value", tidb_log::Value::Str(para.clone()))],
+                &[tidb_log::Field::string("value", para.clone())],
             );
             false
         }
@@ -203,7 +211,7 @@ pub fn bootstrap_sql_file(domain: &Arc<Domain>) {
         return;
     }
     if let Err((message, error)) = do_bootstrap_sql_file(domain) {
-        tidb_logutil::bg_logger().fatal(message, &[tidb_log::Field::new("error", tidb_log::Value::Str(error))]);
+        tidb_logutil::bg_logger().fatal(message, &[tidb_log::Field::string("error", error)]);
     }
 }
 
@@ -223,7 +231,7 @@ pub fn do_bootstrap_sql_file(domain: &Arc<Domain>) -> Result<(), (&'static str, 
     }
     tidb_logutil::bg_logger().info(
         "executing -initialize-sql-file",
-        &[tidb_log::Field::new("file", tidb_log::Value::Str(sql_file.clone()))],
+        &[tidb_log::Field::string("file", sql_file.clone())],
     );
     let text = std::fs::read_to_string(&sql_file).map_err(|error| (UNABLE_TO_READ, error.to_string()))?;
     // Go `createSession(store)`: unlike a pooled session it loads the global
@@ -243,7 +251,7 @@ pub fn do_bootstrap_sql_file(domain: &Arc<Domain>) -> Result<(), (&'static str, 
                 if let Err(error) = session.execute_internal(&String::from_utf8_lossy(stmt.original_text())) {
                     tidb_logutil::bg_logger().warn(
                         "InitializeSQLFile error",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.error_string()))],
+                        &[tidb_log::Field::string("error", error.error_string())],
                     );
                 }
             }

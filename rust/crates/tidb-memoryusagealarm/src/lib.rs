@@ -382,38 +382,17 @@ impl MemoryUsageAlarm {
     ) {
         let component_name = self.config_provider.get_component_name();
         let mut fields = Vec::with_capacity(6);
-        fields.push(Field::new(
-            format!("is {component_name}_memory_limit set"),
-            Value::Bool(self.is_server_memory_limit_set),
-        ));
+        fields.push(Field::bool(format!("is {component_name}_memory_limit set"), self.is_server_memory_limit_set));
         if self.is_server_memory_limit_set {
-            fields.push(Field::new(
-                format!("{component_name}_memory_limit"),
-                Value::U64(self.server_memory_limit),
-            ));
-            fields.push(Field::new(
-                format!("{component_name} memory usage"),
-                Value::U64(mem_usage),
-            ));
+            fields.push(Field::uint(format!("{component_name}_memory_limit"), self.server_memory_limit));
+            fields.push(Field::uint(format!("{component_name} memory usage"), mem_usage));
         } else {
-            fields.push(Field::new(
-                "system memory total",
-                Value::U64(self.server_memory_limit),
-            ));
-            fields.push(Field::new("system memory usage", Value::U64(mem_usage)));
-            fields.push(Field::new(
-                format!("{component_name} memory usage"),
-                Value::U64(instance_memory_usage),
-            ));
+            fields.push(Field::uint("system memory total", self.server_memory_limit));
+            fields.push(Field::uint("system memory usage", mem_usage));
+            fields.push(Field::uint(format!("{component_name} memory usage"), instance_memory_usage));
         }
-        fields.push(Field::new(
-            "memory-usage-alarm-ratio",
-            Value::F64(self.memory_usage_alarm_ratio),
-        ));
-        fields.push(Field::new(
-            "record path",
-            Value::Str(self.base_record_dir.to_string_lossy().into_owned()),
-        ));
+        fields.push(Field::float64("memory-usage-alarm-ratio", self.memory_usage_alarm_ratio));
+        fields.push(Field::string("record path", self.base_record_dir.to_string_lossy().into_owned()));
         bg_logger().warn(
             &format!(
                 "{component_name} has the risk of OOM because of {alarm_reason}. \
@@ -520,33 +499,16 @@ impl MemoryUsageAlarm {
             }
             buf.push_str(&format!("SQL {i}: \n"));
             let mut fields = gen_log_fields(self.cost_time(info), info, false);
-            fields.push(Field::new(
-                "tidb_mem_oom_action",
-                Value::Str(oom_action.to_owned()),
-            ));
-            fields.push(Field::new(
-                "tidb_server_memory_limit",
-                Value::U64(server_memory_limit),
-            ));
-            fields.push(Field::new(
-                "tidb_mem_quota_query",
-                Value::I64(info.oom_alarm_variables_info.session_mem_quota_query),
-            ));
-            fields.push(Field::new(
-                "tidb_analyze_version",
-                Value::I64(info.oom_alarm_variables_info.session_analyze_version),
-            ));
-            fields.push(Field::new(
+            fields.push(Field::string("tidb_mem_oom_action", oom_action));
+            fields.push(Field::uint("tidb_server_memory_limit", server_memory_limit));
+            fields.push(Field::int("tidb_mem_quota_query", info.oom_alarm_variables_info.session_mem_quota_query));
+            fields.push(Field::int("tidb_analyze_version", info.oom_alarm_variables_info.session_analyze_version));
+            fields.push(Field::bool(
                 "tidb_enable_rate_limit_action",
-                Value::Bool(
-                    info.oom_alarm_variables_info
+                info.oom_alarm_variables_info
                         .session_enabled_rate_limit_action,
-                ),
             ));
-            fields.push(Field::new(
-                "current_analyze_plan",
-                Value::Str(get_plan_string(info)),
-            ));
+            fields.push(Field::string("current_analyze_plan", get_plan_string(info)));
             for field in &fields {
                 // Go switches on the zapcore field type and only prints
                 // string/uint/int/bool payloads; every field still emits its
@@ -743,7 +705,7 @@ fn record_thread_profile(record_dir: &Path) -> io::Result<()> {
         if stack.truncated {
             bg_logger().warn(
                 "goroutine stack trace is too large, truncating",
-                &[Field::new("size", Value::I64(stack.written as i64))],
+                &[Field::int("size", stack.written as i64)],
             );
         }
         file.write_all(stack.written())?;
@@ -810,10 +772,7 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo, need_trunca
         }
     });
     let secs = nanos as f64 / 1_000_000_000.0;
-    log_fields.push(Field::new(
-        "cost_time",
-        Value::Str(format!("{}s", tidb_go_strconv::format_float(secs, b'f', -1, 64))),
-    ));
+    log_fields.push(Field::string("cost_time", format!("{}s", tidb_go_strconv::format_float(secs, b'f', -1, 64))));
     if let Some(exec_details) = &info.stmt_exec_details {
         log_fields.extend(exec_details.exec_details().to_zap_fields());
         log_fields.extend(exec_details.cop_tasks_details().iter().flat_map(|details| details.to_zap_fields()));
@@ -834,44 +793,35 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo, need_trunca
                 first_comma = true;
             }
         }
-        log_fields.push(Field::new("stats", Value::Str(buf)));
+        log_fields.push(Field::string("stats", buf));
     }
     if info.id != 0 {
-        log_fields.push(Field::new("conn", Value::U64(info.id)));
+        log_fields.push(Field::uint("conn", info.id));
     }
     if !info.user.is_empty() {
-        log_fields.push(Field::new("user", Value::Str(info.user.clone())));
+        log_fields.push(Field::string("user", info.user.clone()));
     }
     if !info.db.is_empty() {
-        log_fields.push(Field::new("database", Value::Str(info.db.clone())));
+        log_fields.push(Field::string("database", info.db.clone()));
     }
     if !info.table_ids.is_empty() {
         // Go renders `fmt.Sprintf("%v", []int64)` then swaps spaces for
         // commas: `[1,2]`.
         let ids: Vec<String> = info.table_ids.iter().map(ToString::to_string).collect();
-        log_fields.push(Field::new(
-            "table_ids",
-            Value::Str(format!("[{}]", ids.join(","))),
-        ));
+        log_fields.push(Field::string("table_ids", format!("[{}]", ids.join(","))));
     }
     if !info.index_names.is_empty() {
-        log_fields.push(Field::new(
-            "index_names",
-            Value::Str(format!("[{}]", info.index_names.join(","))),
-        ));
+        log_fields.push(Field::string("index_names", format!("[{}]", info.index_names.join(","))));
     }
-    log_fields.push(Field::new(
-        "txn_start_ts",
-        Value::U64(info.cur_txn_start_ts),
-    ));
+    log_fields.push(Field::uint("txn_start_ts", info.cur_txn_start_ts));
     if let Some(mem_tracker) = &info.mem_tracker {
-        log_fields.push(Field::new(
+        log_fields.push(Field::string(
             "mem_max",
-            Value::Str(format!(
+            format!(
                 "{} Bytes ({})",
                 mem_tracker.max_consumed(),
                 format_bytes(mem_tracker.max_consumed())
-            )),
+            ),
         ));
     }
     if let Some(mem_tracker) = &info.stmt_mem_tracker {
@@ -899,7 +849,7 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo, need_trunca
             s.push_str(&format!("wait_start {start}, wait_bytes {sz} Bytes ({})", format_bytes(sz)));
         }
         if !s.is_empty() {
-            log_fields.push(Field::new("mem_arbitration", Value::Str(s)));
+            log_fields.push(Field::string("mem_arbitration", s));
         }
     }
     const LOG_SQL_LEN: usize = 1024 * 8;
@@ -907,12 +857,9 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo, need_trunca
     if sql.len() > LOG_SQL_LEN && need_truncate_sql {
         sql = format!("{} len({})", String::from_utf8_lossy(&sql.as_bytes()[..LOG_SQL_LEN]), sql.len());
     }
-    log_fields.push(Field::new("sql", Value::Str(sql)));
-    log_fields.push(Field::new(
-        "session_alias",
-        Value::Str(info.session_alias.clone()),
-    ));
-    log_fields.push(Field::new("affected rows", Value::U64(info.affected_rows)));
+    log_fields.push(Field::string("sql", sql));
+    log_fields.push(Field::string("session_alias", info.session_alias.clone()));
+    log_fields.push(Field::uint("affected rows", info.affected_rows));
     log_fields
 }
 

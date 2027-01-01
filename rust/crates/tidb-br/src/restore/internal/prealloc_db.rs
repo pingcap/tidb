@@ -21,7 +21,7 @@ use tidb_goruntime::sync::Mutex;
 
 use tidb_ast::CiString;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::{ActionType, DBInfo, Job, PolicyInfo, TableInfo};
 
 use super::prealloc_table_id::PreallocIDs;
@@ -34,10 +34,6 @@ use crate::utils::misc::{enclose_name, need_auto_id, sql_error_code};
 /// Go's `*sync.Map` of placement policies by lowercase name; each one is
 /// created the first time a database or table refers to it.
 pub type PolicyMap = Mutex<HashMap<String, PolicyInfo>>;
-
-fn log_str(k: &'static str, v: impl ToString) -> Field {
-    Field::new(k, Value::Str(v.to_string()))
-}
 
 /// Go `DB`: one session. Go's is not thread-safe; the mutex lets a pool of
 /// them be shared across DDL workers.
@@ -67,13 +63,13 @@ pub fn new_db(g: &dyn Glue, policy_mode: &str) -> Result<(DB, bool)> {
                 }
                 tidb_log::warn(
                     "target tidb not support tidb_placement_mode, ignore create policies",
-                    &[log_str("error", &err)],
+                    &[tidb_log::Field::string("error", &err.to_string())],
                 );
             }
             Ok(()) => {
                 tidb_log::debug(
                     "set tidb_placement_mode success",
-                    &[log_str("mode", policy_mode)],
+                    &[tidb_log::Field::string("mode", policy_mode.to_string())],
                 );
                 support_policy = true;
             }
@@ -143,7 +139,7 @@ impl DB {
                 if !is_database_exists(&err) {
                     tidb_log::error(
                         "create database failed",
-                        &[log_str("db", db_name()), log_str("error", &err)],
+                        &[tidb_log::Field::string("db", db_name().to_string()), tidb_log::Field::string("error", &err.to_string())],
                     );
                     return Err(err);
                 }
@@ -165,9 +161,9 @@ impl DB {
                 tidb_log::error(
                     "create table failed",
                     &[
-                        log_str("db", db_name()),
-                        log_str("table", &info.name),
-                        log_str("error", err),
+                        tidb_log::Field::string("db", db_name().to_string()),
+                        tidb_log::Field::string("table", &info.name.to_string()),
+                        tidb_log::Field::string("error", err.to_string()),
                     ],
                 );
             }
@@ -178,8 +174,8 @@ impl DB {
             tidb_log::warn(
                 "query of ddl job is empty, ignore it",
                 &[
-                    log_str("type", ddl_job.type_),
-                    log_str("db", &ddl_job.schema_name),
+                    tidb_log::Field::string("type", ddl_job.type_.to_string()),
+                    tidb_log::Field::string("db", &ddl_job.schema_name.to_string()),
                 ],
             );
             return Ok(());
@@ -195,9 +191,9 @@ impl DB {
                 tidb_log::error(
                     "switch db failed",
                     &[
-                        log_str("query", &switch_db_sql),
-                        log_str("db", &ddl_job.schema_name),
-                        log_str("error", &err),
+                        tidb_log::Field::string("query", &switch_db_sql.to_string()),
+                        tidb_log::Field::string("db", &ddl_job.schema_name.to_string()),
+                        tidb_log::Field::string("error", &err.to_string()),
                     ],
                 );
                 return Err(err);
@@ -227,10 +223,10 @@ impl DB {
             tidb_log::error(
                 "execute ddl query failed",
                 &[
-                    log_str("query", &query),
-                    log_str("db", &ddl_job.schema_name),
-                    Field::new("historySchemaVersion", Value::I64(version)),
-                    log_str("error", err),
+                    tidb_log::Field::string("query", &query.to_string()),
+                    tidb_log::Field::string("db", &ddl_job.schema_name.to_string()),
+                    Field::int("historySchemaVersion", version),
+                    tidb_log::Field::string("error", err.to_string()),
                 ],
             );
         }
@@ -248,7 +244,7 @@ impl DB {
             .create_placement_policy(ctx, policy)?;
         tidb_log::info(
             "create placement policy succeed",
-            &[log_str("name", &policy.name)],
+            &[tidb_log::Field::string("name", &policy.name.to_string())],
         );
         Ok(())
     }
@@ -265,11 +261,11 @@ impl DB {
         policy_map: Option<&PolicyMap>,
     ) -> Result<bool> {
         let mut schema_clone = schema.clone_like_go();
-        tidb_log::info("create database", &[log_str("name", &schema_clone.name)]);
+        tidb_log::info("create database", &[tidb_log::Field::string("name", &schema_clone.name.to_string())]);
         if !support_policy {
             tidb_log::info(
                 "set placementPolicyRef to nil when target tidb not support policy",
-                &[log_str("database", &schema_clone.name)],
+                &[tidb_log::Field::string("database", &schema_clone.name.to_string())],
             );
             schema_clone.placement_policy_ref = None;
         }
@@ -288,7 +284,7 @@ impl DB {
             Err(err) => {
                 tidb_log::error(
                     "create database failed",
-                    &[log_str("db", &schema_clone.name), log_str("error", &err)],
+                    &[tidb_log::Field::string("db", &schema_clone.name.to_string()), tidb_log::Field::string("error", &err.to_string())],
                 );
                 Err(err)
             }
@@ -308,10 +304,10 @@ impl DB {
             tidb_log::error(
                 "restore meta sql failed",
                 &[
-                    log_str("query", sql),
-                    log_str("db", &table.db.name),
-                    log_str("table", &table.info().name),
-                    log_str("error", err),
+                    tidb_log::Field::string("query", sql.to_string()),
+                    tidb_log::Field::string("db", &table.db.name.to_string()),
+                    tidb_log::Field::string("table", &table.info().name.to_string()),
+                    tidb_log::Field::string("error", err.to_string()),
                 ],
             );
         }
@@ -391,7 +387,7 @@ impl DB {
         } else {
             tidb_log::info(
                 "table exists in incremental ddl jobs, but don't need to be altered",
-                &[log_str("db", &table.db.name), log_str("table", &info.name)],
+                &[tidb_log::Field::string("db", &table.db.name.to_string()), tidb_log::Field::string("table", &info.name.to_string())],
             );
             return Ok(());
         };
@@ -414,8 +410,8 @@ impl DB {
             tidb_log::info(
                 "set placementPolicyRef to nil when target tidb not support policy",
                 &[
-                    log_str("table", &target.name),
-                    log_str("db", &table.db.name),
+                    tidb_log::Field::string("table", &target.name.to_string()),
+                    tidb_log::Field::string("db", &table.db.name.to_string()),
                 ],
             );
             target.clear_placement();
@@ -502,9 +498,9 @@ impl DB {
             tidb_log::error(
                 "create table failed",
                 &[
-                    log_str("db", &table.db.name),
-                    log_str("table", &table.info().name),
-                    log_str("error", &err),
+                    tidb_log::Field::string("db", &table.db.name.to_string()),
+                    tidb_log::Field::string("table", &table.info().name.to_string()),
+                    tidb_log::Field::string("error", &err.to_string()),
                 ],
             );
             return Err(err);

@@ -25,7 +25,7 @@ use std::time::Duration;
 use tidb_dxf::NodeResource;
 use tidb_dxf_storage::TaskManager;
 use tidb_gocontext::{CancelFunc, Context};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use super::Domain;
 
@@ -114,10 +114,10 @@ pub fn calculate_node_resource() -> Result<NodeResource, String> {
     logger.info(
         "initialize node resource",
         &[
-            Field::new("total-cpu", Value::I64(total_cpu as i64)),
+            Field::int("total-cpu", total_cpu as i64),
             tidb_log::Field::string("total-mem", tidb_config_configtypes::bytes_size(total_mem as f64)),
-            Field::new("dxf-resource-limit", Value::I64(cfg.dxf_resource_limit)),
-            Field::new("dxf-usable-cpu", Value::I64(dxf_node_res.total_cpu as i64)),
+            Field::int("dxf-resource-limit", cfg.dxf_resource_limit),
+            Field::int("dxf-usable-cpu", dxf_node_res.total_cpu as i64),
             tidb_log::Field::string("dxf-usable-mem", tidb_config_configtypes::bytes_size(dxf_node_res.total_mem as f64)),
             tidb_log::Field::string("total-disk", tidb_config_configtypes::bytes_size(total_disk as f64)),
         ],

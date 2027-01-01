@@ -211,8 +211,8 @@ impl Plan {
             tidb_log::info(
                 "adjust IMPORT INTO thread count",
                 &[
-                    tidb_log::Field::new("before", tidb_log::Value::I64(self.thread_cnt as i64)),
-                    tidb_log::Field::new("after", tidb_log::Value::I64(limit as i64)),
+                    tidb_log::Field::int("before", self.thread_cnt as i64),
+                    tidb_log::Field::int("after", limit as i64),
                 ],
             );
             self.thread_cnt = limit;
@@ -1056,10 +1056,10 @@ fn estimate_format_size_expansion_ratio(
             "estimated size expansion ratio is less than 1.0, normalized to 1.0",
             &[
                 tidb_log::Field::string("filePath", file_path),
-                tidb_log::Field::new("rows", tidb_log::Value::I64(rows as i64)),
-                tidb_log::Field::new("rowSize", tidb_log::Value::F64(row_size)),
-                tidb_log::Field::new("fileSize", tidb_log::Value::I64(file_size)),
-                tidb_log::Field::new("estimatedRatio", tidb_log::Value::F64(ratio)),
+                tidb_log::Field::int("rows", rows as i64),
+                tidb_log::Field::float64("rowSize", row_size),
+                tidb_log::Field::int("fileSize", file_size),
+                tidb_log::Field::float64("estimatedRatio", ratio),
             ],
         );
         return Ok(1.0);
@@ -1337,7 +1337,7 @@ impl LoadDataController {
     /// # Errors
     /// The node CPUs or the tune factors could not be read.
     pub fn cal_resource_params(&mut self, ctx: &tidb_gocontext::Context, ks_codec: &[u8]) -> Result<(), DriverError> {
-        use tidb_log::{Field, Value};
+        use tidb_log::Field;
         let start = std::time::Instant::now();
         let dxf_err = |e: tidb_dxf_handle::HandleError| match e {
             tidb_dxf_handle::HandleError::Storage(tidb_dxf_storage::StorageError::Terror(t)) => DriverError::from(t),
@@ -1354,7 +1354,7 @@ impl LoadDataController {
                 Ok(ratio) => index_size_ratio = ratio,
                 Err(e) => self.logger.warn(
                     "meet error when sampling index size ratio",
-                    &[Field::new("error", Value::Str(e.to_mysql_error().to_string()))],
+                    &[Field::string("error", e.to_mysql_error().to_string())],
                 ),
             }
         }
@@ -1370,20 +1370,20 @@ impl LoadDataController {
         self.logger.info(
             "auto calculate resource related params",
             &[
-                Field::new("db", Value::Str(self.plan.db_name.clone())),
-                Field::new("table", Value::Str(table_info.name.original().to_owned())),
-                Field::new("tableID", Value::I64(table_info.id)),
-                Field::new("thread", Value::I64(self.plan.thread_cnt as i64)),
-                Field::new("maxNode", Value::I64(self.plan.max_node_cnt as i64)),
-                Field::new("distsqlScanConcurrency", Value::I64(self.plan.distsql_scan_concurrency as i64)),
-                Field::new("targetNodeCPU", Value::I64(target_node_cpu_cnt as i64)),
-                Field::new("totalFileSize", Value::Str(tidb_config_configtypes::bytes_size(self.plan.total_file_size as f64))),
-                Field::new("totalRealSize", Value::Str(tidb_config_configtypes::bytes_size(total_size as f64))),
-                Field::new("fileCount", Value::I64(self.data_files.len() as i64)),
-                Field::new("numOfIndexGenKV", Value::I64(num_of_index_gen_kv as i64)),
-                Field::new("indexSizeRatio", Value::F64(index_size_ratio)),
-                Field::new("amplifyFactor", Value::F64(factors.amplify_factor)),
-                Field::new("costTime", Value::Duration(start.elapsed().as_nanos() as i64)),
+                Field::string("db", self.plan.db_name.clone()),
+                Field::string("table", table_info.name.original()),
+                Field::int("tableID", table_info.id),
+                Field::int("thread", self.plan.thread_cnt as i64),
+                Field::int("maxNode", self.plan.max_node_cnt as i64),
+                Field::int("distsqlScanConcurrency", self.plan.distsql_scan_concurrency as i64),
+                Field::int("targetNodeCPU", target_node_cpu_cnt as i64),
+                Field::string("totalFileSize", tidb_config_configtypes::bytes_size(self.plan.total_file_size as f64)),
+                Field::string("totalRealSize", tidb_config_configtypes::bytes_size(total_size as f64)),
+                Field::int("fileCount", self.data_files.len()),
+                Field::int("numOfIndexGenKV", num_of_index_gen_kv as i64),
+                Field::float64("indexSizeRatio", index_size_ratio),
+                Field::float64("amplifyFactor", factors.amplify_factor),
+                Field::duration("costTime", start.elapsed()),
             ],
         );
         Ok(())

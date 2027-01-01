@@ -93,7 +93,7 @@ fn build_extract_plan_task(values: &tidb_go_url::Values) -> Result<(ExtractTask,
                 "extract task begin time failed",
                 &[
                     tidb_logutil::zap_error(error),
-                    tidb_log::Field::new("begin", tidb_log::Value::Str(begin_str.to_owned())),
+                    tidb_log::Field::string("begin", begin_str),
                 ],
             );
         })?
@@ -106,7 +106,7 @@ fn build_extract_plan_task(values: &tidb_go_url::Values) -> Result<(ExtractTask,
                 "extract task end time failed",
                 &[
                     tidb_logutil::zap_error(error),
-                    tidb_log::Field::new("end", tidb_log::Value::Str(end_str.to_owned())),
+                    tidb_log::Field::string("end", end_str),
                 ],
             );
         })?

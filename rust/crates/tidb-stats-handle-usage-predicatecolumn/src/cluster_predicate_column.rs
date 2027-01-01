@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `statstypes.ColStatsTimeInfo` and the session's reader of
-//! `SHOW COLUMN_STATS_USAGE` (Go `statsUsageImpl.LoadColumnStatsUsage`).
+//! Go `statstypes.ColStatsTimeInfo`.
 
 use tidb_datatype::Time;
 
@@ -24,19 +23,4 @@ pub struct ColStatsTimeInfo {
     pub last_used_at: Option<Time>,
     /// Most recent analyze, in the requested session location.
     pub last_analyzed_at: Option<Time>,
-}
-
-/// Storage-backed reader used by pinned Go `SHOW COLUMN_STATS_USAGE`.
-pub trait ColumnStatsUsageProvider: Send + Sync {
-    /// Go `statsUsageImpl.LoadColumnStatsUsage`: the whole usage table.
-    fn load_column_stats_usage(
-        &self,
-        location: &tidb_datatype::SessionTimeZone,
-    ) -> Result<
-        std::collections::HashMap<
-            tidb_model::TableItemID,
-            (Option<tidb_datatype::Time>, Option<tidb_datatype::Time>),
-        >,
-        String,
-    >;
 }

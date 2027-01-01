@@ -184,7 +184,7 @@ fn delete_with_retry(
         tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[error]).inc();
         logger.warn(
             message,
-            &[tidb_log::Field::string(key_field, key), zap_error(error), Field::new("retryCnt", Value::I64(i as i64))],
+            &[tidb_log::Field::string(key_field, key), zap_error(error), Field::int("retryCnt", i as i64)],
         );
     }
     result
@@ -586,7 +586,7 @@ impl Syncer {
             bg_logger().warn(
                 "revoke server info lease failed",
                 &[
-                    Field::new("lease", Value::I64(session.lease())),
+                    Field::int("lease", session.lease()),
                     tidb_log::Field::string("serverInfo", &self.get_local_server_info().to_string()),
                     zap_error(&error),
                 ],
@@ -793,7 +793,7 @@ impl Syncer {
                 &[
                     tidb_log::Field::string("staleID", &id),
                     tidb_log::Field::string("ip", &stale.static_info.ip),
-                    Field::new("port", Value::U64(stale.static_info.port as u64)),
+                    Field::uint("port", stale.static_info.port as u64),
                 ],
             );
             // Delete the stale DDL owner election key whose value matches the stale UUID.

@@ -634,7 +634,7 @@ pub fn fetch_region_table_index(
             Err(error) => {
                 tidb_logutil::bg_logger().error(
                     "locate region failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[tidb_log::Field::string("error", error)],
                 );
                 continue;
             }

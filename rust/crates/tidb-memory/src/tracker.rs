@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock, Weak};
 
 // Go's `sync.Mutex` costs nothing to create or drop and suspends the calling
@@ -144,31 +144,12 @@ pub const LABEL_FOR_INDEX_JOIN_INNER_WORKER: i64 = -20;
 
 const SOFT_SCALE: f64 = 0.8;
 
-/// How a session root transports a pending SQL-killer signal across a memory
-/// accounting boundary.
-///
-/// Go unwinds through `Tracker.Consume`, which is the default and remains the
-/// exact contract for standalone trackers. The Rust executor uses typed
-/// `Result` propagation instead, so its session owner selects [`Deferred`]
-/// and reads the same killer at its statement boundary.
-///
-/// [`Deferred`]: KillSignalTransport::Deferred
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum KillSignalTransport {
-    /// Panic from `Consume`, matching Go's tracker contract.
-    #[default]
-    Panic = 0,
-    /// Preserve the signal for the statement boundary to return as a typed
-    /// execution error.
-    Deferred = 1,
-}
-
 /// What one `Tracker::consume_inner` did.
 enum Consumed {
     /// The bytes are accounted; whether a hard limit was reached.
     Accounted { hard_limit_reached: bool },
-    /// The session root's killer held a signal (Go's panic from `Consume`).
+    /// The session root's killer held a signal, or the quota action sent one
+    /// (Go's panic from `Consume`).
     Killed(crate::KillStop),
 }
 
@@ -552,7 +533,6 @@ pub struct Tracker {
     is_global: bool,
     /// The query killer polled during consumption (Go `Killer`).
     pub killer: TrackerKiller,
-    kill_signal_transport: AtomicU8,
     // Updated under the arbitration lock at registration and removal.
     has_arbitration: AtomicBool,
     arbitration: Mutex<Option<Arc<TrackerArbitration>>>,
@@ -608,7 +588,6 @@ impl Tracker {
             is_root_tracker_of_sess: AtomicBool::new(false),
             is_global,
             killer: TrackerKiller::default(),
-            kill_signal_transport: AtomicU8::new(KillSignalTransport::Panic as u8),
             has_arbitration: AtomicBool::new(false),
             arbitration: Mutex::new(None),
             await_alloc: Mutex::new(None),
@@ -693,20 +672,6 @@ impl Tracker {
         *tracker = Self::build(label, bytes_limit, false);
         tracker.children = Mutex::new(children);
         true
-    }
-
-    /// Selects the owner-level transport for SQL-killer failures discovered
-    /// while memory is consumed.
-    pub fn set_kill_signal_transport(&self, transport: KillSignalTransport) {
-        self.kill_signal_transport.store(transport as u8, SeqCst);
-    }
-
-    fn kill_signal_transport(&self) -> KillSignalTransport {
-        if self.kill_signal_transport.load(SeqCst) == KillSignalTransport::Deferred as u8 {
-            KillSignalTransport::Deferred
-        } else {
-            KillSignalTransport::Panic
-        }
     }
 
     /// Registers this statement root with the server-owned global memory
@@ -1009,11 +974,9 @@ impl Tracker {
 
     /// Consumes (or, negative, releases) memory, bubbling through every
     /// ancestor and firing hard/soft-limit actions on the deepest exceeding
-    /// tracker (Go `Consume`). A positive consumption whose session root's
-    /// killer holds a signal is Go's panic: under
-    /// [`KillSignalTransport::Panic`] it panics, under
-    /// [`KillSignalTransport::Deferred`] it is the `Err` the operator returns
-    /// where Go's panic unwinds it.
+    /// tracker (Go `Consume`). Go's panic is the `Err` the operator returns:
+    /// a positive consumption whose session root's killer holds a signal, or
+    /// whose quota action kills the statement.
     #[must_use = "a positive consumption reports the statement's kill, as Go's Consume panics"]
     pub fn consume(self: &Arc<Self>, bs: i64) -> Result<(), crate::KillStop> {
         match self.consume_inner(bs, true) {
@@ -1116,18 +1079,17 @@ impl Tracker {
             if !enforce {
                 return Consumed::Accounted { hard_limit_reached };
             }
-            if let Some(root) = &session_root {
-                if root.kill_signal_transport() == KillSignalTransport::Panic {
-                    if let Some(err) = root.killer.handle_signal() {
-                        std::panic::panic_any(err.to_string());
-                    }
-                } else if let Some(stop) = crate::KillStop::from_killer(&root.killer) {
-                    // Go's panic leaves before the limit actions run.
-                    return Consumed::Killed(stop);
-                }
+            let killed = |tracker: &Arc<Tracker>| crate::KillStop::from_killer(&tracker.killer);
+            if let Some(stop) = session_root.as_ref().and_then(killed) {
+                // Go's panic leaves before the limit actions run.
+                return Consumed::Killed(stop);
             }
             if let Some(root) = root_exceed {
                 root.action_for_hard_limit.try_action(&root);
+                // Go `PanicOnExceed.Action` panics with the kill it sent.
+                if let Some(stop) = killed(&root) {
+                    return Consumed::Killed(stop);
+                }
             }
             if let Some(root) = root_exceed_soft {
                 root.action_for_soft_limit.try_action(&root);
@@ -1554,14 +1516,12 @@ mod tests {
 
     // Go `TestConsume` (concurrent).
     /// Go `Tracker.Consume` panics with the session killer's error on a
-    /// positive consumption, before the limit actions run; under the
-    /// Deferred transport that panic is the `Err` the operator returns. A
-    /// release never checks the killer.
+    /// positive consumption, before the limit actions run: here that is the
+    /// `Err` the operator returns. A release never checks the killer.
     #[test]
-    fn a_deferred_kill_is_the_consumption_error() {
+    fn a_pending_kill_is_the_consumption_error() {
         let root = Tracker::new(LABEL_FOR_SESSION, 100);
         root.is_root_tracker_of_sess.store(true, SeqCst);
-        root.set_kill_signal_transport(KillSignalTransport::Deferred);
         let leaf = Tracker::new(LABEL_FOR_MEM_DB, -1);
         leaf.attach_to(&root);
         let hard_action = MockAction::with_priority(0);
@@ -1639,18 +1599,18 @@ mod tests {
         assert_eq!(new_parent.bytes_consumed(), 0);
     }
 
+    /// Go `PanicOnExceed.Action` panics inside the `Consume` that crossed the
+    /// quota: that consumption reports the kill, not the next one.
     #[test]
-    fn standalone_session_tracker_keeps_source_panic_transport() {
-        let root = Tracker::new(LABEL_FOR_SESSION, -1);
-        root.is_root_tracker_of_sess.store(true, SeqCst);
-        let child = Tracker::new(1, -1);
-        child.attach_to(&root);
-        root.killer.send_kill_signal(KillSignal::QueryInterrupted);
-
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            child.consume(1).unwrap();
-        }));
-        assert!(panicked.is_err());
+    fn the_consumption_over_the_quota_reports_the_kill() {
+        let root = Tracker::new(LABEL_FOR_SESSION, 100);
+        let action = crate::PanicOnExceed::new(Arc::clone(&root.killer), 1, None);
+        root.set_action_on_exceed(Some(Arc::new(action)));
+        root.consume(99).unwrap();
+        assert!(matches!(root.consume(1), Err(crate::KillStop::MemoryExceedForQuery { .. })));
+        assert_eq!(root.bytes_consumed(), 100, "the bytes are accounted first");
+        root.release(100);
+        assert_eq!(root.killer.get_kill_signal(), KillSignal::QueryMemoryExceeded);
     }
 
     // Go `TestRelease`'s flag-off path (the GC-aware flag-on path is Go
@@ -1734,9 +1694,8 @@ mod tests {
             assert_eq!(tracker.max_consumed(), 200);
         }
         let expected = root.killer.handle_signal().unwrap().to_string();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| leaf.consume(1)))
-            .expect_err("an ordinary consume panics with the pending kill");
-        assert_eq!(panicked.downcast_ref::<String>(), Some(&expected));
+        let killed = leaf.consume(1).expect_err("an ordinary consume reports the pending kill");
+        assert!(expected.contains(&killed.to_mysql_error().message), "{expected}");
         assert_eq!(root.killer.get_kill_signal(), KillSignal::QueryInterrupted);
 
         // Cleanup must not disable checks for subsequent ordinary accounting calls.
@@ -2247,8 +2206,9 @@ mod tests {
     #[test]
     fn hard_limit_action_slot_recovers_after_action_panic() {
         let tracker = Tracker::new(1, 1);
-        let action = Arc::new(LogOnExceed::default());
-        action.set_log_hook(Box::new(|_| panic!("injected action panic")));
+        let mut action = LogOnExceed::default();
+        action.log_hook = Some(Arc::new(|_| panic!("injected action panic")));
+        let action = Arc::new(action);
         tracker.set_action_on_exceed(Some(action));
 
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2270,13 +2230,13 @@ mod tests {
         // attaching both a dead child and a live child.
         slot.session_id.store(77, SeqCst);
         slot.is_root_tracker_of_sess.store(true, SeqCst);
-        slot.set_kill_signal_transport(KillSignalTransport::Deferred);
         let fired = Arc::new(AtomicU64::new(0));
         let fired_clone = Arc::clone(&fired);
-        let custom = Arc::new(LogOnExceed::default());
-        custom.set_log_hook(Box::new(move |_| {
+        let mut custom = LogOnExceed::default();
+        custom.log_hook = Some(Arc::new(move |_| {
             fired_clone.fetch_add(1, SeqCst);
         }));
+        let custom = Arc::new(custom);
         slot.set_action_on_exceed(Some(custom));
         let _ = slot.consume(150);
         assert_eq!(fired.load(SeqCst), 1);
@@ -2304,7 +2264,6 @@ mod tests {
         assert_eq!(slot.max_consumed(), 0);
         assert_eq!(slot.session_id(), 0);
         assert!(!slot.is_root_tracker_of_sess.load(SeqCst));
-        assert_eq!(slot.kill_signal_transport(), KillSignalTransport::Panic);
         assert!(slot.killer.handle_signal().is_none());
         assert!(slot.search_tracker_without_lock(20).is_none());
         // Fresh default hard-limit LogOnExceed is restored and un-fired.
@@ -2409,8 +2368,9 @@ mod tests {
 
         // Fallback merges above the default LogOnExceed.
         let tracker2 = Tracker::new(2, 10);
-        let custom = Arc::new(LogOnExceed::default());
-        custom.set_log_hook(Box::new(|_| {}));
+        let mut custom = LogOnExceed::default();
+        custom.log_hook = Some(Arc::new(|_| {}));
+        let custom = Arc::new(custom);
         tracker2.fallback_old_and_set_new_action(Arc::clone(&custom) as ArcAction);
         let head = tracker2.get_fallback_for_test(false).unwrap();
         assert!(Arc::ptr_eq(&head, &(custom.clone() as ArcAction)));

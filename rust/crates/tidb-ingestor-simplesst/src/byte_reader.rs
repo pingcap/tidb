@@ -399,10 +399,7 @@ impl ByteReader {
         if !self.concurrent.now && self.concurrent.expected {
             tidb_log::info(
                 "switch reader mode",
-                &[tidb_log::Field::new(
-                    "use concurrent mode",
-                    tidb_log::Value::Bool(true),
-                )],
+                &[tidb_log::Field::bool("use concurrent mode", true)],
             );
             self.switch_to_concurrent_reader()?;
         }
@@ -444,10 +441,7 @@ impl ByteReader {
                 Err(e) => {
                     tidb_log::warn(
                         "other error during read",
-                        &[tidb_log::Field::new(
-                            "error",
-                            tidb_log::Value::Str(e.to_string()),
-                        )],
+                        &[tidb_log::Field::string("error", e.to_string())],
                     );
                     return (false, Err(io_err(&e)));
                 }
@@ -472,14 +466,9 @@ impl ByteReader {
         tidb_log::info(
             "drop data in closeConcurrentReader",
             &[
-                tidb_log::Field::new("reloadCnt", tidb_log::Value::I64(c.reload_cnt as i64)),
-                tidb_log::Field::new(
-                    "dropBytes",
-                    tidb_log::Value::I64(
-                        (c.buf_size_per_conc * unread) as i64 - self.cur_offset as i64,
-                    ),
-                ),
-                tidb_log::Field::new("curBufIdx", tidb_log::Value::I64(self.cur_idx as i64)),
+                tidb_log::Field::int("reloadCnt", c.reload_cnt as i64),
+                tidb_log::Field::int("dropBytes", (c.buf_size_per_conc * unread) as i64 - self.cur_offset as i64),
+                tidb_log::Field::int("curBufIdx", self.cur_idx as i64),
             ],
         );
         c.large_buf = Vec::new();

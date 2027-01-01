@@ -170,8 +170,8 @@ pub fn traffic_replay(
     let (reader_num, tiproxy_num) = (forms.len(), addrs.len());
     let numbers = || {
         [
-            Field::new("tiproxy number", Value::U64(tiproxy_num as u64)),
-            Field::new("path number", Value::U64(reader_num as u64)),
+            Field::uint("tiproxy number", tiproxy_num as u64),
+            Field::uint("path number", reader_num as u64),
         ]
     };
     if reader_num > tiproxy_num {

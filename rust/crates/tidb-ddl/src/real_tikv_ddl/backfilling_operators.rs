@@ -45,7 +45,7 @@ fn operator_error(error: PipelineError) -> OperatorError {
 /// the physical table scanned and how the coprocessor reads it.
 pub struct ScanContext {
     /// Go `sessPool` and the table codecs.
-    pub backfiller: Arc<dyn IndexBackfiller + Send>,
+    pub backfiller: Arc<IndexBackfiller>,
     /// Go `tbl.Meta()` and the indexes being added.
     pub reorg: Arc<AddIndexReorg>,
     /// Go `tbl.GetPhysicalID()`.
@@ -63,7 +63,7 @@ impl ScanContext {
     /// # Errors
     /// See [`Self::of_reorg`].
     pub fn new(
-        backfiller: Arc<dyn IndexBackfiller + Send>,
+        backfiller: Arc<IndexBackfiller>,
         job: &tidb_model::Job,
         table: tidb_model::TableInfo,
         index_ids: Vec<i64>,
@@ -83,7 +83,7 @@ impl ScanContext {
     /// # Errors
     /// An index is not on the table, or its expressions do not build.
     pub(super) fn of_reorg(
-        backfiller: Arc<dyn IndexBackfiller + Send>,
+        backfiller: Arc<IndexBackfiller>,
         reorg: Arc<AddIndexReorg>,
         physical_id: i64,
     ) -> Result<Arc<Self>, PipelineError> {
@@ -118,7 +118,7 @@ impl ScanContext {
 
     /// A write worker's encoder (Go `initIndexConditionCheckers` and
     /// `initSessCtx`); a failure ends the pipeline.
-    fn chunk_encoder(&self, ctx: &Context) -> Option<Box<dyn super::super::IngestChunkEncoder>> {
+    fn chunk_encoder(&self, ctx: &Context) -> Option<IngestChunkEncoder> {
         self.backfiller
             .ingest_chunk_encoder(&self.reorg, Arc::clone(&self.cop_ctx))
             .map_err(|error| ctx.on_error(operator_error(PipelineError::Sql(error))))
@@ -264,9 +264,9 @@ fn adjust_start_key(cp_op: Option<&Arc<dyn BackendCtx>>, start: &[u8], end: &[u8
         tidb_logutil::bg_logger().error(
             "invalid checkpoint key",
             &[
-                tidb_log::Field::new("last_process_key", tidb_log::Value::Str(tidb_goruntime::go_hex::encode_to_string(&cp_key))),
-                tidb_log::Field::new("start", tidb_log::Value::Str(tidb_goruntime::go_hex::encode_to_string(start))),
-                tidb_log::Field::new("end", tidb_log::Value::Str(tidb_goruntime::go_hex::encode_to_string(end))),
+                tidb_log::Field::string("last_process_key", tidb_goruntime::go_hex::encode_to_string(&cp_key)),
+                tidb_log::Field::string("start", tidb_goruntime::go_hex::encode_to_string(start)),
+                tidb_log::Field::string("end", tidb_goruntime::go_hex::encode_to_string(end)),
             ],
         );
         return (start.to_vec(), false);
@@ -460,7 +460,7 @@ impl Operator for TableScanOperator {
         let result = self.inner.close();
         tidb_logutil::bg_logger().info(
             "table scan operator total count",
-            &[tidb_log::Field::new("count", tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)))],
+            &[tidb_log::Field::int("count", self.total_count.load(Ordering::SeqCst))],
         );
         result
     }
@@ -541,7 +541,7 @@ impl TableScanWorker {
             chunk = Chunk::new_chunk_with_capacity(field_types, target_cap);
             tidb_logutil::bg_logger().info(
                 "adjust ddl job config success",
-                &[tidb_log::Field::new("current batch size", tidb_log::Value::I64(chunk.capacity() as i64))],
+                &[tidb_log::Field::int("current batch size", chunk.capacity() as i64)],
             );
         }
         chunk.reset();
@@ -575,8 +575,8 @@ impl TableScanWorker {
         tidb_logutil::bg_logger().info(
             "start a table scan task",
             &[
-                tidb_log::Field::new("id", tidb_log::Value::I64(task.id as i64)),
-                tidb_log::Field::new("task", tidb_log::Value::Str(task.to_string())),
+                tidb_log::Field::int("id", task.id as i64),
+                tidb_log::Field::string("task", task.to_string()),
             ],
         );
         let mut enable_streaming = self.reorg_meta.as_ref().is_some_and(|meta| meta.read().use_cloud_storage);
@@ -741,7 +741,7 @@ impl IndexIngestOperator {
                             Err(error) => {
                                 tidb_logutil::bg_logger().error(
                                     "create index ingest worker failed",
-                                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                                    &[tidb_log::Field::string("error", error.to_string())],
                                 );
                                 ctx.on_error(operator_error(PipelineError::Ingest(error)));
                                 return None;
@@ -808,7 +808,7 @@ impl Operator for IndexIngestOperator {
 struct IndexIngestWorker {
     scan: Arc<ScanContext>,
     writers: Vec<Box<dyn tidb_ddl_ingest::engine::IngestWriter>>,
-    encoder: Box<dyn IngestChunkEncoder>,
+    encoder: IngestChunkEncoder,
     collector: Arc<dyn Collector>,
 }
 
@@ -1064,7 +1064,7 @@ impl Operator for WriteExternalStoreOperator {
         let result = self.inner.close();
         tidb_logutil::bg_logger().info(
             "write external storage operator total count",
-            &[tidb_log::Field::new("count", tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)))],
+            &[tidb_log::Field::int("count", self.total_count.load(Ordering::SeqCst))],
         );
         result
     }
@@ -1343,7 +1343,7 @@ pub struct MergeContext<S: StoreClient> {
     /// The merge transactions' RPC deadline.
     pub timeout: Duration,
     /// The table codecs that merge a batch.
-    pub backfiller: Arc<dyn IndexBackfiller + Send>,
+    pub backfiller: Arc<IndexBackfiller>,
     /// Go `ptbl.Meta()` and `jobID`.
     pub reorg: Arc<AddIndexReorg>,
     /// Go `ptbl.GetPhysicalID()`.
@@ -1414,7 +1414,7 @@ impl Operator for MergeTempIndexOperator {
         let result = self.inner.close();
         tidb_logutil::bg_logger().info(
             "merge temp index operator total count",
-            &[tidb_log::Field::new("count", tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)))],
+            &[tidb_log::Field::int("count", self.total_count.load(Ordering::SeqCst))],
         );
         result
     }
@@ -1658,10 +1658,10 @@ pub fn new_add_index_ingest_pipeline(
     tidb_logutil::bg_logger().info(
         "build add index local storage operators",
         &[
-            tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id)),
-            tidb_log::Field::new("avgRowSize", tidb_log::Value::I64(avg_row_size as i64)),
-            tidb_log::Field::new("reader", tidb_log::Value::I64(reader_cnt as i64)),
-            tidb_log::Field::new("writer", tidb_log::Value::I64(writer_cnt as i64)),
+            tidb_log::Field::int("jobID", job_id),
+            tidb_log::Field::int("avgRowSize", avg_row_size as i64),
+            tidb_log::Field::int("reader", reader_cnt as i64),
+            tidb_log::Field::int("writer", writer_cnt as i64),
         ],
     );
     Ok(Arc::new(AsyncPipeline::new(vec![src_op, scan_op, ingest_op, sink_op])))
@@ -1733,12 +1733,12 @@ pub fn new_write_index_to_external_storage_pipeline(
     tidb_logutil::bg_logger().info(
         "build add index cloud storage operators",
         &[
-            tidb_log::Field::new("taskID", tidb_log::Value::I64(task_id)),
-            tidb_log::Field::new("memCap", tidb_log::Value::I64(mem_cap)),
-            tidb_log::Field::new("memSizePerIdx", tidb_log::Value::I64(mem_size_per_index as i64)),
-            tidb_log::Field::new("avgRowSize", tidb_log::Value::I64(avg_row_size as i64)),
-            tidb_log::Field::new("reader", tidb_log::Value::I64(reader_cnt as i64)),
-            tidb_log::Field::new("writer", tidb_log::Value::I64(writer_cnt as i64)),
+            tidb_log::Field::int("taskID", task_id),
+            tidb_log::Field::int("memCap", mem_cap),
+            tidb_log::Field::int("memSizePerIdx", mem_size_per_index as i64),
+            tidb_log::Field::int("avgRowSize", avg_row_size as i64),
+            tidb_log::Field::int("reader", reader_cnt as i64),
+            tidb_log::Field::int("writer", writer_cnt as i64),
         ],
     );
     Arc::new(AsyncPipeline::new(vec![src_op, scan_op, write_op, sink_op]))

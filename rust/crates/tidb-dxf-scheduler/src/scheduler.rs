@@ -87,7 +87,7 @@ use tidb_dxf_execute::SubtaskSummary;
 use tidb_dxf_storage::{SessionContext, SessionExecutor, StorageError, TaskHandle};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::interface::{Error, Extension, Param};
 use crate::nodes::filter_by_scope;
@@ -164,7 +164,7 @@ impl BaseScheduler {
     /// Go `NewBaseScheduler`.
     #[must_use]
     pub fn new(ctx: &Context, task: Task, param: Param) -> Self {
-        let mut fields = vec![Field::new("task-id", Value::I64(task.base.id)), tidb_log::Field::string("task-key", task.base.key.clone())];
+        let mut fields = vec![Field::int("task-id", task.base.id), tidb_log::Field::string("task-key", task.base.key.clone())];
         if tidb_intest::in_test() {
             fields.push(tidb_log::Field::string("server-id", param.server_id.clone()));
         }
@@ -172,7 +172,7 @@ impl BaseScheduler {
         let sample_logger = tidb_dxf_handle::new_sample_err_verbose_logger(&fields);
         logger.info(
             "create base scheduler",
-            &[tidb_log::Field::string("task-type", task.base.tp.to_string()), Field::new("allocated-slots", Value::Bool(param.allocated_slots))],
+            &[tidb_log::Field::string("task-type", task.base.tp.to_string()), Field::bool("allocated-slots", param.allocated_slots)],
         );
         Self {
             ctx: ctx.clone(),
@@ -223,7 +223,7 @@ impl BaseScheduler {
             &[
                 tidb_log::Field::string("state", task.base.state.to_string()),
                 tidb_log::Field::string("step", step_2_str(&task.base.tp, task.base.step)),
-                Field::new("requiredSlots", Value::I64(task.base.required_slots as i64)),
+                Field::int("requiredSlots", task.base.required_slots as i64),
                 tidb_log::Field::string("prepare-mode", task.base.extra_params.prepare_mode.to_string()),
             ],
         );
@@ -613,13 +613,13 @@ impl BaseScheduler {
                     // shouldn't happen normally.
                     self.logger.info(
                         "task required slots not changed, skip",
-                        &[Field::new("requiredSlots", Value::I64(task.base.required_slots as i64))],
+                        &[Field::int("requiredSlots", task.base.required_slots as i64)],
                     );
                     continue;
                 }
                 self.logger.info(
                     "modify task required slots",
-                    &[Field::new("from", Value::I64(task.base.required_slots as i64)), Field::new("to", Value::I64(m.to))],
+                    &[Field::int("from", task.base.required_slots as i64), Field::int("to", m.to)],
                 );
                 recreate_scheduler = true;
                 task.base.required_slots = m.to as isize;
@@ -630,7 +630,7 @@ impl BaseScheduler {
                 }
                 self.logger.info(
                     "modify task max-node-count",
-                    &[Field::new("from", Value::I64(task.base.max_node_count as i64)), Field::new("to", Value::I64(m.to))],
+                    &[Field::int("from", task.base.max_node_count as i64), Field::int("to", m.to)],
                 );
                 task.base.max_node_count = m.to as isize;
             } else {
@@ -663,8 +663,8 @@ impl BaseScheduler {
             &[
                 tidb_log::Field::string("current-step", step_2_str(&task.base.tp, task.base.step)),
                 tidb_log::Field::string("next-step", step_2_str(&task.base.tp, next_step)),
-                Field::new("required-slots", Value::I64(task.base.required_slots as i64)),
-                Field::new("runtime-slots", Value::I64(task.base.get_runtime_slots() as i64)),
+                Field::int("required-slots", task.base.required_slots as i64),
+                Field::int("runtime-slots", task.base.get_runtime_slots() as i64),
             ],
         );
 
@@ -688,7 +688,7 @@ impl BaseScheduler {
             node_cnt = node_cnt.min(task.base.max_node_count as usize);
         }
 
-        self.logger.info("eligible instances", &[Field::new("num", Value::I64(node_cnt as i64))]);
+        self.logger.info("eligible instances", &[Field::int("num", node_cnt as i64)]);
         if node_cnt == 0 {
             return Err(plain("no available TiDB node to dispatch subtasks"));
         }
@@ -724,8 +724,8 @@ impl BaseScheduler {
             &[
                 tidb_log::Field::string("state", task.base.state.to_string()),
                 tidb_log::Field::string("step", step_2_str(&task.base.tp, subtask_step)),
-                Field::new("requiredSlots", Value::I64(task.base.required_slots as i64)),
-                Field::new("subtasks", Value::I64(metas.len() as i64)),
+                Field::int("requiredSlots", task.base.required_slots as i64),
+                Field::int("subtasks", metas.len()),
             ],
         );
 
@@ -780,7 +780,7 @@ impl BaseScheduler {
             // case user set txn-total-size-limit explicitly, we insert in batch.
             self.logger.info(
                 "subtasks size exceed limit, will insert in batch",
-                &[Field::new("size", Value::U64(size)), Field::new("limit", Value::U64(limit))],
+                &[Field::uint("size", size), Field::uint("limit", limit)],
             );
         }
 
@@ -984,7 +984,7 @@ pub(crate) fn get_eligible_nodes(
     managed_nodes: Vec<String>,
 ) -> std::result::Result<Vec<String>, Error> {
     let server_nodes = ext.get_eligible_instances(ctx, task)?;
-    tidb_logutil::bg_logger().debug("eligible instances", &[Field::new("num", Value::I64(server_nodes.len() as i64))]);
+    tidb_logutil::bg_logger().debug("eligible instances", &[Field::int("num", server_nodes.len())]);
     if server_nodes.is_empty() {
         return Ok(managed_nodes);
     }

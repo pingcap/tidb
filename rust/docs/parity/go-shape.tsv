@@ -2,7 +2,6 @@
 long	tidb-ast::format_into	189
 long	tidb-ast::restore_into	177
 long	tidb-ast::restore_into_with_context	185
-long	tidb-domain-core::new	153
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::session_statement_context_over	272
 long	tidb-executor::write_slow_log	269
@@ -15,8 +14,8 @@ long	tidb-planner-core-operator-logicalop::ascend	155
 long	tidb-planner-core-operator-logicalop::descend	159
 long	tidb-planner-core-operator-logicalop::descend_with_schema	186
 long	tidb-planner-core-operator-logicalop::hash64	164
-long	tidb-session::create_session_with_opt	241
-long	tidb-session::open_storage_session_over	248
+long	tidb-session::create_session_with_opt	235
+long	tidb-session::open_storage_session_over	231
 long	tidb-variable::default	219
 twice	adaptivelimitsinglereadeligible	2
 twice	advancegcsafepoint	2
@@ -41,6 +40,7 @@ twice	handlecopresponse	2
 twice	handlenontransactionaldml	2
 twice	initdisttaskloop	2
 twice	intersectsortedranges	2
+twice	loadstatsfromjsonnoupdate	2
 twice	loadtableinfo	2
 twice	newossstorage	2
 twice	persiststatsbysnapshot	2

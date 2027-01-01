@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 use prometheus::Counter;
 use tidb_goruntime::chan::{Receiver, Sender, never};
 use tidb_goruntime::select;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::bg_logger;
 use tidb_metrics::timer::timer_scope_counter;
 
@@ -418,7 +418,7 @@ impl TimerGroupRuntime {
             Err(err) => {
                 bg_logger().warn(
                     "error occurs when fullRefreshTimers",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 return;
             }
@@ -501,10 +501,7 @@ impl TimerGroupRuntime {
         if !retry_timer_ids.is_empty() {
             bg_logger().warn(
                 "some hook workers are busy, retry triggering after a while",
-                &[Field::new(
-                    "busyWorkers",
-                    Value::Str(busy_workers.into_iter().collect::<Vec<_>>().join(",")),
-                )],
+                &[Field::string("busyWorkers", busy_workers.into_iter().collect::<Vec<_>>().join(","))],
             );
             let retry_at = now.add(retry_busy_worker_interval());
             let mut cache = self.cache();
@@ -592,7 +589,7 @@ impl TimerGroupRuntime {
             Err(err) => {
                 bg_logger().warn(
                     "error occurs when get timers",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 return false;
             }
@@ -620,10 +617,7 @@ impl TimerGroupRuntime {
         let watch_supported = self.shared.store.watch_supported();
         bg_logger().info(
             "create watch chan if possible for timer runtime",
-            &[Field::new(
-                "storeSupportWatch",
-                Value::Str(watch_supported.to_string()),
-            )],
+            &[Field::string("storeSupportWatch", watch_supported.to_string())],
         );
         if watch_supported {
             return Some(self.shared.store.watch(ctx));
@@ -807,10 +801,7 @@ impl TimerGroupRuntime {
                     Err(_) => {
                         bg_logger().warn(
                             "WatchTimerChan closed, retry watch after a while",
-                            &[Field::new(
-                                "storeSupportWatch",
-                                Value::Str(self.shared.store.watch_supported().to_string()),
-                            )],
+                            &[Field::string("storeSupportWatch", self.shared.store.watch_supported().to_string())],
                         );
                         watch_ch = None;
                         re_watch_at = Some(Instant::now() + nanos(re_watch_interval()));

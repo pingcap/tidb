@@ -24,9 +24,8 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_stats_handle::bootstrap::InitialStatsLoad;
-use tidb_stats_handle_syncload::stats_watch::{
-    AsyncStatsLoader, SharedStats, StatsReloadReadResult,
-};
+use tidb_stats_handle_cache::Cache;
+use tidb_stats_handle_syncload::stats_watch::AsyncStatsLoader;
 use tidb_pd_client::{EtcdClient, EtcdWatcher, PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY};
 use tidb_store_driver_txn::transaction::StoreClient;
 

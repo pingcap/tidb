@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tidb_goruntime::sync::{RwLock, RwLockReadGuard};
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_ristretto::{Cache, Callback, Config, Item};
 use tidb_stats::{CopyIntent, Table};
 use tidb_stats_handle_cache_metrics as metrics;
@@ -300,13 +300,19 @@ fn adjust_mem_cost(total_mem_cost: i64) -> Result<i64, String> {
 impl Lfu {
     /// Go `Get`.
     pub fn get(&self, table_id: i64) -> Option<Arc<Table>> {
+        self.get_by(table_id, Primary::get)
+    }
+
+    /// [`Self::get`] for the cache's own bookkeeping: it does not count as a
+    /// use of the table, which would keep the table from being evicted.
+    pub fn peek(&self, table_id: i64) -> Option<Arc<Table>> {
+        self.get_by(table_id, Primary::peek)
+    }
+
+    fn get_by(&self, table_id: i64, read: fn(&Primary, &i64) -> Option<Option<Arc<Table>>>) -> Option<Arc<Table>> {
         self.primary()
             .as_ref()
-            .and_then(|cache| {
-                cache
-                    .get(&table_id)
-                    .map(|value| value.expect("LFU eviction trigger is not a table"))
-            })
+            .and_then(|cache| read(cache, &table_id).map(|value| value.expect("LFU eviction trigger is not a table")))
             .or_else(|| self.state.tables.get(table_id))
     }
 
@@ -362,7 +368,7 @@ impl Lfu {
             Err(error) => {
                 tidb_logutil::bg_logger().warn(
                     "adjustMemCost failed",
-                    &[Field::new("error", Value::Str(error))],
+                    &[Field::string("error", error)],
                 );
                 return;
             }

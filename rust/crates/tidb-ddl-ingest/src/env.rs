@@ -3,7 +3,7 @@
 use tidb_goruntime::go_os::mkdir_all;
 use crate::Result;
 use std::path::{Path, PathBuf};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_logutil::zap_error;
 
 /// Go `GetIngestTempDataDir`.
@@ -60,10 +60,7 @@ pub const LIT_WARN_ENV_INIT_FAIL: &str = "initialize environment failed";
 fn log_clean_error(error: impl std::fmt::Display) {
     tidb_ddl_logutil::ddl_ingest_logger().error(
         LIT_ERR_CLEAN_SORT_PATH,
-        &[tidb_log::Field::new(
-            "error",
-            tidb_log::Value::Str(error.to_string()),
-        )],
+        &[tidb_log::Field::string("error", error.to_string())],
     );
 }
 
@@ -81,10 +78,7 @@ pub fn clean_up_temp_dir(
         Err(error) => {
             tidb_ddl_logutil::ddl_ingest_logger().warn(
                 LIT_ERR_CLEAN_SORT_PATH,
-                &[tidb_log::Field::new(
-                    "error",
-                    tidb_log::Value::Str(error.to_string()),
-                )],
+                &[tidb_log::Field::string("error", error.to_string())],
             );
             return;
         }
@@ -118,7 +112,7 @@ pub fn clean_up_temp_dir(
     for id in to_check_job_ids {
         tidb_ddl_logutil::ddl_ingest_logger().info(
             "remove stale temp index data",
-            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(id))],
+            &[tidb_log::Field::int("jobID", id)],
         );
         for check_dup in [false, true] {
             if let Err(error) =
@@ -193,7 +187,7 @@ pub fn init_global_lightning_env(path: &Path) -> bool {
             &[
                 Field::string("storage limitation", "only support TiKV storage"),
                 Field::string("current storage", cfg.store.0.to_string()),
-                Field::new("lightning is initialized", Value::Bool(LIT_INITIALIZED.load(Ordering::SeqCst))),
+                Field::bool("lightning is initialized", LIT_INITIALIZED.load(Ordering::SeqCst)),
             ],
         );
         return false;
@@ -226,10 +220,10 @@ pub fn init_global_lightning_env(path: &Path) -> bool {
     logger.info(
         "init global ingest backend environment finished",
         &[
-            Field::new("memory limitation", Value::U64(env.mem_root.max_memory_quota() as u64)),
+            Field::uint("memory limitation", env.mem_root.max_memory_quota() as u64),
             Field::string("disk usage info", env.disk_root.usage_info()),
-            Field::new("max open file number", Value::U64(env.rlimit)),
-            Field::new("lightning is initialized", Value::Bool(true)),
+            Field::uint("max open file number", env.rlimit),
+            Field::bool("lightning is initialized", true),
         ],
     );
     true
@@ -247,8 +241,8 @@ fn gen_rlimit() -> u64 {
             tidb_logutil::bg_logger().warn(
                 "[ddl-ingest] get system open file limit error",
                 &[
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                    tidb_log::Field::new("default", tidb_log::Value::Str("1024".to_owned())),
+                    tidb_log::Field::string("error", error.to_string()),
+                    tidb_log::Field::string("default", "1024"),
                 ],
             );
             1024

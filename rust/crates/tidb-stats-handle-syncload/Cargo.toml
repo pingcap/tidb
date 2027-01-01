@@ -9,10 +9,7 @@ description = "TiDB statistics sync load and cache refresh: Go pkg/statistics/ha
 
 [dependencies]
 tidb-kv = { path = "../tidb-kv" }
-tidb-hack = { path = "../tidb-hack" }
-tidb-filter = { path = "../tidb-filter" }
 tidb-util = { path = "../tidb-util" }
-arc-swap = "1.9.2"
 tidb-goruntime = { path = "../tidb-goruntime" }
 serde_json.workspace = true
 tidb-config = { path = "../tidb-config" }
@@ -27,15 +24,14 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-log = { path = "../tidb-log" }
+tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-model = { path = "../tidb-model" }
+tidb-terror = { path = "../tidb-terror" }
 tidb-stats = { path = "../tidb-stats" }
 tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-stats-handle-storage = { path = "../tidb-stats-handle-storage" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
-tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
-tidb-syssession = { path = "../tidb-syssession" }
-tidb-vardef = { path = "../tidb-vardef" }
 
 [lints]
 workspace = true
@@ -59,7 +55,7 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

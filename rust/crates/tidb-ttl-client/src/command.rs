@@ -352,7 +352,7 @@ impl CommandClient for EtcdCommandClient {
                         bg_logger().error(
                             "failed to parse ttl cmd payload",
                             &[
-                                Field::new("error", Value::Str(error)),
+                                Field::string("error", error),
                                 Field::new("key", Value::ByteString(event.key.clone())),
                                 Field::new("value", Value::ByteString(event.value.clone())),
                             ],

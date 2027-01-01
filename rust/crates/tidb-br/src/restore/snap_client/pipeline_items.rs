@@ -25,7 +25,7 @@ use tidb_goruntime::chan::{bounded, Receiver, Sender};
 use tidb_goruntime::select;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup::File;
 
 use super::client::SnapClient;
@@ -280,8 +280,8 @@ fn concurrent_handle_tables(
         tidb_log::error(
             "pipeline item execution is failed",
             &[
-                Field::new("task", Value::Str(f.task_label.clone())),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::string("task", f.task_label.clone()),
+                Field::string("error", err.to_string()),
             ],
         );
         return Err(err);
@@ -293,8 +293,8 @@ fn concurrent_handle_tables(
         tidb_log::error(
             "pipeline defer execution is failed",
             &[
-                Field::new("task", Value::Str(f.task_label.clone())),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::string("task", f.task_label.clone()),
+                Field::string("error", err.to_string()),
             ],
         );
         return Err(err);
@@ -370,7 +370,7 @@ fn save_meta_to_storage_with_retry(
             dom.save_meta_to_storage(updates).inspect_err(|err| {
                 tidb_log::error(
                     "failed to save meta to storage",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
             })
         },
@@ -403,7 +403,7 @@ fn update_stats_meta_for_table(
     let log_err = |e: &errors::Error| {
         tidb_log::error(
             "update stats meta failed",
-            &[Field::new("error", Value::Str(e.to_string()))],
+            &[Field::string("error", e.to_string())],
         )
     };
     let Some(part) = &old.info().partition else {
@@ -439,14 +439,11 @@ fn update_stats_meta_for_table(
                     tidb_log::error(
                         "failed to get the partition by name",
                         &[
-                            Field::new("db name", Value::Str(old.db.name.original().into())),
-                            Field::new("table name", Value::Str(new.name.original().into())),
-                            Field::new(
-                                "partition name",
-                                Value::Str(old_def.name.original().into()),
-                            ),
-                            Field::new("downstream table id", Value::I64(new.id)),
-                            Field::new("upstream partition id", Value::I64(old_def.id)),
+                            Field::string("db name", old.db.name.original()),
+                            Field::string("table name", new.name.original()),
+                            Field::string("partition name", old_def.name.original()),
+                            Field::int("downstream table id", new.id),
+                            Field::int("upstream partition id", old_def.id),
                         ],
                     );
                 })?;
@@ -574,14 +571,14 @@ impl SnapClient {
                 let new = tbl.table.as_ref().expect("a created table has its schema");
                 let fields = |start: Instant| {
                     [
-                        Field::new("table", Value::Str(old.info().name.to_string())),
-                        Field::new("db", Value::Str(old.db.name.to_string())),
-                        Field::new("cost", Value::Str(format!("{:?}", start.elapsed()))),
+                        Field::string("table", old.info().name.to_string()),
+                        Field::string("db", old.db.name.to_string()),
+                        Field::string("cost", format!("{:?}", start.elapsed())),
                     ]
                 };
                 let ids = [
-                    Field::new("old id", Value::I64(old.info().id)),
-                    Field::new("new id", Value::I64(new.id)),
+                    Field::int("old id", old.info().id),
+                    Field::int("new id", new.id),
                 ];
                 let mut stats_err = None;
                 if let Some(stats) = &old.stats {
@@ -594,7 +591,7 @@ impl SnapClient {
                     if let Err(e) = dom.load_stats_from_json_no_update(c, &target) {
                         tidb_log::error(
                             "analyze table failed",
-                            &[Field::new("error", Value::Str(e.to_string()))],
+                            &[Field::string("error", e.to_string())],
                         );
                         stats_err = Some(e);
                     }
@@ -614,7 +611,7 @@ impl SnapClient {
                     ) {
                         tidb_log::error(
                             "analyze table failed",
-                            &[Field::new("error", Value::Str(e.to_string()))],
+                            &[Field::string("error", e.to_string())],
                         );
                         stats_err = Some(e);
                     }
@@ -627,8 +624,8 @@ impl SnapClient {
                     tidb_log::info(
                         "start update metas",
                         &[
-                            Field::new("table", Value::Str(old.info().name.to_string())),
-                            Field::new("db", Value::Str(old.db.name.to_string())),
+                            Field::string("table", old.info().name.to_string()),
+                            Field::string("db", old.db.name.to_string()),
                         ],
                     );
                     update_stats_meta_for_table(c, &buffer, dom.as_ref(), tbl)?;
@@ -642,7 +639,7 @@ impl SnapClient {
                     .inspect_err(|e| {
                         tidb_log::error(
                             "update stats meta failed",
-                            &[Field::new("error", Value::Str(e.to_string()))],
+                            &[Field::string("error", e.to_string())],
                         );
                     })?;
                 tidb_log::info("all stats updated", &[]);
@@ -678,8 +675,8 @@ impl SnapClient {
                 let old = tbl.old_table.as_ref().expect("a created table has its backup table");
                 let fields = || {
                     [
-                        Field::new("table", Value::Str(old.info().name.to_string())),
-                        Field::new("db", Value::Str(old.db.name.to_string())),
+                        Field::string("table", old.info().name.to_string()),
+                        Field::string("db", old.db.name.to_string()),
                     ]
                 };
                 let new = tbl.table.as_ref().expect("a created table has its schema");
@@ -704,7 +701,7 @@ impl SnapClient {
                             Err(e) => {
                                 tidb_log::warn(
                                     "failed to get progress for tiflash replica, retry it",
-                                    &[Field::new("tableID", Value::I64(new.id)), Field::new("error", Value::Str(e.to_string()))],
+                                    &[Field::int("tableID", new.id), Field::string("error", e.to_string())],
                                 );
                                 if c.sleep(Duration::from_secs(1)) {
                                     return Err(ctx_error(c));
@@ -723,9 +720,9 @@ impl SnapClient {
                                     tidb_log::warn(
                                         "failed to get progress for tiflash partition replica, retry it",
                                         &[
-                                            Field::new("tableID", Value::I64(new.id)),
-                                            Field::new("partitionID", Value::I64(id)),
-                                            Field::new("error", Value::Str(e.to_string())),
+                                            Field::int("tableID", new.id),
+                                            Field::int("partitionID", id),
+                                            Field::string("error", e.to_string()),
                                         ],
                                     );
                                     if c.sleep(Duration::from_secs(1)) {

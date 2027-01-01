@@ -17,11 +17,13 @@
 //! sessions, under the cache's memory quota.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tidb_datatype::DatumRow as _;
 use tidb_goruntime::sync::RwLock;
+use tidb_model::table_info::TableInfo;
+use tidb_model::GoShared;
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_sqlexec::SqlExecError;
@@ -29,11 +31,10 @@ use tidb_stats::{
     decode_cmsketch_and_topn, ColAndIdxExistenceMap, Column, CopyIntent, HistColl, Index,
     StatsLoadedStatus, Table, TopN,
 };
-use tidb_stats_handle_cache::StatsCacheImpl;
+use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_stats_handle_cache::{Cache, StatsCache};
 use tidb_stats_handle_initstats::{get_concurrency, RangeWorker, Task, INIT_STATS_PERCENTAGE};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
-use tidb_stats_handle_syncload::real_tikv_stats::StatsTarget;
-use tidb_stats_handle_syncload::stats_watch::{StatsSnapshot, TableStatsState};
 use tidb_stats_handle_util::{exec_rows, StatsSessionContext, FLAG_WRAP_TXN};
 
 /// The two startup shapes selected by Go `Domain.initStats`.
@@ -50,39 +51,28 @@ const INIT_STATS_STEP: i64 = 2_000;
 /// Go `initStatsPercentageInterval`.
 const INIT_STATS_PERCENTAGE_INTERVAL: f64 = 100.0 / 3.0;
 
-/// The schema image Go's init-stats lookups read (`TableItemByIDForInitStats`,
-/// `TableInfoByIDForInitStats`): every physical ID with its table.
-type InfoSchema = HashMap<i64, StatsTarget>;
-
-/// Go `Handle.InitStats` / `Handle.InitStatsLite` on `pool`'s sessions: the
-/// statistics of `tables` (only `table_ids` when not empty), as the snapshot
-/// the node publishes -- a table with no `mysql.stats_meta` row is pseudo.
+/// Go `Handle.InitStats` / `Handle.InitStatsLite` on `pool`'s sessions: loads
+/// the statistics of the tables of `is` into `cache`, only those of
+/// `table_ids` when it is not empty.
 ///
 /// # Errors
 ///
-/// A statement that failed.
+/// A statement that failed; `cache` is as it was.
 pub fn init_stats(
     pool: Arc<dyn StatsSessionPool>,
-    tables: &[StatsTarget],
+    is: &Arc<SessionExtendedInfoSchema>,
+    cache: &Cache,
     table_ids: &[i64],
     mode: InitialStatsLoad,
-) -> Result<StatsSnapshot, String> {
-    let is: Arc<InfoSchema> = Arc::new(
-        tables
-            .iter()
-            .map(|target| (target.physical_id, target.clone()))
-            .collect(),
-    );
-    let cache = Arc::new(StatsCacheImpl::new()?);
+) -> Result<(), String> {
+    let loading = Arc::new(StatsCache::new()?);
     // Go `WithForceBlockGCSession`, `begin` ... `commit`.
     let mut result = Ok(());
     pool.call_with_sctx(
         &mut |sctx| {
             result = match mode {
-                InitialStatsLoad::Lite => init_stats_lite_with_session(sctx, &is, &cache, table_ids),
-                InitialStatsLoad::IndexFull => {
-                    init_stats_with_session(sctx, &pool, &is, &cache, table_ids)
-                }
+                InitialStatsLoad::Lite => init_stats_lite_with_session(sctx, is, &loading, table_ids),
+                InitialStatsLoad::IndexFull => init_stats_with_session(sctx, &pool, is, &loading, table_ids),
             };
             Ok(())
         },
@@ -90,18 +80,14 @@ pub fn init_stats(
     )
     .map_err(|error| error.message)?;
     result.map_err(|error| error.to_string())?;
-    let snapshot = tables
-        .iter()
-        .filter(|target| table_ids.is_empty() || table_ids.contains(&target.physical_id))
-        .map(|target| {
-            let state = cache
-                .get(target.physical_id)
-                .map_or(TableStatsState::Pseudo, TableStatsState::Loaded);
-            (target.physical_id, state)
-        })
-        .collect();
-    cache.close();
-    Ok(snapshot)
+    if table_ids.is_empty() {
+        cache.replace(loading);
+    } else {
+        // Only these tables: the rest of the cache stays.
+        cache.put_tables(loading.values());
+        loading.close();
+    }
+    Ok(())
 }
 
 fn select_table_ids(prefix: &str, table_ids: &[i64], suffix: &str) -> String {
@@ -117,15 +103,15 @@ fn select_table_ids(prefix: &str, table_ids: &[i64], suffix: &str) -> String {
 }
 
 /// Go `initStatsMeta4Chunk`.
-fn init_stats_meta_4_chunk(is: &InfoSchema, cache: &StatsCacheImpl, rows: &[Vec<Datum>]) -> i64 {
+fn init_stats_meta_4_chunk(is: &SessionExtendedInfoSchema, cache: &StatsCache, rows: &[Vec<Datum>]) -> i64 {
     let mut max_physical_id = 0;
     for row in rows {
         let physical_id = row.get_int64(1);
         // The table of this physical ID was dropped; its stats_meta row is
         // not yet garbage collected.
-        let Some(target) = is.get(&physical_id) else {
+        if is.statistics_schema(physical_id).is_none() {
             continue;
-        };
+        }
         max_physical_id = max_physical_id.max(physical_id);
         let snapshot = row.get_uint64(4);
         let last_analyze_version = snapshot;
@@ -139,7 +125,6 @@ fn init_stats_meta_4_chunk(is: &InfoSchema, cache: &StatsCacheImpl, rows: &[Vec<
             existence_map: Some(Arc::new(RwLock::new(ColAndIdxExistenceMap::new_without_size()))),
             last_analyze_version,
             last_stats_hist_version,
-            is_pk_handle: target.table.pk_is_handle,
             ..Table::default()
         };
         cache.put(physical_id, Arc::new(table));
@@ -159,8 +144,8 @@ fn gen_init_stats_meta_sql(table_ids: &[i64]) -> Cow<'static, str> {
 /// Go `initStatsMeta`.
 fn init_stats_meta(
     sctx: &dyn StatsSessionContext,
-    is: &InfoSchema,
-    cache: &StatsCacheImpl,
+    is: &SessionExtendedInfoSchema,
+    cache: &StatsCache,
     table_ids: &[i64],
 ) -> Result<i64, SqlExecError> {
     let (rows, _) = exec_rows(sctx, &gen_init_stats_meta_sql(table_ids), &[])?;
@@ -168,7 +153,7 @@ fn init_stats_meta(
 }
 
 /// Go `initStatsHistograms4ChunkLite`.
-fn init_stats_histograms_4_chunk_lite(cache: &StatsCacheImpl, rows: &[Vec<Datum>]) {
+fn init_stats_histograms_4_chunk_lite(cache: &StatsCache, rows: &[Vec<Datum>]) {
     let mut table: Option<Table> = None;
     for row in rows {
         let table_id = row.get_int64(0);
@@ -226,13 +211,13 @@ fn init_stats_histograms_4_chunk_lite(cache: &StatsCacheImpl, rows: &[Vec<Datum>
 
 /// Go `initStatsHistograms4Chunk`.
 fn init_stats_histograms_4_chunk(
-    is: &InfoSchema,
-    cache: &StatsCacheImpl,
+    is: &SessionExtendedInfoSchema,
+    cache: &StatsCache,
     rows: &[Vec<Datum>],
     is_cache_full: bool,
 ) {
     let mut table: Option<Table> = None;
-    let mut tbl_info: Option<&StatsTarget> = None;
+    let mut tbl_info: Option<GoShared<TableInfo>> = None;
     for row in rows {
         let (table_id, stats_ver) = (row.get_int64(0), row.get_int64(8));
         if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
@@ -248,11 +233,18 @@ fn init_stats_histograms_4_chunk(
             table = Some(cached.copy_as(CopyIntent::BothMapsWritable));
             // Table not found: likely dropped but stats metadata not yet
             // garbage collected. Skip loading stats for this table.
-            tbl_info = is.get(&table_id);
+            tbl_info = is.statistics_schema(table_id).map(|schema| schema.info.clone());
+            if tbl_info.is_none() {
+                tidb_stats_handle_logutil::stats_sample_logger().warn(
+                    "table info not found during stats initialization, skipping",
+                    &[tidb_log::Field::int("physicalID", table_id)],
+                );
+            }
         }
-        let (Some(table), Some(target)) = (table.as_mut(), tbl_info) else {
+        let (Some(table), Some(table_info)) = (table.as_mut(), &tbl_info) else {
             continue;
         };
+        let table_info = table_info.read();
         // All the objects in the table share the same stats version.
         if stats_ver != tidb_stats::stats_version::VERSION_0 {
             table.hist_coll.stats_version = stats_ver as i32;
@@ -261,10 +253,7 @@ fn init_stats_histograms_4_chunk(
             (row.get_int64(2), row.get_int64(3), row.get_int64(5), row.get_uint64(4), row.get_int64(7));
         let existence = Arc::clone(table.existence_map.as_ref().expect("init stats builds the existence map"));
         if row.get_int64(1) > 0 {
-            let Some(idx_info) = target
-                .table
-                .find_index_by_id(id)
-            else {
+            let Some(idx_info) = table_info.find_index_by_id(id) else {
                 continue;
             };
             let (mut cms, mut top_n) = (None, None);
@@ -308,8 +297,7 @@ fn init_stats_histograms_4_chunk(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert_index(id, stats_ver != tidb_stats::stats_version::VERSION_0);
         } else {
-            let Some(col_info) = target
-                .table
+            let Some(col_info) = table_info
                 .cols()
                 .iter_deref()
                 .find(|column| column.read().id == id)
@@ -331,7 +319,7 @@ fn init_stats_histograms_4_chunk(
                 histogram,
                 physical_id: table.hist_coll.physical_id,
                 info: Some(col_info.clone()),
-                is_handle: target.table.pk_is_handle
+                is_handle: table_info.pk_is_handle
                     && field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
                 stats_version: stats_ver,
                 ..Column::default()
@@ -393,7 +381,7 @@ fn gen_init_stats_histograms_sql(options: &GenHistSqlOptions<'_>) -> String {
 /// Go `initStatsHistogramsLite`.
 fn init_stats_histograms_lite(
     sctx: &dyn StatsSessionContext,
-    cache: &StatsCacheImpl,
+    cache: &StatsCache,
     table_ids: &[i64],
 ) -> Result<(), SqlExecError> {
     let sql = gen_init_stats_histograms_sql(&GenHistSqlOptions::TableIds(table_ids));
@@ -408,8 +396,8 @@ fn init_stats_histograms_lite(
 /// Go `initStatsHistogramsByPaging`: one task on its own pool session.
 fn init_stats_histograms_by_paging(
     pool: &dyn StatsSessionPool,
-    is: &InfoSchema,
-    cache: &StatsCacheImpl,
+    is: &SessionExtendedInfoSchema,
+    cache: &StatsCache,
     task: Task,
     total_memory: u64,
 ) -> Result<(), SqlExecError> {
@@ -509,7 +497,7 @@ fn run_range_worker(
 
 /// Go `initStatsTopN4Chunk`.
 fn init_stats_top_n_4_chunk(
-    cache: &StatsCacheImpl,
+    cache: &StatsCache,
     rows: &[Vec<Datum>],
     total_memory: u64,
     tables_with_buckets: &HashSet<i64>,
@@ -602,7 +590,7 @@ fn get_tables_with_buckets_in_range(
 /// Go `initStatsTopNByPaging`.
 fn init_stats_top_n_by_paging(
     pool: &dyn StatsSessionPool,
-    cache: &StatsCacheImpl,
+    cache: &StatsCache,
     task: Task,
     total_memory: u64,
 ) -> Result<(), SqlExecError> {
@@ -617,7 +605,7 @@ fn init_stats_top_n_by_paging(
 }
 
 /// Go `initStatsBuckets4Chunk`.
-fn init_stats_buckets_4_chunk(cache: &StatsCacheImpl, rows: &[Vec<Datum>]) {
+fn init_stats_buckets_4_chunk(cache: &StatsCache, rows: &[Vec<Datum>]) {
     let mut table: Option<Table> = None;
     for row in rows {
         let (table_id, hist_id) = (row.get_int64(0), row.get_int64(1));
@@ -663,7 +651,7 @@ fn gen_init_stats_buckets_sql_for_indexes(table_range: [i64; 2]) -> String {
 /// Go `initStatsBucketsByPaging`.
 fn init_stats_buckets_by_paging(
     pool: &dyn StatsSessionPool,
-    cache: &StatsCacheImpl,
+    cache: &StatsCache,
     task: Task,
 ) -> Result<(), SqlExecError> {
     with_session(pool, |sctx| {
@@ -678,8 +666,8 @@ fn init_stats_buckets_by_paging(
 /// Go `initStatsLiteWithSession`.
 fn init_stats_lite_with_session(
     sctx: &dyn StatsSessionContext,
-    is: &InfoSchema,
-    cache: &StatsCacheImpl,
+    is: &SessionExtendedInfoSchema,
+    cache: &StatsCache,
     table_ids: &[i64],
 ) -> Result<(), SqlExecError> {
     tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/beforeInitStatsLite");
@@ -699,8 +687,8 @@ fn init_stats_lite_with_session(
 fn init_stats_with_session(
     sctx: &dyn StatsSessionContext,
     pool: &Arc<dyn StatsSessionPool>,
-    is: &Arc<InfoSchema>,
-    cache: &Arc<StatsCacheImpl>,
+    is: &Arc<SessionExtendedInfoSchema>,
+    cache: &Arc<StatsCache>,
     table_ids: &[i64],
 ) -> Result<(), SqlExecError> {
     INIT_STATS_PERCENTAGE.store(0.0);
@@ -792,9 +780,9 @@ fn log_duration(message: &str, start: std::time::Instant) {
 }
 
 /// Go `isFullCache`.
-fn is_full_cache(cache: &StatsCacheImpl, total: u64) -> bool {
+fn is_full_cache(cache: &StatsCache, total: u64) -> bool {
     let mem_quota = tidb_vardef::STATS_CACHE_MEM_QUOTA.load(Ordering::SeqCst);
-    let consumed = cache.mem_consumed();
+    let consumed = cache.cost();
     consumed.max(0) as u64 >= total / 4 || (consumed >= mem_quota && mem_quota != 0)
 }
 

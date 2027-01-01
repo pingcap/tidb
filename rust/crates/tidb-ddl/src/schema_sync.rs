@@ -353,7 +353,7 @@ fn acks_due(
 /// steady stream of short transactions (for example TTL delete batches) would
 /// keep logging for as long as the DDL waits."
 fn log_blocking_transaction(catalog: &InfoCache, print_log: bool, job: &MdlJob, connection_id: u64, table_id: i64) {
-    use tidb_log::{Field, Value};
+    use tidb_log::Field;
     let logger = tidb_logutil::bg_logger();
     let transaction = catalog
         .coordinator()
@@ -365,12 +365,12 @@ fn log_blocking_transaction(catalog: &InfoCache, print_log: bool, job: &MdlJob, 
         .unwrap_or_default()
         .saturating_sub(began);
     let fields = [
-        Field::new("table ID", Value::I64(table_id)),
-        Field::new("jobID", Value::I64(job.job_id)),
-        Field::new("connection ID", Value::U64(connection_id)),
-        Field::new("internal", Value::Bool(transaction.internal)),
+        Field::int("table ID", table_id),
+        Field::int("jobID", job.job_id),
+        Field::uint("connection ID", connection_id),
+        Field::bool("internal", transaction.internal),
         Field::string("requestSource", &transaction.request_source),
-        Field::new("startTS", Value::U64(transaction.start_ts)),
+        Field::uint("startTS", transaction.start_ts),
         Field::duration("elapsed time", elapsed_time),
     ];
     if print_log && elapsed_time > Duration::from_secs(60) {
@@ -715,13 +715,11 @@ fn run_ack_loop(
                 Err(error) => tidb_logutil::bg_logger().info(
                     "update self version failed",
                     &[
-                        tidb_log::Field::new(
+                        tidb_log::Field::int(
                             "oldSchemaVersion",
-                            tidb_log::Value::I64(
-                                reported_loaded_version.map_or(0, |(_, version)| version),
-                            ),
+                            reported_loaded_version.map_or(0, |(_, version)| version),
                         ),
-                        tidb_log::Field::new("neededSchemaVersion", tidb_log::Value::I64(loaded)),
+                        tidb_log::Field::int("neededSchemaVersion", loaded),
                         crate::worker::zap_error(error),
                     ],
                 ),
@@ -793,8 +791,8 @@ fn run_ack_loop(
             for job in due {
                 // Go `MDLCheckLoop`'s lines around each self-version ack.
                 let ack_fields = [
-                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job.job_id)),
-                    tidb_log::Field::new("version", tidb_log::Value::I64(job.version)),
+                    tidb_log::Field::int("jobID", job.job_id),
+                    tidb_log::Field::int("version", job.version),
                 ];
                 tidb_logutil::bg_logger()
                     .info("mdl gets lock, update self version to owner", &ack_fields);

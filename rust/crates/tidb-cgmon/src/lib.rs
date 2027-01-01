@@ -33,7 +33,7 @@ use tidb_goruntime::proc::JoinHandle;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 #[cfg(any(target_os = "linux", test))]
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 #[cfg(target_os = "linux")]
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -56,7 +56,7 @@ fn refresh_cpu(get_period_and_quota: impl FnOnce() -> io::Result<(i64, i64)>) ->
         }
     }
     if quota != LAST_CPU.load(Ordering::Relaxed) {
-        tidb_logutil::bg_logger().info("set the maxprocs", &[Field::new("quota", Value::I64(quota as i64))]);
+        tidb_logutil::bg_logger().info("set the maxprocs", &[Field::int("quota", quota as i64)]);
         tidb_metrics::server::MAXPROCS.set(quota as f64);
         LAST_CPU.store(quota, Ordering::Relaxed);
     }
@@ -73,7 +73,7 @@ fn refresh_memory(get_cgroup_limit: impl FnOnce() -> io::Result<u64>) -> io::Res
         }
     }
     if memory_limit != LAST_MEMORY_LIMIT.load(Ordering::Relaxed) {
-        tidb_logutil::bg_logger().info("set the memory limit", &[Field::new("memLimit", Value::U64(memory_limit))]);
+        tidb_logutil::bg_logger().info("set the memory limit", &[Field::uint("memLimit", memory_limit)]);
         tidb_metrics::server::MEMORY_QUOTA_BYTES.set(memory_limit as f64);
         LAST_MEMORY_LIMIT.store(memory_limit, Ordering::Relaxed);
     }

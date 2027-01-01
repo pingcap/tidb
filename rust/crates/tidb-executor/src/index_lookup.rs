@@ -397,7 +397,7 @@ impl IndexLookUpExecutor {
         let table_plans = v.table_plans();
         let (scan, ts) = lookup_scans(&index_plans, &table_plans)?;
         let store = ctx.txn_store().ok_or_else(|| internal("the index lookup has no store"))?;
-        let client = crate::cop_client(store.as_ref())?;
+        let client = crate::cop_client(store.get_client())?;
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
             .ok_or_else(|| internal("the index lookup's table is absent from the catalog"))?;

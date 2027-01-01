@@ -21,7 +21,7 @@ use tidb_ast::CiString;
 use tidb_model::{GoShared, PartitionDefinition, PartitionInfo, TableInfo, TiFlashReplicaInfo};
 
 use super::*;
-use crate::restore::snap_client::client::tests::{client, db_info, table, NoKvClient};
+use crate::restore::snap_client::client::tests::{client, db_info, no_kv_client, table};
 use crate::test_util::cluster::MockCluster;
 
 fn created(id: i64, old: metautil::Table) -> Created {
@@ -48,7 +48,7 @@ fn pl_ctx<'a>(c: &'a MockCluster, dir: &std::path::Path) -> PipelineContext<'a> 
         checksum_concurrency: 4,
         stats_concurrency: 4,
         restore_ts: 0,
-        kv_client: Arc::new(NoKvClient),
+        kv_client: Arc::new(no_kv_client()),
         ext_storage: Arc::new(tidb_objstore::LocalStorage::new(dir.to_str().unwrap()).unwrap()),
         glue: c,
     }

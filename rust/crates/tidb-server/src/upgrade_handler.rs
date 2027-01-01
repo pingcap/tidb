@@ -194,9 +194,9 @@ pub fn cluster_upgrade_response(
     let logger = tidb_logutil::bg_logger();
     let fields = || {
         [
-            tidb_log::Field::new("category", tidb_log::Value::Str("upgrading".to_owned())),
-            tidb_log::Field::new("operation", tidb_log::Value::Str(op.to_owned())),
-            tidb_log::Field::new("hasDone", tidb_log::Value::Bool(has_done)),
+            tidb_log::Field::string("category", "upgrading"),
+            tidb_log::Field::string("operation", op),
+            tidb_log::Field::bool("hasDone", has_done),
         ]
     };
     let shown = match result {

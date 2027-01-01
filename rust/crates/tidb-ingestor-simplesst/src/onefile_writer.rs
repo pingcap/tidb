@@ -12,7 +12,7 @@ use tidb_objstore::storeapi::{Storage, WriterOption};
 
 use crate::file::{encode_to_buf, KeyValueStore, DUP_SUFFIX, LENGTH_BYTES, STAT_SUFFIX};
 use crate::writer::{
-    found_duplicate_keys, int_field, rand_partitioned_prefix, MultipleFilesStat,
+    found_duplicate_keys, rand_partitioned_prefix, MultipleFilesStat,
     OnWriterCloseFunc, RangePropertiesCollector, WriterSummary, MAX_UPLOAD_WORKERS_PER_THREAD,
     MIN_UPLOAD_PART_SIZE,
 };
@@ -218,12 +218,9 @@ impl OneFileWriter {
                     "one file writer progress",
                     &[
                         tidb_log::Field::string("writerID", &self.writer_id),
-                        int_field("partSize", self.part_size),
-                        tidb_log::Field::new("totalSize", tidb_log::Value::U64(self.total_size)),
-                        tidb_log::Field::new(
-                            "estimatePartNum",
-                            tidb_log::Value::U64(self.total_size / self.part_size as u64),
-                        ),
+                        tidb_log::Field::int("partSize", self.part_size),
+                        tidb_log::Field::uint("totalSize", self.total_size),
+                        tidb_log::Field::uint("estimatePartNum", self.total_size / self.part_size as u64),
                     ],
                 );
                 self.last_log_write_size = self.total_size;
@@ -364,9 +361,9 @@ impl OneFileWriter {
             "close one file writer",
             &[
                 tidb_log::Field::string("writerID", &self.writer_id),
-                tidb_log::Field::new("totalCnt", tidb_log::Value::U64(self.total_cnt)),
-                tidb_log::Field::new("totalSize", tidb_log::Value::U64(self.total_size)),
-                int_field("recordedDupCnt", self.recorded_dup_cnt as i64),
+                tidb_log::Field::uint("totalCnt", self.total_cnt),
+                tidb_log::Field::uint("totalSize", self.total_size),
+                tidb_log::Field::int("recordedDupCnt", self.recorded_dup_cnt as i64),
             ],
         );
         let (mut min_key, mut max_key) = (Vec::new(), Vec::new());

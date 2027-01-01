@@ -192,7 +192,7 @@ fn test_analyze_user_table_on_service_node() {
     tk.exec("create table st (a int primary key, b int, c int, e int, index idx_b(b))");
     tk.exec("insert into st values (1, 1, 1, 1), (2, 2, 2, 2)");
     tk.query("select * from st where c > 0");
-    user_dom.dump_col_stats_usage_to_kv().expect("the column usage");
+    user_dom.stats_handle().usage().dump_col_stats_usage_to_kv().expect("the column usage");
     tk.exec("create table skew (a int)");
     tk.exec(&format!(
         "insert into skew values {}(2),(2),(2),(3),(3),(3),(4),(4),(4),(5),(5),(5),(6),(6),(6)",
@@ -200,7 +200,7 @@ fn test_analyze_user_table_on_service_node() {
     ));
     tk.exec("create table singles (a int) partition by hash(a) partitions 6");
     tk.exec("insert into singles values (1),(2),(3),(4),(5),(6)");
-    user_dom.dump_stats_delta_to_kv(true, &[]).expect("the stats deltas");
+    user_dom.stats_handle().usage().dump_stats_delta_to_kv(true, &[]).expect("the stats deltas");
     let ndv_threshold = tk.query("select @@global.tidb_analyze_sampled_ndv_threshold").remove(0);
     tk.exec("set global tidb_analyze_default_num_buckets = 64");
     tk.exec("set global tidb_analyze_default_num_topn = 4");
@@ -266,7 +266,7 @@ fn test_analyze_user_table_on_service_node() {
     tk.exec("create table dc (a int primary key, b int, c int)");
     tk.exec("insert into dc values (1, 1, 1), (2, 2, 2)");
     tk.query("select * from dc where c > 0");
-    user_dom.dump_col_stats_usage_to_kv().expect("the column usage");
+    user_dom.stats_handle().usage().dump_col_stats_usage_to_kv().expect("the column usage");
     let (dc, dc_ref) = tk.table_ref(user_dom, "dc");
     let usage = format!("select count(*) from mysql.column_stats_usage where table_id = {dc} and column_id = 3");
     assert_eq!(tk.query(&usage), ["1"]);
@@ -320,7 +320,7 @@ fn test_analyze_user_table_on_service_node() {
     tk.exec("flush stats_delta test.sn");
     run(&sn_ref, TABLE, &["test", "sn"]).expect("a snapshot");
     // A delta that was not flushed before the statement would add its rows again.
-    user_dom.dump_stats_delta_to_kv(true, &[]).expect("the stats deltas");
+    user_dom.stats_handle().usage().dump_stats_delta_to_kv(true, &[]).expect("the stats deltas");
     let meta_of_sn = format!("select count, modify_count from mysql.stats_meta where table_id = {sn}");
     assert_eq!(tk.query(&meta_of_sn), ["3 0"]);
     {
@@ -330,7 +330,7 @@ fn test_analyze_user_table_on_service_node() {
         let _write = enable_call_for_test(BEFORE_SEND, move |_| {
             let Some(mut writer) = writer.lock().unwrap().take() else { return };
             rows(&mut writer, "insert into test.sn values (4, 4), (5, 5)");
-            let _ = wrote.send(dom.dump_stats_delta_to_kv(true, &[]));
+            let _ = wrote.send(dom.stats_handle().usage().dump_stats_delta_to_kv(true, &[]));
         });
         run(&sn_ref, TABLE, &["test", "sn"]).expect("a write during the statement");
         written.try_recv().expect("the write ran").expect("the write's delta");

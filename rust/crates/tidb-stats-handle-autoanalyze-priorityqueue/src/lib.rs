@@ -19,7 +19,7 @@
 use tidb_jemalloc as _;
 pub use tidb_variable::session_vars::PartitionPruneMode;
 
-use chrono::{DateTime, FixedOffset, Timelike, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use serde::{Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1016,7 +1016,7 @@ impl AnalysisPriorityQueue {
         stats_logger().info(
             "Fetched all tables",
             &[
-                Field::new("tableCount", tidb_log::Value::I64(table_count)),
+                Field::int("tableCount", table_count),
                 Field::duration("duration", start.elapsed()),
             ],
         );
@@ -1088,7 +1088,7 @@ impl AnalysisPriorityQueue {
         if new_max_version > last_fetch_timestamp {
             queue_sampler_logger().info(
                 "Updating last fetch timestamp",
-                &[Field::new("new_max_version", tidb_log::Value::U64(new_max_version))],
+                &[Field::uint("new_max_version", new_max_version)],
             );
             state.last_dml_update_fetch_timestamp = new_max_version;
         }
@@ -1126,7 +1126,7 @@ impl AnalysisPriorityQueue {
         let Some(table_info) = self.source.table_info_by_id(physical_id) else {
             stats_logger().warn(
                 "Table info not found for table id",
-                &[Field::new("tableID", tidb_log::Value::I64(physical_id))],
+                &[Field::int("tableID", physical_id)],
             );
             return None;
         };
@@ -1179,7 +1179,7 @@ impl AnalysisPriorityQueue {
                 stats_logger().warn(
                     "Table info not found during updating job",
                     &[
-                        Field::new("tableID", tidb_log::Value::I64(physical_id)),
+                        Field::int("tableID", physical_id),
                         Field::string("job", old_job.to_string()),
                     ],
                 );
@@ -1206,7 +1206,7 @@ impl AnalysisPriorityQueue {
         let start = Instant::now();
         // Taken out first, so that the tables can be added to the queue again.
         for table_id in std::mem::take(&mut state.must_retry_jobs) {
-            let field = Field::new("tableID", tidb_log::Value::I64(table_id));
+            let field = Field::int("tableID", table_id);
             let Some(table_info) = self.source.table_info_by_id(table_id) else {
                 stats_logger().warn("Table info not found during requeueing must retry jobs", &[field]);
                 continue;
@@ -1242,7 +1242,7 @@ impl AnalysisPriorityQueue {
                 stats_logger().warn(
                     "Table stats not found during refreshing last analysis duration",
                     &[
-                        Field::new("tableID", tidb_log::Value::I64(table_id)),
+                        Field::int("tableID", table_id),
                         Field::string("job", job.to_string()),
                     ],
                 );
@@ -1638,7 +1638,7 @@ impl AnalysisPriorityQueue {
             stats_sample_logger().warn(
                 "Table gets a negative weight",
                 &[
-                    Field::new("weight", tidb_log::Value::F64(weight)),
+                    Field::float64("weight", weight),
                     Field::string("job", job.to_string()),
                 ],
             );
@@ -1925,15 +1925,7 @@ impl AutoAnalysisTimeWindow {
         let (Some(start), Some(end)) = (self.start, self.end) else {
             return false;
         };
-        let minute = |time: DateTime<Utc>| time.hour() * 60 + time.minute();
-        let start = minute(start.with_timezone(&Utc));
-        let end = minute(end.with_timezone(&Utc));
-        let current = minute(current);
-        if end >= start {
-            current >= start && current <= end
-        } else {
-            current <= end || current >= start
-        }
+        tidb_timeutil::within_day_time_period(start.with_timezone(&Utc), end.with_timezone(&Utc), current)
     }
 }
 

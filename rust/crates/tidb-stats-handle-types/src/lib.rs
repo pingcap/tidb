@@ -35,3 +35,13 @@ pub struct MetaUpdate {
     /// Go `ModifyCount`.
     pub modify_count: i64,
 }
+
+/// Go `PartitionStatisticLoadTask`: the statistics to load into one table or
+/// partition.
+#[derive(Clone, Copy, Debug)]
+pub struct PartitionStatisticLoadTask<'a> {
+    /// Go `PhysicalID`.
+    pub physical_id: i64,
+    /// Go `JSONTable`; `None` is a dump's `null` entry.
+    pub json_table: Option<&'a tidb_stats_util::JsonTable>,
+}

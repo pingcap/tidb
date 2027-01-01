@@ -1363,26 +1363,17 @@ impl Session {
         if observation.crucial {
             let schema_version = self.cluster_schema_version_now();
             let mut fields = vec![
-                tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
-                tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
+                tidb_log::Field::uint("conn", self.connection_id()),
+                tidb_log::Field::int("schemaVersion", schema_version),
             ];
             if let Some(secure_text) = &observation.secure_text {
-                fields.push(tidb_log::Field::new(
-                    "secure text",
-                    tidb_log::Value::Str(secure_text.clone()),
-                ));
+                fields.push(tidb_log::Field::string("secure text", secure_text.clone()));
             } else {
-                fields.push(tidb_log::Field::new(
-                    "cur_db",
-                    tidb_log::Value::Str(self.vars.current_db.clone()),
-                ));
+                fields.push(tidb_log::Field::string("cur_db", self.vars.current_db.clone()));
                 // Go `logStmt`: `zap.String("sql", stmt.Text())`.
-                fields.push(tidb_log::Field::new(
-                    "sql",
-                    tidb_log::Value::Str(observation.source.text.to_string()),
-                ));
+                fields.push(tidb_log::Field::string("sql", observation.source.text.to_string()));
             }
-            fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(self.session_user_for_log())));
+            fields.push(tidb_log::Field::string("user", self.session_user_for_log()));
             tidb_logutil::bg_logger().info("CRUCIAL OPERATION", &fields);
             return;
         }
@@ -1408,39 +1399,31 @@ impl Session {
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
         let txn_mode = self.get_readable_txn_mode();
         let fields = [
-            tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
-            tidb_log::Field::new(
+            tidb_log::Field::uint("conn", self.connection_id()),
+            tidb_log::Field::string(
                 "session_alias",
-                tidb_log::Value::Str(
-                    self.vars
-                        .session_alias().to_owned(),
-                ),
+                self.vars
+                        .session_alias(),
             ),
-            tidb_log::Field::new(
+            tidb_log::Field::string(
                 "user",
-                tidb_log::Value::Str(self.vars.user.as_deref().map(|user| user.login_string()).unwrap_or_default()),
+                self.vars.user.as_deref().map(|user| user.login_string()).unwrap_or_default(),
             ),
-            tidb_log::Field::new("schemaVersion", tidb_log::Value::I64(schema_version)),
-            tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(start_ts)),
-            tidb_log::Field::new("forUpdateTS", tidb_log::Value::U64(for_update_ts)),
-            tidb_log::Field::new(
-                "isReadConsistency",
-                tidb_log::Value::Bool(self.is_read_committed()),
-            ),
-            tidb_log::Field::new("currentDB", tidb_log::Value::Str(self.vars.current_db.clone())),
-            tidb_log::Field::new(
-                "isPessimistic",
-                tidb_log::Value::Bool(self.txn_mode() == Some(SessionTxnMode::Pessimistic)),
-            ),
-            tidb_log::Field::new(
+            tidb_log::Field::int("schemaVersion", schema_version),
+            tidb_log::Field::uint("txnStartTS", start_ts),
+            tidb_log::Field::uint("forUpdateTS", for_update_ts),
+            tidb_log::Field::bool("isReadConsistency", self.is_read_committed()),
+            tidb_log::Field::string("currentDB", self.vars.current_db.clone()),
+            tidb_log::Field::bool("isPessimistic", self.txn_mode() == Some(SessionTxnMode::Pessimistic)),
+            tidb_log::Field::string(
                 "sessionTxnMode",
-                tidb_log::Value::Str(if txn_mode.is_empty() {
+                if txn_mode.is_empty() {
                     "OPTIMISTIC".to_owned()
                 } else {
                     txn_mode
-                }),
+                },
             ),
-            tidb_log::Field::new("sql", tidb_log::Value::Str(query)),
+            tidb_log::Field::string("sql", query),
         ];
         // Go adds the statement's original bytes, `strconv.Quote`d, when they
         // differ from its `Text()` (a literal spelled in hex, a decoded
@@ -1448,10 +1431,7 @@ impl Session {
         let mut fields = fields.to_vec();
         let origin = tidb_hack::raw_bytes::str_to_bytes(&observation.source.sql);
         if *origin != *observation.source.text.as_bytes() {
-            fields.push(tidb_log::Field::new(
-                "originText",
-                tidb_log::Value::Str(tidb_go_strconv::quote_bytes(&origin)),
-            ));
+            fields.push(tidb_log::Field::string("originText", tidb_go_strconv::quote_bytes(&origin)));
         }
         tidb_logutil::general_logger().info("GENERAL_LOG", &fields);
     }

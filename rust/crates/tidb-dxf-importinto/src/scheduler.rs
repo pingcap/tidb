@@ -465,8 +465,8 @@ impl ImportScheduler {
                 "alter table mode to normal failure",
                 &[
                     zap_error(&e),
-                    Field::new("dbID", Value::I64(meta.plan.db_id)),
-                    Field::new("tableID", Value::I64(table.id)),
+                    Field::int("dbID", meta.plan.db_id),
+                    Field::int("tableID", table.id),
                 ],
             );
         }
@@ -595,11 +595,11 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
         let logger = self.base.get_logger().with_fields(&[
             Field::string("curr-step", step_2_str(&task.base.tp, task.base.step)),
             Field::string("next-step", step_2_str(&task.base.tp, next_step)),
-            Field::new("node-count", Value::I64(node_cnt as i64)),
+            Field::int("node-count", node_cnt as i64),
             Field::string("db-name", &*meta.plan.db_name),
             Field::string("table-name", table.name.original()),
-            Field::new("db-id", Value::I64(meta.plan.db_id)),
-            Field::new("table-id", Value::I64(table.id)),
+            Field::int("db-id", meta.plan.db_id),
+            Field::int("table-id", table.id),
         ]);
         logger.info("on next subtasks batch", &[]);
         self.check_import_job_not_cancelled(ctx, &logger, &meta)?;
@@ -691,7 +691,7 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
             tidb_dxf_planner::LogicalPlan::to_physical_plan(&logical, &plan_ctx).map_err(crate::planner::unbox)?;
         let metas = physical.to_subtask_metas(&plan_ctx, next_step).map_err(crate::planner::unbox)?;
         update_task_summary(h, task, &mut meta, next_step, &logical)?;
-        logger.info("generate subtasks", &[Field::new("subtask-count", Value::I64(metas.len() as i64))]);
+        logger.info("generate subtasks", &[Field::int("subtask-count", metas.len())]);
         if next_step == IMPORT_STEP_MERGE_SORT && !metas.is_empty() {
             schedule_event(task.base.id, tidb_dxf_dxfmetric::EVENT_MERGE_SORT);
         }

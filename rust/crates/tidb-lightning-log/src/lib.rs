@@ -439,7 +439,7 @@ pub fn with(fields: &[Field]) -> Logger {
 
 /// Creates the short error field used by Lightning.
 pub fn short_error(error: Option<&dyn Error>) -> Option<Field> {
-    error.map(|error| Field::new("error", Value::Str(error.to_string())))
+    error.map(|error| Field::string("error", error.to_string()))
 }
 
 /// The native sentinel corresponding to Go `context.Canceled`.
@@ -674,10 +674,7 @@ impl Task {
             (failed_level, " failed", Vec::new())
         };
         let mut fields = fields;
-        fields.push(Field::new(
-            "takeTime",
-            Value::Duration(elapsed.as_nanos() as i64),
-        ));
+        fields.push(Field::duration("takeTime", elapsed));
         if let Some(field) = short_error(error.map(|error| error as &dyn Error)) {
             fields.push(field);
         }
@@ -700,10 +697,7 @@ impl Task {
         } else {
             (self.level, " completed", extra_fields.to_vec())
         };
-        fields.push(Field::new(
-            "takeTime",
-            Value::Duration(elapsed.as_nanos() as i64),
-        ));
+        fields.push(Field::duration("takeTime", elapsed));
         if let Some(error) = error {
             fields.push(Field::new(
                 "error",
@@ -739,7 +733,7 @@ mod tests {
 
     fn number_fields() -> Vec<Field> {
         vec![
-            Field::new("number", Value::I64(123456)),
+            Field::int("number", 123456),
             Field::new(
                 "array",
                 Value::Array(vec![Value::I64(7), Value::I64(8), Value::I64(9)]),
@@ -765,7 +759,7 @@ mod tests {
         let (logger, buffer) = make_test_logger();
         logger
             .filtered(vec!["/lightning/".to_owned()])
-            .with(&[Field::new("a", Value::Str("b".to_owned()))])
+            .with(&[Field::string("a", "b")])
             .warn("the message", &number_fields());
         assert_eq!(
             buffer.stripped(),
@@ -775,14 +769,11 @@ mod tests {
         let (logger, buffer) = make_test_logger();
         let logger = logger
             .filtered(vec!["github.com/pingcap/br/".to_owned()])
-            .with(&[Field::new("a", Value::Str("b".to_owned()))]);
+            .with(&[Field::string("a", "b")]);
         logger.warn("the message", &number_fields());
         logger.warn(
             "the message",
-            &[Field::new(
-                "stack",
-                Value::Str("github.com/pingcap/tidb/br/".to_owned()),
-            )],
+            &[Field::string("stack", "github.com/pingcap/tidb/br/")],
         );
         assert!(buffer.stripped().is_empty());
 

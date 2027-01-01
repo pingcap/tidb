@@ -189,6 +189,8 @@ pub struct TransportRequest {
     enabled_rate_limit_action: bool,
     /// Go `kv.ClientSendOption.AppendWarning`.
     append_warning: Option<AppendWarning>,
+    /// Go `kv.ClientSendOption.EventCb`.
+    event_callback: Option<tidb_trxevents::EventCallback>,
     execution_cancellation: Arc<CancelHandle>,
     request_cancellation: Option<Arc<CancelHandle>>,
     bound_at: Option<Instant>,
@@ -241,6 +243,7 @@ impl TransportRequest {
             session_mem_tracker: None,
             enabled_rate_limit_action: false,
             append_warning: None,
+            event_callback: None,
             execution_cancellation,
             request_cancellation: None,
             bound_at: None,
@@ -253,6 +256,27 @@ impl TransportRequest {
     #[must_use]
     pub fn with_append_warning(mut self, append_warning: AppendWarning) -> Self {
         self.append_warning = Some(append_warning);
+        self
+    }
+
+    /// Go `ClientSendOption{EventCb}`: called with each transaction event the
+    /// client meets, from any of its workers.
+    #[must_use]
+    pub fn with_event_callback(mut self, callback: tidb_trxevents::EventCallback) -> Self {
+        self.event_callback = Some(callback);
+        self
+    }
+
+    /// Go `option.EventCb`.
+    #[must_use]
+    pub fn event_callback(&self) -> Option<tidb_trxevents::EventCallback> {
+        self.event_callback.clone()
+    }
+
+    /// Go `kvReq.RequestSource = source` on a request built already.
+    #[must_use]
+    pub fn with_request_source(mut self, request_source: RequestSource) -> Self {
+        Arc::make_mut(&mut self.metadata).request_source = request_source;
         self
     }
 
@@ -406,37 +430,11 @@ impl TransportRequest {
 
     /// Attaches an opaque transport owner without mutating this snapshot.
     pub fn bind(&self, binding: TransportBinding) -> Result<Self, TransportRequestError> {
-        self.bind_metadata(binding, || Arc::clone(&self.metadata))
-    }
-
-    /// Binds a transport and atomically applies the source request-source
-    /// mutation required by `Analyze` before the send boundary observes it.
-    ///
-    /// The original built request stays reusable, just as `bind` preserves
-    /// immutable request ownership. A second binding remains an explicit
-    /// error instead of silently replacing a transport's request source.
-    pub fn bind_with_request_source(
-        &self,
-        binding: TransportBinding,
-        request_source: RequestSource,
-    ) -> Result<Self, TransportRequestError> {
-        self.bind_metadata(binding, || {
-            let mut metadata = self.metadata.as_ref().clone();
-            metadata.request_source = request_source;
-            Arc::new(metadata)
-        })
-    }
-
-    fn bind_metadata(
-        &self,
-        binding: TransportBinding,
-        metadata: impl FnOnce() -> Arc<KvRequestMetadata>,
-    ) -> Result<Self, TransportRequestError> {
         if self.binding.is_some() {
             return Err(TransportRequestError::AlreadyBound);
         }
         Ok(Self {
-            metadata: metadata(),
+            metadata: Arc::clone(&self.metadata),
             rpc_interceptor: self.rpc_interceptor.clone(),
             kv_context: self.kv_context.clone(),
             variables: self.variables.clone(),
@@ -444,6 +442,7 @@ impl TransportRequest {
             session_mem_tracker: self.session_mem_tracker.clone(),
             enabled_rate_limit_action: self.enabled_rate_limit_action,
             append_warning: self.append_warning.clone(),
+            event_callback: self.event_callback.clone(),
             execution_cancellation: Arc::clone(&self.execution_cancellation),
             request_cancellation: Some(self.execution_cancellation.request_child()),
             bound_at: Some(Instant::now()),

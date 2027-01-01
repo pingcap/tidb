@@ -178,7 +178,7 @@ pub fn attach_and_register_sql_info(
             if mock_high_cpu_load(normalized_sql, &sql_prefixes, 1) {
                 tidb_logutil::bg_logger().info(
                     "attach SQL info",
-                    &[tidb_log::Field::new("sql", tidb_log::Value::Str(normalized_sql.to_owned()))],
+                    &[tidb_log::Field::string("sql", normalized_sql)],
                 );
             }
         }

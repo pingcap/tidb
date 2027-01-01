@@ -745,13 +745,12 @@ mod tests {
         }
     }
 
-    /// Go `ProjectionExec` consumes each child chunk it fetches; the kill a
-    /// quota's cancel action raised panics out of that Consume (Go checks
-    /// the killer on a positive consumption) and unwinds Next, over a child
-    /// that never checks the killer.
+    /// Go `ProjectionExec` consumes each child chunk it fetches: the quota's
+    /// cancel action panics out of that Consume and unwinds Next, over a
+    /// child that never checks the killer.
     #[test]
     fn a_projection_stops_at_the_consumption_that_meets_the_kill() {
-        let memory = tidb_variable::mem_quota::StatementMemory::new(1, tidb_vardef::OomAction::Cancel, 9);
+        let memory = tidb_variable::mem_quota::StatementMemory::new(1 << 16, tidb_vardef::OomAction::Cancel, 9);
         let ctx = crate::StmtContext::for_query();
         let child = GrowingChild {
             meta: BaseExecutorV2::new(Schema::new(vec![Column::new(0, FieldType::new(FieldTypeCode::VarString))]), 0, 1, 1024),
@@ -764,7 +763,6 @@ mod tests {
             ctx.with_prepared_params(vec![Datum::Int(1)].into()),
         )
         .with_mem_tracker(memory.operator_tracker(2));
-        // Open's consumption crosses the quota: the cancel action raises the kill.
         executor.open().unwrap();
         let mut output = executor.new_chunk();
         let error = executor.next(&mut output).expect_err("the kill reaches Next");

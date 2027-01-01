@@ -136,8 +136,8 @@ impl MppCoordinatorManager {
             tidb_logutil::bg_logger().error(
                 "Delete MppCoordinator due to OutOfTime",
                 &[
-                    tidb_log::Field::new("QueryID", tidb_log::Value::U64(delete_id.mpp_query_id.local_query_id)),
-                    tidb_log::Field::new("QueryTs", tidb_log::Value::U64(delete_id.mpp_query_id.query_ts)),
+                    tidb_log::Field::uint("QueryID", delete_id.mpp_query_id.local_query_id),
+                    tidb_log::Field::uint("QueryTs", delete_id.mpp_query_id.query_ts),
                 ],
             );
         }
@@ -245,9 +245,9 @@ impl MppCoordinatorManager {
             tidb_logutil::bg_logger().warn(
                 &format!("Mpp coordinator handles ReportMPPTaskStatus met error: {err}"),
                 &[
-                    tidb_log::Field::new("QueryID", tidb_log::Value::U64(mpp_query_id.local_query_id)),
-                    tidb_log::Field::new("QueryTs", tidb_log::Value::U64(mpp_query_id.query_ts)),
-                    tidb_log::Field::new("TaskID", tidb_log::Value::I64(meta.task_id)),
+                    tidb_log::Field::uint("QueryID", mpp_query_id.local_query_id),
+                    tidb_log::Field::uint("QueryTs", mpp_query_id.query_ts),
+                    tidb_log::Field::int("TaskID", meta.task_id),
                 ],
             );
             resp.error = Some(MppError {

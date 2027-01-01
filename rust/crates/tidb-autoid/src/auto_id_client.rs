@@ -24,7 +24,7 @@ use tidb_goruntime::chan as mpsc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use crate::AutoIdCall;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_pd_client::{secure_endpoint, ClusterSecurity, EtcdClient};
 use tikv_client::proto::autoid::{self, auto_id_alloc_client::AutoIdAllocClient};
 use tonic::transport::Channel;
@@ -132,7 +132,7 @@ impl Discovery {
             tokio::time::sleep(delay).await;
         };
         let endpoint = secure_endpoint(&address, &self.security).map_err(|e| Error::Other(e.to_string()))?;
-        log_client("connect to leader", Field::new("addr", Value::Str(address)));
+        log_client("connect to leader", Field::string("addr", address));
         let channel = endpoint.connect_lazy();
         held.channel = Some(channel.clone());
         Ok((held.generation, AutoIdAllocClient::new(channel)))
@@ -148,7 +148,7 @@ impl Discovery {
         held.generation = held.generation.wrapping_add(1);
         held.channel = None;
         drop(held);
-        log_client("reset grpc connection", Field::new("reason", Value::Str(reason.to_owned())));
+        log_client("reset grpc connection", Field::string("reason", reason));
         tidb_metrics::meta::AUTOID_CLIENT_CONN_RESET.inc();
     }
 
@@ -219,7 +219,7 @@ impl Discovery {
 }
 
 fn log_client(message: &str, field: Field) {
-    tidb_logutil::bg_logger().info(message, &[Field::new("category", Value::Str("autoid client".to_owned())), field]);
+    tidb_logutil::bg_logger().info(message, &[Field::string("category", "autoid client"), field]);
 }
 
 /// Go's gRPC call under `ctx`: the reply, or `ctx.Err()` once the context

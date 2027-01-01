@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup::File;
 use tidb_proto::{import_sstpb, metapb};
 
@@ -155,15 +155,15 @@ pub fn sort_and_validate_file_ranges(
     tidb_log::info(
         "start to merge ranges",
         &[
-            Field::new("kv size threshold", Value::U64(split_size_bytes)),
-            Field::new("kv count threshold", Value::U64(split_key_count)),
+            Field::uint("kv size threshold", split_size_bytes),
+            Field::uint("kv count threshold", split_key_count),
         ],
     );
     let merged_fields = |size: u64, count: u64, ranges: usize| {
         [
-            Field::new("merged kv size", Value::U64(size)),
-            Field::new("merged kv count", Value::U64(count)),
-            Field::new("merged range count", Value::I64(ranges as i64)),
+            Field::uint("merged kv size", size),
+            Field::uint("merged kv count", count),
+            Field::int("merged range count", ranges as i64),
         ]
     };
     for table in &sorted_physical_tables {
@@ -179,29 +179,17 @@ pub fn sort_and_validate_file_ranges(
         tidb_log::info(
             "merge and validate file",
             &[
-                Field::new("new physical ID", Value::I64(table.new_physical_id)),
-                Field::new("old physical ID", Value::I64(table.old_physical_id)),
-                Field::new("Files(total)", Value::I64(stat.total_files as i64)),
-                Field::new("File(write)", Value::I64(stat.total_write_cf_file as i64)),
-                Field::new(
-                    "File(default)",
-                    Value::I64(stat.total_default_cf_file as i64),
-                ),
-                Field::new("Region(total)", Value::I64(stat.total_regions as i64)),
-                Field::new("Regoin(keys avg)", Value::I64(stat.region_keys_avg as i64)),
-                Field::new(
-                    "Region(bytes avg)",
-                    Value::I64(stat.region_bytes_avg as i64),
-                ),
-                Field::new("Merged(regions)", Value::I64(stat.merged_regions as i64)),
-                Field::new(
-                    "Merged(keys avg)",
-                    Value::I64(stat.merged_region_keys_avg as i64),
-                ),
-                Field::new(
-                    "Merged(bytes avg)",
-                    Value::I64(stat.merged_region_bytes_avg as i64),
-                ),
+                Field::int("new physical ID", table.new_physical_id),
+                Field::int("old physical ID", table.old_physical_id),
+                Field::int("Files(total)", stat.total_files as i64),
+                Field::int("File(write)", stat.total_write_cf_file as i64),
+                Field::int("File(default)", stat.total_default_cf_file as i64),
+                Field::int("Region(total)", stat.total_regions as i64),
+                Field::int("Regoin(keys avg)", stat.region_keys_avg as i64),
+                Field::int("Region(bytes avg)", stat.region_bytes_avg as i64),
+                Field::int("Merged(regions)", stat.merged_regions as i64),
+                Field::int("Merged(keys avg)", stat.merged_region_keys_avg as i64),
+                Field::int("Merged(bytes avg)", stat.merged_region_bytes_avg as i64),
             ],
         );
         let checkpoint_set = checkpoint_set_with_table_id.get(&table.new_physical_id);
@@ -273,11 +261,8 @@ pub fn sort_and_validate_file_ranges(
     tidb_log::info(
         "range and file prepared",
         &[
-            Field::new(
-                "default file count",
-                Value::I64(total_default_cf_file as i64),
-            ),
-            Field::new("write file count", Value::I64(total_write_cf_file as i64)),
+            Field::int("default file count", total_default_cf_file as i64),
+            Field::int("write file count", total_write_cf_file as i64),
         ],
     );
     Ok((sorted_split_keys, table_id_with_files_group))
@@ -328,7 +313,7 @@ impl SnapClient {
         if let Err(err) = placement_rule_manager.reset_placement_rules(ctx) {
             tidb_log::warn(
                 "failed to reset placement rules",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
         }
         res
@@ -352,8 +337,8 @@ impl SnapClient {
         tidb_log::info(
             "Restore Stage Duration",
             &[
-                Field::new("stage", Value::Str("merge ranges".into())),
-                Field::new("take", Value::Duration(elapsed.as_nanos() as i64)),
+                Field::string("stage", "merge ranges"),
+                Field::duration("take", elapsed),
             ],
         );
         let (protect_start, protect_end) =
@@ -363,8 +348,8 @@ impl SnapClient {
                 tidb_log::warn(
                     &format!("start key must be smaller than end key, so skip sending {op} partition range request"),
                     &[
-                        Field::new("start key", Value::Str(tidb_redact::key_owned(protect_start))),
-                        Field::new("end key", Value::Str(tidb_redact::key_owned(protect_end))),
+                        Field::string("start key", tidb_redact::key_owned(protect_start)),
+                        Field::string("end key", tidb_redact::key_owned(protect_end)),
                     ],
                 );
                 true
@@ -434,8 +419,8 @@ impl SnapClient {
         tidb_log::info(
             "Restore Stage Duration",
             &[
-                Field::new("stage", Value::Str("split regions".into())),
-                Field::new("take", Value::Duration(elapsed.as_nanos() as i64)),
+                Field::string("stage", "split regions"),
+                Field::duration("take", elapsed),
             ],
         );
         summary::collect_duration("split regions", elapsed);
@@ -494,7 +479,7 @@ impl SnapClient {
                 Err(err) if errors::grpc_code(err.as_ref()) == tonic::Code::Unimplemented => {
                     tidb_log::warn(
                         "tikv node doesn't support check and compact.",
-                        &[Field::new("store id", Value::U64(store_id))],
+                        &[Field::uint("store id", store_id)],
                     );
                     Ok(())
                 }
@@ -521,7 +506,7 @@ impl SnapClient {
                 Err(err) if errors::grpc_code(err.as_ref()) == tonic::Code::Unimplemented => {
                     tidb_log::warn(
                         "tikv node doesn't support remove force partition range.",
-                        &[Field::new("store id", Value::U64(store_id))],
+                        &[Field::uint("store id", store_id)],
                     );
                     Ok(())
                 }

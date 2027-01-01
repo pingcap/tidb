@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_stats_handle_autoanalyze_priorityqueue::{
     AnalysisPriorityQueue, AutoAnalysisTimeWindow, PartitionPruneMode, PriorityQueueSnapshot,
     QueueError, RunningAnalysisJob,
@@ -95,7 +95,7 @@ impl Worker {
         if new_concurrency == state.max_concurrency {
             return;
         }
-        let concurrency = |name, value: usize| Field::new(name, Value::I64(value as i64));
+        let concurrency = |name, value: usize| Field::int(name, value as i64);
         tidb_stats_handle_logutil::stats_logger().info(
             "Update concurrency",
             &[
@@ -110,7 +110,7 @@ impl Worker {
     /// one critical section; panics are recovered and always release the ID.
     pub fn submit_job<J: WorkerJob>(&self, job: J) -> bool {
         let table_id = job.table_id();
-        let job_field = Field::new("job", Value::Str(job.to_string()));
+        let job_field = Field::string("job", job.to_string());
         {
             let mut state = self.lock_state();
             if state.running_jobs.len() >= state.max_concurrency {
@@ -269,15 +269,15 @@ impl Refresher {
         self.worker.running_jobs()
     }
 
-    /// Go `ProcessDMLChangesForTest`'s production operation.
-    pub fn process_dml_changes(&self) {
+    /// Go `ProcessDMLChangesForTest`.
+    pub fn process_dml_changes_for_test(&self) {
         if self.jobs.is_initialized() {
             self.jobs.process_dml_changes();
         }
     }
 
-    /// Go `RequeueMustRetryJobsForTest`'s production operation.
-    pub fn requeue_must_retry_jobs(&self) {
+    /// Go `RequeueMustRetryJobsForTest`.
+    pub fn requeue_must_retry_jobs_for_test(&self) {
         self.jobs.requeue_must_retry_jobs();
     }
 

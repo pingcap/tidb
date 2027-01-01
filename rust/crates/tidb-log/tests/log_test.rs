@@ -17,7 +17,7 @@ use tidb_goruntime::sync::{Condvar, Mutex};
 
 use tidb_log::{
     debug, error, info, init_test_logger, l, lock_with_timeout, lock_with_timeout_action, replace_globals, s, warn, with,
-    Config, Field, LoggerOptions, MemorySink, Value, WriteSyncer, ZAP_ENCODING_NAME,
+    Config, Field, LoggerOptions, MemorySink, WriteSyncer, ZAP_ENCODING_NAME,
 };
 
 fn global_test_lock() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
@@ -55,8 +55,8 @@ fn test_export() {
     assert!(!sink.last_line().unwrap().contains("log_test.rs:"));
 
     let child = with(&[
-        Field::new("name", Value::Str("tester".into())),
-        Field::new("age", Value::I64(42)),
+        Field::string("name", "tester"),
+        Field::int("age", 42),
     ]);
     child.info("hello", &[]);
     child.debug("world", &[]);

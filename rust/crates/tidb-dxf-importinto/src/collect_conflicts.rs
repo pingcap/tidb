@@ -64,7 +64,7 @@ struct SubtaskState {
 impl CollectConflictsStepExecutor {
     /// Go `RunSubtask`.
     fn run(&self, ctx: &Context, subtask: &mut Subtask) -> Result<(), Error> {
-        let logger = self.logger.with_fields(&[Field::new("subtask-id", Value::I64(subtask.base.id))]);
+        let logger = self.logger.with_fields(&[Field::int("subtask-id", subtask.base.id)]);
         let task = tidb_lightning_log::begin_logutil_task(logger, "run subtask");
         let result = self.collect_conflicts(ctx, subtask);
         task.end(tidb_log::Level::Error, as_std(&result), &[]);
@@ -112,10 +112,10 @@ impl CollectConflictsStepExecutor {
         }
         let task = tidb_lightning_log::begin_logutil_task(
             self.logger.with_fields(&[
-                Field::new("kvGroup", Value::Str(kv_group.to_owned())),
-                Field::new("duplicates", Value::U64(ci.count)),
-                Field::new("file-count", Value::I64(ci.files.len() as i64)),
-                Field::new("concurrency", Value::I64(concurrency as i64)),
+                Field::string("kvGroup", kv_group),
+                Field::uint("duplicates", ci.count),
+                Field::int("file-count", ci.files.len()),
+                Field::int("concurrency", concurrency as i64),
             ]),
             "collect conflicts of kv group",
         );
@@ -171,11 +171,11 @@ impl CollectConflictsStepExecutor {
         self.logger.info(
             "collected conflict row info",
             &[
-                Field::new("count", Value::I64(r.row_count)),
-                Field::new("checksum", Value::Str(r.checksum.to_string())),
+                Field::int("count", r.row_count),
+                Field::string("checksum", r.checksum.to_string()),
                 Field::new("targetFiles", Value::Array(r.filenames.iter().cloned().map(Value::Str).collect())),
-                Field::new("fileSize", Value::Str(tidb_config_configtypes::bytes_size(r.total_file_size as f64))),
-                Field::new("rowKeySetLimitExceeded", Value::Bool(bound_exceeded)),
+                Field::string("fileSize", tidb_config_configtypes::bytes_size(r.total_file_size as f64)),
+                Field::bool("rowKeySetLimitExceeded", bound_exceeded),
             ],
         );
         meta.checksum = Some(Checksum::from_kv_checksum(&r.checksum));

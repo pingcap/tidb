@@ -156,7 +156,7 @@ impl ClusterTopology {
         if self.adaptive_enabled.swap(enabled, Ordering::AcqRel) != enabled {
             logger.info(
                 "tidb server adaptive closest replica read is changed",
-                &[tidb_log::Field::new("enable", tidb_log::Value::Bool(enabled))],
+                &[tidb_log::Field::bool("enable", enabled)],
             );
         }
         Ok(())

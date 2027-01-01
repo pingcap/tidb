@@ -101,10 +101,7 @@ fn run_emulator<S>(
 fn log_error(message: &str, error: &dyn std::fmt::Display) {
     tidb_ddl_logutil::ddl_logger().error(
         message,
-        &[tidb_log::Field::new(
-            "error",
-            tidb_log::Value::Str(error.to_string()),
-        )],
+        &[tidb_log::Field::string("error", error.to_string())],
     );
 }
 

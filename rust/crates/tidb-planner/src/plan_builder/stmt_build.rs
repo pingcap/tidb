@@ -104,7 +104,7 @@ pub trait SessionPlanContext {
     fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, PlanError>;
 
     /// Go `domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(
-    /// physicalIDs, version)`: whether the statistics of each of `table`'s
+    /// physicalIDs, version)`: whether the statistics of each of the
     /// physical tables are missing, pseudo or of `version`.
     ///
     /// # Errors
@@ -113,7 +113,6 @@ pub trait SessionPlanContext {
     fn analyze_version_matches(
         &self,
         physical_ids: &[i64],
-        table: &tidb_model::TableInfo,
         version: i64,
     ) -> Result<bool, PlanError>;
 }

@@ -39,19 +39,7 @@ pub(super) const MAX_EXCEEDS_BOUND_RETRIES: u32 = 3;
 
 /// Go `keyField`.
 pub(crate) fn key_field(name: &'static str, key: &[u8]) -> Field {
-    Field::new(name, Value::Str(tidb_redact::key(key).into_owned()))
-}
-
-pub(crate) fn uint(name: &'static str, value: u64) -> Field {
-    Field::new(name, Value::U64(value))
-}
-
-pub(crate) fn int(name: &'static str, value: usize) -> Field {
-    Field::new(name, Value::I64(i64::try_from(value).unwrap_or(i64::MAX)))
-}
-
-pub(crate) fn boolean(name: &'static str, value: bool) -> Field {
-    Field::new(name, Value::Bool(value))
+    Field::string(name, tidb_redact::key(key).into_owned())
 }
 
 /// Go `zap.Stack("stack")`.
@@ -61,7 +49,7 @@ pub(crate) fn stack() -> Field {
 
 /// Go `formatRanges`: every range of the task, for complete debugging.
 pub(crate) fn format_ranges(ranges: &KeyRanges) -> Field {
-    let mut object = vec![int("count", ranges.len())];
+    let mut object = vec![tidb_log::Field::int("count", ranges.len())];
     if !ranges.is_empty() {
         let need_redact = tidb_redact::need_redact();
         let bound = |name, key: &[u8]| {
@@ -107,12 +95,12 @@ pub(crate) fn range_issues_field(name: &'static str, issues: RangeIssueStats) ->
 /// Go `formatKeyLocation`.
 pub(crate) fn format_key_location(name: &'static str, location: &RegionWithLeader) -> Field {
     let mut object = vec![
-        uint("regionID", location.region.id),
+        tidb_log::Field::uint("regionID", location.region.id),
         key_field("startKey", &location.region.start_key),
         key_field("endKey", &location.region.end_key),
     ];
     if let Some(buckets) = &location.buckets {
-        object.push(int("bucketCount", buckets.keys.len()));
+        object.push(tidb_log::Field::int("bucketCount", buckets.keys.len()));
         object.push(Field::new(
             "bucketKeys",
             Value::Array(
@@ -168,7 +156,7 @@ pub(crate) fn region_error_text(error: &errorpb::Error) -> String {
 }
 
 /// Go `redact.LockInfo`.
-pub(super) fn lock_info_text(lock: &tidb_proto::KvrpcLockInfo) -> String {
+pub fn lock_info_text(lock: &tidb_proto::KvrpcLockInfo) -> String {
     fn mask(lock: &mut tidb_proto::KvrpcLockInfo) {
         lock.primary_lock = b"?".to_vec();
         lock.key = b"?".to_vec();
@@ -225,15 +213,15 @@ fn pd_region_fields(
     };
     let (version, conf_ver) = epoch_of(pd);
     fields.extend([
-        uint("pdRegionVer", version),
-        uint("pdRegionConfVer", conf_ver),
+        tidb_log::Field::uint("pdRegionVer", version),
+        tidb_log::Field::uint("pdRegionConfVer", conf_ver),
         key_field("pdRegionStartKey", &pd.region.start_key),
         key_field("pdRegionEndKey", &pd.region.end_key),
     ]);
     if let Some((start, end)) = cached {
         fields.extend([
-            boolean("pdEpochChanged", version != region.2 || conf_ver != region.1),
-            boolean("pdBoundaryChanged", pd.region.start_key != start || pd.region.end_key != end),
+            tidb_log::Field::bool("pdEpochChanged", version != region.2 || conf_ver != region.1),
+            tidb_log::Field::bool("pdBoundaryChanged", pd.region.start_key != start || pd.region.end_key != end),
         ]);
     }
 }
@@ -251,20 +239,20 @@ pub(super) fn build_exceeds_bound_diag_fields<S: NativeCopStore + ?Sized>(
 ) -> Vec<Field> {
     let region = region_of(task);
     let mut fields = vec![
-        uint("connID", metadata.connection_id),
+        tidb_log::Field::uint("connID", metadata.connection_id),
         Field::string("connAlias", metadata.connection_alias.clone()),
-        uint("txnStartTS", metadata.start_ts),
-        uint("regionID", region.0),
-        uint("regionVer", region.2),
-        uint("regionConfVer", region.1),
-        uint("bucketsVer", task.buckets_version),
-        uint("latestBucketsVer", latest_buckets_version),
+        tidb_log::Field::uint("txnStartTS", metadata.start_ts),
+        tidb_log::Field::uint("regionID", region.0),
+        tidb_log::Field::uint("regionVer", region.2),
+        tidb_log::Field::uint("regionConfVer", region.1),
+        tidb_log::Field::uint("bucketsVer", task.buckets_version),
+        tidb_log::Field::uint("latestBucketsVer", latest_buckets_version),
         Field::string("storeType", metadata.store_type.name()),
         Field::string("peerAddr", task.store_addr.as_str()),
-        boolean("skipBuckets", task.skip_buckets),
-        int("exceedsBoundRetry", task.exceeds_bound_retry as usize),
-        int("maxExceedsBoundRetries", MAX_EXCEEDS_BOUND_RETRIES as usize),
-        int("rangeCount", task.ranges.len()),
+        tidb_log::Field::bool("skipBuckets", task.skip_buckets),
+        tidb_log::Field::int("exceedsBoundRetry", task.exceeds_bound_retry as usize),
+        tidb_log::Field::int("maxExceedsBoundRetries", MAX_EXCEEDS_BOUND_RETRIES as usize),
+        tidb_log::Field::int("rangeCount", task.ranges.len()),
         range_issues_field("rangeIssues", range_issues_for_key_ranges(&task.ranges)),
         Field::string("error", other_error),
     ];
@@ -307,17 +295,17 @@ pub(super) fn build_exceeds_bound_diag_fields<S: NativeCopStore + ?Sized>(
         ) {
             diag_start = range.start_key.as_bytes().to_vec();
             fields.extend([
-                int("outOfBoundRangeIndex", index),
+                tidb_log::Field::int("outOfBoundRangeIndex", index),
                 Field::string("outOfBoundReason", reason.name()),
                 key_field("outOfBoundRangeStartKey", range.start_key.as_bytes()),
                 key_field("outOfBoundRangeEndKey", range.end_key.as_bytes()),
             ]);
         }
         if let Some(changed) = changed(start, end) {
-            fields.push(boolean("buildBoundaryChangedVsCached", changed));
+            fields.push(tidb_log::Field::bool("buildBoundaryChangedVsCached", changed));
         }
     } else {
-        fields.push(boolean("cachedRegionMetaMissing", true));
+        fields.push(tidb_log::Field::bool("cachedRegionMetaMissing", true));
     }
     if diag_start.is_empty() {
         if let Some(first) = task.ranges.get(0) {
@@ -328,7 +316,7 @@ pub(super) fn build_exceeds_bound_diag_fields<S: NativeCopStore + ?Sized>(
         fields.push(key_field("diagStartKey", &diag_start));
         fields.push(match store.try_locate_key(&diag_start) {
             Some(location) => format_key_location("cacheLocateByDiagStart", &location),
-            None => boolean("cacheLocateByDiagStartMissing", true),
+            None => tidb_log::Field::bool("cacheLocateByDiagStartMissing", true),
         });
     }
 
@@ -341,7 +329,7 @@ pub(super) fn build_exceeds_bound_diag_fields<S: NativeCopStore + ?Sized>(
     pd_region_fields(&mut fields, &pd, region, bounds);
     if let Ok(pd) = &pd {
         if let Some(changed) = changed(&pd.region.start_key, &pd.region.end_key) {
-            fields.push(boolean("buildBoundaryChangedVsPD", changed));
+            fields.push(tidb_log::Field::bool("buildBoundaryChangedVsPD", changed));
         }
     }
     fields.extend([format_ranges(&task.ranges), stack()]);
@@ -368,22 +356,22 @@ pub(super) fn log_out_of_bound_location<S: NativeCopStore + ?Sized>(
     let (version, conf_ver) = epoch_of(location);
     let region = (location.region.id, conf_ver, version);
     let mut fields = vec![
-        int("locationIndex", index),
-        int("locationCount", count),
-        int("locationRangeCount", ranges.len()),
+        tidb_log::Field::int("locationIndex", index),
+        tidb_log::Field::int("locationCount", count),
+        tidb_log::Field::int("locationRangeCount", ranges.len()),
         range_issues_field("locationRangeIssues", range_issues_for_key_ranges(ranges)),
-        int("outOfBoundRangeIndex", bad_index),
+        tidb_log::Field::int("outOfBoundRangeIndex", bad_index),
         Field::string("outOfBoundReason", reason.name()),
         key_field("outOfBoundRangeStartKey", bad.start_key.as_bytes()),
         key_field("outOfBoundRangeEndKey", bad.end_key.as_bytes()),
-        uint("regionID", region.0),
-        uint("regionVer", version),
-        uint("regionConfVer", conf_ver),
+        tidb_log::Field::uint("regionID", region.0),
+        tidb_log::Field::uint("regionVer", version),
+        tidb_log::Field::uint("regionConfVer", conf_ver),
         key_field("locationStart", start),
         key_field("locationEnd", end),
         match store.try_locate_key(bad.start_key.as_bytes()) {
             Some(cached) => format_key_location("cacheLocateByBadRangeStart", &cached),
-            None => boolean("cacheLocateByBadRangeStartMissing", true),
+            None => tidb_log::Field::bool("cacheLocateByBadRangeStartMissing", true),
         },
     ];
     let pd = store.locate_region_by_id_from_pd(region.0, kv_context);

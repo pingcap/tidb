@@ -161,10 +161,6 @@ fn warn(message: &str, fields: &[tidb_log::Field]) {
     tidb_ddl_logutil::ddl_logger().warn(message, fields);
 }
 
-fn field(name: &str, value: tidb_log::Value) -> tidb_log::Field {
-    tidb_log::Field::new(name, value)
-}
-
 fn count_failed() {
     tidb_metrics::ddl::DDL_COUNTER
         .with_label_values(&[STORAGE_CLASS_INTERVAL_RECALC_FAILED_METRIC])
@@ -215,7 +211,7 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
                     Err(error) => {
                         warn(
                             "storage class interval recalculation cannot check a pending job",
-                            &[field("jobID", tidb_log::Value::I64(job.job_id)), field("error", tidb_log::Value::Str(error))],
+                            &[tidb_log::Field::int("jobID", job.job_id), tidb_log::Field::string("error", error)],
                         );
                         false
                     }
@@ -310,9 +306,9 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
                         warn(
                             "storage class interval recalculation failed",
                             &[
-                                field("tableID", tidb_log::Value::I64(tbl_info.id)),
-                                field("table", tidb_log::Value::Str(tbl_info.name.original().to_owned())),
-                                field("error", tidb_log::Value::Str(error)),
+                                tidb_log::Field::int("tableID", tbl_info.id),
+                                tidb_log::Field::string("table", tbl_info.name.original()),
+                                tidb_log::Field::string("error", error),
                             ],
                         );
                         count_failed();
@@ -323,10 +319,10 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         tidb_ddl_logutil::ddl_logger().info(
             "storage class interval recalculation round finished",
             &[
-                field("now", tidb_log::Value::Str(now.to_rfc3339())),
-                field("tables", tidb_log::Value::I64(tables)),
-                field("submitted", tidb_log::Value::I64(submitted)),
-                field("failed", tidb_log::Value::I64(failed)),
+                tidb_log::Field::string("now", now.to_rfc3339()),
+                tidb_log::Field::int("tables", tables),
+                tidb_log::Field::int("submitted", submitted),
+                tidb_log::Field::int("failed", failed),
             ],
         );
     }
@@ -407,13 +403,13 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         tidb_ddl_logutil::ddl_logger().info(
             "storage class interval recalculation submitted",
             &[
-                field("jobID", tidb_log::Value::I64(job_id)),
-                field("tableID", tidb_log::Value::I64(tbl_info.id)),
-                field(
+                tidb_log::Field::int("jobID", job_id),
+                tidb_log::Field::int("tableID", tbl_info.id),
+                tidb_log::Field::string(
                     "table",
-                    tidb_log::Value::Str(format!("{}.{}", db_info.name.original(), tbl_info.name.original())),
+                    format!("{}.{}", db_info.name.original(), tbl_info.name.original()),
                 ),
-                field("toIA", tidb_log::Value::I64(i64::try_from(to_ia).unwrap_or(i64::MAX))),
+                tidb_log::Field::int("toIA", to_ia),
             ],
         );
         Ok(())

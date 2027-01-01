@@ -17,18 +17,46 @@
 use std::sync::Arc;
 
 use tidb_domain_core::domain::Domain;
-use tidb_domain_core::sys_session::{
-    with_analyze_stats_handle, with_snapshot_info_schema, AnalyzeHandleWithoutCache, DomainSysSession,
-};
+use tidb_domain_core::sys_session::{with_analyze_stats_handle, DomainSysSession, OwnedStatsPool};
 use tidb_dxf_storage::SessionContext;
 use tidb_gocontext::Context;
 use tidb_infoschema::cluster_catalog::TableWithDB;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sqlexec::SqlExecError;
+use tidb_stats::analyze_jobs::{AnalyzeJob, JobType};
+use tidb_stats_handle_analyze::new_handle_without_cache;
+use tidb_stats_handle_types::analyze_jobs::AnalyzeJobRecorder;
+use tidb_stats_handle_util::with_snapshot_info_schema;
 use tidb_syssession::{AdvancedSessionPool, SysSessionError};
 
 use crate::proto::TaskMeta;
 use crate::task_executor::{run_analyze, Sessions};
+
+/// Go `dispatcherJobRecorder`: stores the dispatcher's process ID in the
+/// analyze jobs, not the local one, because KILL can reach the dispatcher but
+/// not this next-gen DXF service node.
+struct DispatcherJobRecorder {
+    inner: Arc<dyn AnalyzeJobRecorder>,
+    proc_id: u64,
+}
+
+impl AnalyzeJobRecorder for DispatcherJobRecorder {
+    fn insert_analyze_job(&self, job: &mut AnalyzeJob, instance: &str, _proc_id: u64) -> Result<(), String> {
+        self.inner.insert_analyze_job(job, instance, self.proc_id)
+    }
+
+    fn start_analyze_job(&self, job: &AnalyzeJob) {
+        self.inner.start_analyze_job(job);
+    }
+
+    fn update_analyze_job_progress(&self, job: &AnalyzeJob, row_count: i64) {
+        self.inner.update_analyze_job_progress(job, row_count);
+    }
+
+    fn finish_analyze_job(&self, job: &AnalyzeJob, fail_reason: Option<&str>, analyze_type: JobType) {
+        self.inner.finish_analyze_job(job, fail_reason, analyze_type);
+    }
+}
 
 /// Go `runCrossKeyspace`.
 ///
@@ -53,11 +81,14 @@ pub fn run_cross_keyspace(
         },
     ));
     let _close = ClosePool(&pool);
-    let stats_handle = AnalyzeHandleWithoutCache {
-        pool: Arc::clone(&pool),
-        stats_lease: local_dom.stats_lease(),
-        process_id: meta.process_id,
-    };
+    let local_handle = local_dom.stats_handle().analyze_handle();
+    let mut stats_handle = new_handle_without_cache(
+        Arc::new(OwnedStatsPool(Arc::clone(&pool))),
+        Arc::clone(&local_handle.lease),
+    );
+    stats_handle.analyze_job_recorder =
+        Arc::new(DispatcherJobRecorder { inner: stats_handle.analyze_job_recorder, proc_id: meta.process_id });
+    let stats_handle = Arc::new(stats_handle);
 
     let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
     tidb_stats_handle_util::call_with_sctx(

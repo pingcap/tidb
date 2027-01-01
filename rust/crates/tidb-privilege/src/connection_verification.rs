@@ -118,8 +118,8 @@ impl UserPrivileges<'_> {
                 tidb_log::warn(
                     "verify session token failed",
                     &[
-                        tidb_log::Field::new("username", tidb_log::Value::Str(username.to_owned())),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
+                        tidb_log::Field::string("username", username),
+                        tidb_log::Field::string("error", error),
                     ],
                 );
                 return (info, Err(VerificationError::AccessDenied));
@@ -134,7 +134,7 @@ impl UserPrivileges<'_> {
                 Ok(claims) => claims,
                 Err(error) => {
                     tidb_logutil::bg_logger()
-                        .warn("verify JWT failed", &[tidb_log::Field::new("error", tidb_log::Value::Str(error))]);
+                        .warn("verify JWT failed", &[tidb_log::Field::string("error", error)]);
                     return (info, Err(VerificationError::AccessDenied));
                 }
             };
@@ -150,7 +150,7 @@ impl UserPrivileges<'_> {
                 crate::tidb_auth_token::DEFAULT_TOKEN_LIFE,
             ) {
                 tidb_logutil::bg_logger()
-                    .warn("check claims failed", &[tidb_log::Field::new("error", tidb_log::Value::Str(error))]);
+                    .warn("check claims failed", &[tidb_log::Field::string("error", error)]);
                 return (info, Err(VerificationError::AccessDenied));
             }
         } else if plugin == AuthLDAPSASL {
@@ -166,8 +166,8 @@ impl UserPrivileges<'_> {
                 tidb_logutil::bg_logger().warn(
                     "verify through LDAP SASL failed",
                     &[
-                        tidb_log::Field::new("username", tidb_log::Value::Str(username.to_owned())),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
+                        tidb_log::Field::string("username", username),
+                        tidb_log::Field::string("error", error),
                     ],
                 );
                 return (info, Err(VerificationError::AccessDenied));
@@ -179,8 +179,8 @@ impl UserPrivileges<'_> {
                 tidb_logutil::bg_logger().warn(
                     "verify through LDAP Simple failed",
                     &[
-                        tidb_log::Field::new("username", tidb_log::Value::Str(username.to_owned())),
-                        tidb_log::Field::new("error", tidb_log::Value::Str(error)),
+                        tidb_log::Field::string("username", username),
+                        tidb_log::Field::string("error", error),
                     ],
                 );
                 return (info, Err(VerificationError::AccessDenied));
@@ -221,8 +221,8 @@ impl UserPrivileges<'_> {
                 tidb_log::warn(
                     "unknown authentication plugin",
                     &[
-                        tidb_log::Field::new("authUser", tidb_log::Value::Str(user.to_owned())),
-                        tidb_log::Field::new("plugin", tidb_log::Value::Str(plugin.clone())),
+                        tidb_log::Field::string("authUser", user),
+                        tidb_log::Field::string("plugin", plugin.clone()),
                     ],
                 );
                 return (info, Err(VerificationError::AccessDenied));

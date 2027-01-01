@@ -572,8 +572,8 @@ impl DistSqlStats {
             tidb_log::warn(
                 message,
                 &[
-                    tidb_log::Field::new("expected", tidb_log::Value::I64(plan_ids.len() as i64)),
-                    tidb_log::Field::new("received", tidb_log::Value::I64(summaries.len() as i64)),
+                    tidb_log::Field::int("expected", plan_ids.len()),
+                    tidb_log::Field::int("received", summaries.len()),
                 ],
             );
         };
@@ -737,7 +737,7 @@ pub fn record_execution_summaries_for_tiflash_tasks(
 #[cfg(test)]
 mod update_cop_runtime_stats_tests {
     use super::*;
-    use crate::{select_with_runtime_stats, SelectInput, SelectResultMetadata};
+    use crate::{SelectInput, SelectResultMetadata};
     use tidb_execdetails::runtime_stats::RuntimeStatsColl;
     use tidb_kv::StoreType;
 
@@ -764,15 +764,16 @@ mod update_cop_runtime_stats_tests {
         }
     }
 
+    fn plan_metadata(store_type: StoreType, cop_plan_ids: Vec<isize>, root: isize) -> SelectResultMetadata {
+        SelectResultMetadata {
+            cop_plan_ids: cop_plan_ids.into(),
+            root_plan_id: Some(root),
+            ..crate::select_result_metadata(SelectInput { store_type, ..SelectInput::default() })
+        }
+    }
+
     fn metadata(cop_plan_ids: Vec<isize>, root: isize) -> SelectResultMetadata {
-        select_with_runtime_stats(
-            SelectInput {
-                store_type: StoreType::TiKv,
-                ..SelectInput::default()
-            },
-            cop_plan_ids,
-            root,
-        )
+        plan_metadata(StoreType::TiKv, cop_plan_ids, root)
     }
 
     fn summary(rows: u64, iterations: u64) -> ExecutorExecutionSummary {
@@ -839,11 +840,7 @@ mod update_cop_runtime_stats_tests {
             ..DistSqlStats::new(coll)
         };
         let mut reader = Reader::of(&ctx);
-        let metadata = select_with_runtime_stats(
-            SelectInput { store_type: StoreType::TiFlash, ..SelectInput::default() },
-            vec![5],
-            7,
-        );
+        let metadata = plan_metadata(StoreType::TiFlash, vec![5], 7);
         let from_tiflash = |inter_zone| ExecutorExecutionSummary {
             executor_id: Some("ExchangeSender_5".into()),
             tiflash_network_summary: Some(tidb_proto::tipb::TiFlashNetWorkSummary {
@@ -997,11 +994,7 @@ mod update_cop_runtime_stats_tests {
     /// decode is the statement's error.
     #[test]
     fn tiflash_ru_is_merged_into_the_statement() {
-        let plan = select_with_runtime_stats(
-            SelectInput { store_type: StoreType::TiFlash, ..SelectInput::default() },
-            vec![5],
-            7,
-        );
+        let plan = plan_metadata(StoreType::TiFlash, vec![5], 7);
         let with_ru = |ru_consumption: Vec<u8>| ExecutorExecutionSummary {
             ru_consumption: Some(ru_consumption.into()),
             ..summary(1, 1)

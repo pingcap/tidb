@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/rate_limiter_param.go`.
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use tidb_meta::transaction::{MetaTransaction, Mutator};
 
@@ -107,13 +107,13 @@ pub fn initialize_rate_limiter_param<T: MetaTransaction>(
                 param.set(m, default)?;
                 tidb_log::info(
                     "meta kv not found in meta store, initialized to default and persisted",
-                    &[key, Field::new("value", Value::F64(default))],
+                    &[key, Field::float64("value", default)],
                 );
                 default
             }
             Some(0.0) => default,
             Some(v) => {
-                tidb_log::info("loaded value from meta store", &[key, Field::new("value", Value::F64(v))]);
+                tidb_log::info("loaded value from meta store", &[key, Field::float64("value", v)]);
                 v
             }
         };

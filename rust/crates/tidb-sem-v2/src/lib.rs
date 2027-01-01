@@ -82,7 +82,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
 
-use tidb_log::Value;
 
 use tidb_logutil as logutil;
 use tidb_hack::go_to_lower;
@@ -280,7 +279,7 @@ fn build_sem_sql_validate_function(sql_restriction: &SQLRestriction) -> SqlValid
                 // should never happen
                 logutil::bg_logger().warn(
                     "unknown SQL rule",
-                    &[tidb_log::Field::new("rule", Value::Str(rule_name.clone()))],
+                    &[tidb_log::Field::string("rule", rule_name.clone())],
                 );
                 tidb_intest::assert_with_message(false, format!("unknown SQL rule: {rule_name}"));
             }

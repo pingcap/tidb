@@ -119,7 +119,7 @@ impl tidb_dxf_taskexecutor::Extension for ImportExecutor {
         let meta = TaskMeta::from_json(&task.meta)?;
         let task_id = task.base.id;
         let logger = tidb_logutil::err_verbose_logger().with_fields(&[
-            Field::new("task-id", Value::I64(task_id)),
+            Field::int("task-id", task_id),
             Field::string("task-key", &*task.base.key),
             Field::string("step", step_2_str(&task.base.tp, task.base.step)),
         ]);
@@ -269,7 +269,7 @@ impl tidb_dxf_execute::Collector for SummaryCollector {
 impl ImportStepExecutor {
     /// Go `RunSubtask`, but for its error's normalization.
     fn run(&self, ctx: &Context, subtask: &mut Subtask) -> Result<(), Error> {
-        let logger = self.logger.with_fields(&[Field::new("subtask-id", Value::I64(subtask.base.id))]);
+        let logger = self.logger.with_fields(&[Field::int("subtask-id", subtask.base.id)]);
         let task = begin_logutil_task(logger.clone(), "run subtask");
         let mut access_rec = Arc::<AccessStats>::default();
         let sorted = Arc::new(Mutex::new(SortedMetas::default()));
@@ -282,8 +282,8 @@ impl ImportStepExecutor {
             Level::Error,
             as_std(&result),
             &[
-                Field::new("data-kv-files", Value::I64(data_kv_files)),
-                Field::new("index-kv-files", Value::I64(index_kv_files)),
+                Field::int("data-kv-files", data_kv_files),
+                Field::int("index-kv-files", index_kv_files),
                 obj_store_access(&access_rec),
             ],
         );
@@ -322,7 +322,7 @@ impl ImportStepExecutor {
             meta.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         }
         let chunks = meta.chunks.take().unwrap_or_default();
-        logger.info("start processing chunks", &[Field::new("chunkCount", Value::I64(chunks.len() as i64))]);
+        logger.info("start processing chunks", &[Field::int("chunkCount", chunks.len())]);
 
         let result = SharedVars::new(ctx, &ti, meta.id, sorted, recorded.as_ref().map(|r| &r.store)).and_then(|shared| {
             let concurrency = *self.concurrency.get_or_init(|| self.estimate_and_set_concurrency(ctx, &ti, &chunks, bufs.cpu));
@@ -366,8 +366,8 @@ impl ImportStepExecutor {
             self.logger.warn(
                 "adjusting concurrency based on parquet memory estimation; consider reducing parquet data page size or row group size to lower reader memory usage",
                 &[
-                    Field::new("cpu-concurrency", Value::I64(concurrency as i64)),
-                    Field::new("mem-concurrency", Value::I64(mem_concurrency as i64)),
+                    Field::int("cpu-concurrency", concurrency as i64),
+                    Field::int("mem-concurrency", mem_concurrency as i64),
                     size("total-mem", total_mem),
                     size("reader-mem-budget", reader_mem_budget),
                     size("peak-mem-per-reader", peak_mem),
@@ -465,7 +465,7 @@ impl ImportStepExecutor {
     fn on_finished(&self, ctx: &Context, subtask: &mut Subtask, shared: SharedVars<'_>) -> Result<(), Error> {
         let mut meta: ImportStepMeta = proto::unmarshal(&subtask.meta)?;
         let ti = shared.table_importer;
-        let engine_id = [Field::new("engine-id", Value::I64(i64::from(meta.id)))];
+        let engine_id = [Field::int("engine-id", meta.id)];
         self.logger.info("on subtask finished", &engine_id);
         if let Some((data_engine, index_engine)) = shared.engines {
             for (message, engine) in [("import data engine", data_engine), ("import index engine", index_engine)] {
@@ -896,7 +896,7 @@ impl MergeSortStepExecutor {
         )?;
         sm.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         let logger = self.logger.with_fields(&[
-            Field::new("subtask-id", Value::I64(subtask.base.id)),
+            Field::int("subtask-id", subtask.base.id),
             Field::string("kv-group", &*sm.kv_group),
         ]);
         let task = begin_logutil_task(logger.clone(), "run subtask");
@@ -938,8 +938,8 @@ impl MergeSortStepExecutor {
         logger.info(
             "merge sort finished",
             &[
-                Field::new("total-kv-size", Value::U64(sorted.total_kv_size)),
-                Field::new("total-kv-count", Value::U64(sorted.total_kv_cnt)),
+                Field::uint("total-kv-size", sorted.total_kv_size),
+                Field::uint("total-kv-count", sorted.total_kv_cnt),
                 Field::string("start-key", &*tidb_redact::key(&sorted.start_key)),
                 Field::string("end-key", &*tidb_redact::key(&sorted.end_key)),
             ],
@@ -1008,7 +1008,7 @@ impl WriteAndIngestStepExecutor {
         )?;
         sm.read_json_from_external_storage(ctx, recorded.store.as_ref())?;
         let logger = self.logger.with_fields(&[
-            Field::new("subtask-id", Value::I64(subtask.base.id)),
+            Field::int("subtask-id", subtask.base.id),
             Field::string("kv-group", &*sm.kv_group),
         ]);
         let task = begin_logutil_task(logger, "run subtask");
@@ -1314,10 +1314,10 @@ impl PostProcessStepExecutor {
             call_log.info(
                 "kv group checksum",
                 &[
-                    Field::new("groupId", Value::I64(*id)),
-                    Field::new("size", Value::U64(c.size)),
-                    Field::new("kvs", Value::U64(c.kvs)),
-                    Field::new("checksum", Value::U64(c.sum)),
+                    Field::int("groupId", *id),
+                    Field::uint("size", c.size),
+                    Field::uint("kvs", c.kvs),
+                    Field::uint("checksum", c.sum),
                 ],
             );
             local.add_raw_group(*id, c.size, c.kvs, c.sum);
@@ -1379,7 +1379,7 @@ fn unknown_driver_error(error: impl std::fmt::Display) -> tidb_driver_error::Dri
 impl StepExecutor for PostProcessStepExecutor {
     /// Go `RunSubtask`.
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> StepResult<()> {
-        let logger = self.logger.with_fields(&[Field::new("subtask-id", Value::I64(subtask.base.id))]);
+        let logger = self.logger.with_fields(&[Field::int("subtask-id", subtask.base.id)]);
         let task = begin_logutil_task(logger.clone(), "run subtask");
         let result = proto::unmarshal::<PostProcessStepMeta>(&subtask.meta).and_then(|meta| {
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/waitBeforePostProcess", |_| {

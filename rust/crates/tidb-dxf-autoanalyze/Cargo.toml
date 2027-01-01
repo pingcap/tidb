@@ -11,6 +11,8 @@ description = "Go pkg/dxf/autoanalyze: the auto-analyze statements as DXF tasks.
 workspace = true
 
 [dependencies]
+tidb-stats = { path = "../tidb-stats" }
+tidb-stats-handle-analyze = { path = "../tidb-stats-handle-analyze" }
 serde.workspace = true
 serde_json.workspace = true
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
@@ -67,7 +69,7 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer", features = ["failpoints"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

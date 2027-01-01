@@ -130,7 +130,7 @@ impl NodeDdlSessionPool {
         // process-wide defaults over the owning DDL's current settings.
         let globals = tidb_domain::global_sysvars::GlobalSysvars::from_cluster_rows([]);
         let privileges = tidb_privilege::PrivilegeRegistry::default();
-        let stats = Arc::new(tidb_stats_handle_syncload::stats_watch::SharedStats::new(Default::default())
+        let stats = Arc::new(tidb_stats_handle_cache::Cache::new()
             .map_err(|e| e.to_string())?);
         let worker_pool = Arc::new(Self { mock_storage, ..Self::default() });
         let mut info = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
@@ -146,16 +146,12 @@ impl NodeDdlSessionPool {
         crate::domain::new_domain::register_switch_mdl(&ddl, &globals);
         let domain = Domain::new(
             Arc::new(RealClusterTransactions::new(opener.clone(), timeout)), Arc::clone(&ddl) as _,
-            catalog, privileges, globals.clone(), Arc::clone(&stats), row_ids,
+            catalog, privileges, globals.clone(), Arc::clone(&stats), std::time::Duration::ZERO, row_ids,
             crate::domain::cluster_session_node::open_pool_session,
         ).with_schema_validator(schema_validator)
         .with_kv_client(opener.copr_store().get_client()).shared();
         tidb_domain_core::sysvar_cache::bind_sys_session_pool(&globals, &domain.advanced_sys_session_pool());
-        crate::domain::cluster_session_node::NodeServices::new(Arc::new(
-            tidb_executor::cluster_analyze_seam::RealClusterAnalyze::new(
-                Arc::new(opener), stats, timeout, std::time::Duration::ZERO,
-            ),
-        )).bind(&domain);
+        crate::domain::cluster_session_node::NodeServices::default().bind(&domain);
         worker_pool.bind(&domain);
         ddl.start(if bootstrap { tidb_ddl::StartMode::Bootstrap } else { tidb_ddl::StartMode::Normal }, bootstrap)?;
         // The DDL's own pool retains only a Weak domain pointer, avoiding
@@ -307,7 +303,7 @@ impl tidb_ddl_build::session_pool::AutoPreSplitStatsProvider for NodeStatsProvid
         physical_table_id: i64,
         tbl_info: &tidb_model::TableInfo,
     ) -> Option<Arc<tidb_stats::Table>> {
-        self.domain.stats.get_physical_table_stats(
+        self.domain.stats_handle().cache().get_physical_table_stats(
             physical_table_id,
             tbl_info.get_partition_info().is_some(),
             tbl_info.temp_table_type == tidb_model::TempTableType::NONE,

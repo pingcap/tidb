@@ -440,7 +440,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                         } else {
                             "stream unknown error"
                         },
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                        &[tidb_log::Field::string("error", error.to_string())],
                     );
                     return Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT));
                 }
@@ -460,9 +460,9 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             tidb_logutil::bg_logger().warn(
                 "other error",
                 &[
-                    tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(self.req.start_ts)),
-                    tidb_log::Field::new("storeAddr", tidb_log::Value::Str(task.address.clone())),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
+                    tidb_log::Field::uint("txnStartTS", self.req.start_ts),
+                    tidb_log::Field::string("storeAddr", task.address.clone()),
+                    tidb_log::Field::string("error", error.clone()),
                 ],
             );
             return Err(QueryResponseError::Source(error));
@@ -472,7 +472,7 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             let stale = response.retry_regions.len().min(MAX_INVALIDATED_RETRY_REGIONS);
             tidb_logutil::bg_logger().info(
                 "multiple regions are stale and need to be refreshed",
-                &[tidb_log::Field::new("region size", tidb_log::Value::I64(response.retry_regions.len() as i64))],
+                &[tidb_log::Field::int("region size", response.retry_regions.len())],
             );
             invalidate_mpp_retry_regions(&self.store, &response.retry_regions[..stale], stale).await;
             if stale == MAX_INVALIDATED_RETRY_REGIONS {

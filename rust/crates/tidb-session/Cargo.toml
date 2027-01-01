@@ -10,6 +10,8 @@ description = "Session lifecycle and state authority for the TiDB Rust rewrite."
 autotests = false
 
 [dependencies]
+tidb-stats-handle-analyze = { path = "../tidb-stats-handle-analyze" }
+tidb-stats-handle-cache = { path = "../tidb-stats-handle-cache" }
 tidb-ddl-resourcegroup = { path = "../tidb-ddl-resourcegroup" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 foldhash.workspace = true
@@ -56,8 +58,6 @@ tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-temptable = { path = "../tidb-temptable" }
 tidb-unistore-tikv = { path = "../tidb-unistore-tikv" }
 tidb-unistore-cophandler = { path = "../tidb-unistore-cophandler" }
-tidb-stats-handle-usage-predicatecolumn = { path = "../tidb-stats-handle-usage-predicatecolumn" }
-tidb-pdhelper = { path = "../tidb-pdhelper" }
 tidb-tblctx = { path = "../tidb-tblctx" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-infoschema-perfschema = { path = "../tidb-infoschema-perfschema" }
@@ -219,6 +219,7 @@ tidb-syssession = { path = "../tidb-syssession" }
 tidb-resolve = { path = "../tidb-resolve" }
 
 [dev-dependencies]
+tidb-stats-handle-internal = { path = "../tidb-stats-handle-internal" }
 tidb-etcd-integration = { path = "../tidb-etcd-integration" }
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 tidb-resourcegroup-ruv2 = { path = "../tidb-resourcegroup-ruv2" }
@@ -283,7 +284,7 @@ tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec", feature
 tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
 tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-intest = { path = "../tidb-intest", features = ["intest"] }
-tidb-kv = { path = "../tidb-kv", features = ["failpoints"] }
+tidb-kv = { path = "../tidb-kv", features = ["failpoints", "mock"] }
 tidb-layered-io = { path = "../tidb-layered-io", features = ["mock"] }
 tidb-logutil = { path = "../tidb-logutil", features = ["intest"] }
 tidb-mathutil = { path = "../tidb-mathutil", features = ["intest"] }

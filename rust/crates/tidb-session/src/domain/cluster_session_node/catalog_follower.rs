@@ -31,7 +31,7 @@ use crate::Session;
 use super::{InfoCache, SkippedTable};
 
 /// See the module documentation.
-pub(super) struct CatalogFollower {
+pub(crate) struct CatalogFollower {
     /// The node's catalog, which this connection follows.
     catalog: Arc<InfoCache>,
     /// The schema version the session's tables were built from. A move in

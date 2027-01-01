@@ -266,9 +266,9 @@ pub fn statement_store(ctx: &StmtContext) -> std::sync::Arc<dyn tidb_kv::storage
 
 /// Go `store.GetClient()` for a reader, which needs a coprocessor.
 pub(crate) fn cop_client(
-    store: &dyn tidb_kv::storage::TableStorage,
+    client: Option<std::sync::Arc<dyn tidb_kv::Client>>,
 ) -> Result<std::sync::Arc<dyn tidb_kv::Client>, ExecError> {
-    store.get_client().ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))
+    client.ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))
 }
 
 /// [`statement_store`] borrowed, for a caller that only calls its `&self`
@@ -371,7 +371,6 @@ mod tests_executor_part22_source;
 mod tests_executor_suite_statements_source;
 #[cfg(test)]
 mod tests_set_show_stats_slow_query_source;
-pub mod cluster_analyze_seam;
 /// Session-owned reference counts over shared advisory-lock services.
 use tidb_infoschema::tidb_decode_key::TidbDecodeKeySnapshot;
 

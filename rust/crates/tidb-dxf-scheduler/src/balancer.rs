@@ -21,7 +21,7 @@ use std::time::Duration;
 use tidb_dxf::{SubtaskBase, Task, TaskBase, SUBTASK_STATE_RUNNING};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::interface::{Error, Param};
 use crate::nodes::filter_by_scope;
@@ -58,7 +58,7 @@ impl Balancer {
     pub(crate) fn new(param: Param) -> Self {
         let mut logger = tidb_logutil::err_verbose_logger();
         if tidb_intest::in_test() {
-            logger = logger.with_fields(&[Field::new("server-id", Value::Str(param.server_id.clone()))]);
+            logger = logger.with_fields(&[Field::string("server-id", param.server_id.clone())]);
         }
         Self { param, logger, curr_used_slots: Mutex::new(HashMap::new()), actual_used_slots: Mutex::new(None) }
     }
@@ -90,9 +90,9 @@ impl Balancer {
                 self.logger.warn(
                     "failed to balance subtasks",
                     &[
-                        Field::new("task-id", Value::I64(task.base.id)),
-                        Field::new("task-key", Value::Str(task.base.key.clone())),
-                        Field::new("error", Value::Str(err.to_string())),
+                        Field::int("task-id", task.base.id),
+                        Field::string("task-key", task.base.key.clone()),
+                        Field::string("error", err.to_string()),
                     ],
                 );
                 return;
@@ -294,11 +294,11 @@ impl Balancer {
                 self.logger.info(
                     "dead node or not have enough slots, schedule subtasks away",
                     &[
-                        Field::new("task-id", Value::I64(task.base.id)),
-                        Field::new("task-key", Value::Str(task.base.key.clone())),
-                        Field::new("node", Value::Str(node.clone())),
-                        Field::new("slot-capacity", Value::I64(self.param.slot_mgr.get_capacity() as i64)),
-                        Field::new("used-slots", Value::I64(curr_used_slots.get(&node).copied().unwrap_or(0) as i64)),
+                        Field::int("task-id", task.base.id),
+                        Field::string("task-key", task.base.key.clone()),
+                        Field::string("node", node.clone()),
+                        Field::int("slot-capacity", self.param.slot_mgr.get_capacity() as i64),
+                        Field::int("used-slots", curr_used_slots.get(&node).copied().unwrap_or(0) as i64),
                     ],
                 );
                 // dead node or not have enough slots
@@ -359,9 +359,9 @@ impl Balancer {
         self.update_actual_used_slots(task, &old_task_nodes, &new_task_nodes);
         self.logger.info(
             "balance subtasks",
-            &[Field::new(
+            &[Field::string(
                 "subtasks",
-                Value::Str(format!("{:?}", rescheduled.iter().map(ToString::to_string).collect::<Vec<_>>())),
+                format!("{:?}", rescheduled.iter().map(ToString::to_string).collect::<Vec<_>>()),
             )],
         );
         self.update_used_nodes(&task.base, &subtasks);

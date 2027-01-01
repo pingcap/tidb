@@ -152,19 +152,6 @@ pub fn mpp_result_metadata(
     }
 }
 
-/// Adds runtime-stat plan metadata as `SelectWithRuntimeStats` does.
-#[must_use]
-pub fn select_with_runtime_stats(
-    input: SelectInput,
-    cop_plan_ids: impl Into<std::sync::Arc<[isize]>>,
-    root_plan_id: isize,
-) -> SelectResultMetadata {
-    let mut metadata = select_result_metadata(input);
-    metadata.cop_plan_ids = cop_plan_ids.into();
-    metadata.root_plan_id = Some(root_plan_id);
-    metadata
-}
-
 /// Builds ANALYZE result metadata.
 #[must_use]
 pub fn analyze_result_metadata(

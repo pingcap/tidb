@@ -17,7 +17,7 @@
 use tidb_syssession::GetSessionVars as _;
 use tidb_ddl_notifier::SchemaChangeEvent;
 use tidb_logutil::zap_error;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 use tidb_model::table_info::TableInfo;
 use tidb_model::{ActionType, ColumnInfo};
@@ -193,8 +193,8 @@ impl Subscriber<'_> {
                             tidb_stats_handle_logutil::stats_logger().error(
                                 "Failed to update stats meta version for gc",
                                 &[
-                                    Field::new("partitionID", Value::I64(partition.id)),
-                                    Field::new("tableID", Value::I64(table.id)),
+                                    Field::int("partitionID", partition.id),
+                                    Field::int("tableID", table.id),
                                     zap_error(&error),
                                 ],
                             );
@@ -203,7 +203,7 @@ impl Subscriber<'_> {
                     if let Err(error) = self.delayed_delete_stats_4_physical_id(sctx, table.id) {
                         tidb_stats_handle_logutil::stats_logger().error(
                             "Failed to update stats meta version for gc",
-                            &[Field::new("tableID", Value::I64(table.id)), zap_error(&error)],
+                            &[Field::int("tableID", table.id), zap_error(&error)],
                         );
                     }
                 }
@@ -211,7 +211,7 @@ impl Subscriber<'_> {
             _ => {
                 tidb_stats_handle_logutil::stats_logger().error(
                     "Unhandled schema change event",
-                    &[Field::new("type", Value::Str(change.to_string()))],
+                    &[Field::string("type", change.to_string())],
                 );
             }
         }
@@ -255,7 +255,7 @@ impl Subscriber<'_> {
         (self.schema_name_of)(table).unwrap_or_else(|| {
             tidb_stats_handle_logutil::stats_sample_logger().info(
                 "Schema not found for table, it may have been dropped",
-                &[Field::new("tableID", Value::I64(table.id))],
+                &[Field::int("tableID", table.id)],
             );
             SCHEMA_NOT_FOUND.to_owned()
         })
@@ -285,25 +285,19 @@ impl Subscriber<'_> {
         let global_table_schema_name = self.schema_name(global_table_info);
         let fields = || {
             vec![
-                Field::new("globalTableSchema", Value::Str(global_table_schema_name.clone())),
-                Field::new("globalTableID", Value::I64(global_table_info.id)),
-                Field::new(
-                    "globalTableName",
-                    Value::Str(global_table_info.name.original().to_owned()),
-                ),
-                Field::new("countDelta", Value::I64(count_delta)),
-                Field::new("modifyCountDelta", Value::I64(modify_count_delta)),
-                Field::new("partitionID", Value::I64(part_def.id)),
-                Field::new("partitionName", Value::Str(part_def.name.original().to_owned())),
-                Field::new("partitionCount", Value::I64(part_count)),
-                Field::new("partitionModifyCount", Value::I64(part_modify_count)),
-                Field::new("tableID", Value::I64(original_table_info.id)),
-                Field::new(
-                    "tableName",
-                    Value::Str(original_table_info.name.original().to_owned()),
-                ),
-                Field::new("tableCount", Value::I64(table_count)),
-                Field::new("tableModifyCount", Value::I64(table_modify_count)),
+                Field::string("globalTableSchema", global_table_schema_name.clone()),
+                Field::int("globalTableID", global_table_info.id),
+                Field::string("globalTableName", global_table_info.name.original()),
+                Field::int("countDelta", count_delta),
+                Field::int("modifyCountDelta", modify_count_delta),
+                Field::int("partitionID", part_def.id),
+                Field::string("partitionName", part_def.name.original()),
+                Field::int("partitionCount", part_count),
+                Field::int("partitionModifyCount", part_modify_count),
+                Field::int("tableID", original_table_info.id),
+                Field::string("tableName", original_table_info.name.original()),
+                Field::int("tableCount", table_count),
+                Field::int("tableModifyCount", table_modify_count),
             ]
         };
         if let Err(error) = update_stats_with_count_delta_and_modify_count_delta(
@@ -344,27 +338,21 @@ impl Subscriber<'_> {
         let delta = -count;
         let fields = || {
             vec![
-                Field::new("schema", Value::Str(global_table_schema_name.clone())),
-                Field::new("tableID", Value::I64(global_table_info.id)),
-                Field::new(
-                    "tableName",
-                    Value::Str(global_table_info.name.original().to_owned()),
-                ),
-                Field::new(
-                    "partitionIDs",
-                    Value::Str(format!("{:?}", dropped.iter().map(|def| def.id).collect::<Vec<_>>())),
-                ),
-                Field::new(
+                Field::string("schema", global_table_schema_name.clone()),
+                Field::int("tableID", global_table_info.id),
+                Field::string("tableName", global_table_info.name.original()),
+                Field::string("partitionIDs", format!("{:?}", dropped.iter().map(|def| def.id).collect::<Vec<_>>())),
+                Field::string(
                     "partitionNames",
-                    Value::Str(format!(
+                    format!(
                         "{:?}",
                         dropped.iter().map(|def| def.name.original().to_owned()).collect::<Vec<_>>()
-                    )),
+                    ),
                 ),
-                Field::new("count", Value::I64(count)),
-                Field::new("delta", Value::I64(delta)),
-                Field::new("startTS", Value::U64(start_ts)),
-                Field::new("isLocked", Value::Bool(is_locked)),
+                Field::int("count", count),
+                Field::int("delta", delta),
+                Field::uint("startTS", start_ts),
+                Field::bool("isLocked", is_locked),
             ]
         };
         if let Err(error) = update::update_stats_meta(

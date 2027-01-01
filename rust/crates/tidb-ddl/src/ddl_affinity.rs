@@ -145,15 +145,9 @@ pub fn create_replacement_affinity_groups_in_pd(
     tidb_ddl_logutil::ddl_logger().info(
         "creating affinity groups in PD",
         &[
-            tidb_log::Field::new("tableID", tidb_log::Value::I64(table.id)),
-            tidb_log::Field::new(
-                "groupIDs",
-                tidb_log::Value::Str(format!("{:?}", collect_affinity_group_ids(&groups))),
-            ),
-            tidb_log::Field::new(
-                "inheritPolicyCount",
-                tidb_log::Value::I64(i64::try_from(inherit_policy_from.len()).unwrap_or(i64::MAX)),
-            ),
+            tidb_log::Field::int("tableID", table.id),
+            tidb_log::Field::string("groupIDs", format!("{:?}", collect_affinity_group_ids(&groups))),
+            tidb_log::Field::int("inheritPolicyCount", inherit_policy_from.len()),
         ],
     );
     tidb_domain_affinity::create_replacement_groups_if_not_exists(&groups, inherit_policy_from)
@@ -339,12 +333,9 @@ pub fn set_affinity_policy_in_pd(
     tidb_ddl_logutil::ddl_logger().info(
         "setting the balance policy of affinity groups in PD",
         &[
-            tidb_log::Field::new("tableID", tidb_log::Value::I64(table.id)),
-            tidb_log::Field::new("policy", tidb_log::Value::Str(policy.to_owned())),
-            tidb_log::Field::new(
-                "groupCount",
-                tidb_log::Value::I64(i64::try_from(group_ids.len()).unwrap_or(i64::MAX)),
-            ),
+            tidb_log::Field::int("tableID", table.id),
+            tidb_log::Field::string("policy", policy),
+            tidb_log::Field::int("groupCount", group_ids.len()),
         ],
     );
     let Err(cause) = tidb_domain_affinity::update_group_policies_with_retry(group_ids, policy) else {
@@ -625,7 +616,7 @@ fn cleanup_retired_affinity_groups_with_check(
 ) {
     let job_id = job.id;
     let warn = |message: &str, error: Option<String>| {
-        let mut fields = vec![tidb_log::Field::new("jobID", tidb_log::Value::I64(job_id))];
+        let mut fields = vec![tidb_log::Field::int("jobID", job_id)];
         fields.extend(error.map(|error| tidb_log::Field::string("error", error)));
         tidb_ddl_logutil::ddl_logger().warn(message, &fields);
     };

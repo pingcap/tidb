@@ -67,15 +67,9 @@ fn serve_http(
                             tidb_logutil::bg_logger().info(
                                 "set ingest concurrency",
                                 &[
-                                    tidb_log::Field::new(
-                                        "param",
-                                        tidb_log::Value::Str(param_name(param).to_owned()),
-                                    ),
-                                    tidb_log::Field::new(
-                                        "oldValue",
-                                        tidb_log::Value::F64(old_value),
-                                    ),
-                                    tidb_log::Field::new("newValue", tidb_log::Value::F64(value)),
+                                    tidb_log::Field::string("param", param_name(param)),
+                                    tidb_log::Field::float64("oldValue", old_value),
+                                    tidb_log::Field::float64("newValue", value),
                                 ],
                             );
                             crate::http_status::write_data("{\"message\":\"success\"}")

@@ -22,7 +22,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup::File;
 
 use crate::checkpoint::restore::{
@@ -60,9 +60,9 @@ pub fn zap_batch_backup_file_set(batch: &[BackupFileSet]) -> Field {
             size += f.size;
         }
     }
-    Field::new(
+    Field::string(
         "fileset",
-        Value::Str(format!("{{total: {total}, files: {names:?}, totalKVs: {kvs}, totalBytes: {bytes}, totalSize: {size}}}")),
+        format!("{{total: {total}, files: {names:?}, totalKVs: {kvs}, totalBytes: {bytes}, totalSize: {size}}}"),
     )
 }
 
@@ -175,7 +175,7 @@ impl<I: BalancedFileImporter + 'static> SstRestorer for MultiTablesRestorer<I> {
             if let Some(err) = self.ectx.err() {
                 tidb_log::warn(
                     "Restoring encountered error and already stopped, give up remained files.",
-                    &[Field::new("error", Value::Str(err.to_string()))],
+                    &[Field::string("error", err.to_string())],
                 );
                 break;
             }
@@ -209,11 +209,8 @@ impl<I: BalancedFileImporter + 'static> SstRestorer for MultiTablesRestorer<I> {
                 tidb_log::info(
                     "import files done",
                     &[
-                        Field::new("sn", Value::I64(i as i64)),
-                        Field::new(
-                            "take",
-                            Value::Duration(file_start.elapsed().as_nanos() as i64),
-                        ),
+                        Field::int("sn", i as i64),
+                        Field::duration("take", file_start.elapsed()),
                     ],
                 );
                 on_progress(1);
@@ -233,7 +230,7 @@ impl<I: BalancedFileImporter + 'static> SstRestorer for MultiTablesRestorer<I> {
             crate::summary::collect_failure_unit("file", reason);
             tidb_log::error(
                 "restore files failed",
-                &[Field::new("error", Value::Str(err.to_string()))],
+                &[Field::string("error", err.to_string())],
             );
             return Err(err);
         }
@@ -242,8 +239,8 @@ impl<I: BalancedFileImporter + 'static> SstRestorer for MultiTablesRestorer<I> {
         tidb_log::info(
             "Restore Stage Duration",
             &[
-                Field::new("stage", Value::Str("restore files".into())),
-                Field::new("take", Value::Duration(elapsed.as_nanos() as i64)),
+                Field::string("stage", "restore files"),
+                Field::duration("take", elapsed),
             ],
         );
         crate::summary::collect_duration("restore files", elapsed);

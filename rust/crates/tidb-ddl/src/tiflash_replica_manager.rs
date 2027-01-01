@@ -45,7 +45,7 @@ use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::proc::JoinHandle;
 use std::time::Duration;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tikv_client::pd_http;
 
 
@@ -184,8 +184,8 @@ pub fn poll_available_table_progress(
                 tidb_ddl_logutil::ddl_logger().info(
                     "table has no TiFlash replica",
                     &[
-                        Field::new("tableID or partitionID", Value::I64(id)),
-                        Field::new("IsPartition", Value::Bool(available_table_id.is_partition)),
+                        Field::int("tableID or partitionID", id),
+                        Field::bool("IsPartition", available_table_id.is_partition),
                     ],
                 );
                 continue;
@@ -196,7 +196,7 @@ pub fn poll_available_table_progress(
                 } else {
                     "get table id failed, may be dropped or truncated"
                 },
-                &[Field::new(if available_table_id.is_partition { "partitionID" } else { "tableID" }, Value::I64(id))],
+                &[Field::int(if available_table_id.is_partition { "partitionID" } else { "tableID" }, id)],
             );
             continue;
         };
@@ -221,8 +221,8 @@ pub fn poll_available_table_progress(
                         "calculate columnar progress failed",
                         &[
                             zap_error(&error),
-                            Field::new("tableID", Value::I64(id)),
-                            Field::new("IsPartition", Value::Bool(available_table_id.is_partition)),
+                            Field::int("tableID", id),
+                            Field::bool("IsPartition", available_table_id.is_partition),
                         ],
                     );
                     continue;
@@ -246,8 +246,8 @@ fn update_tiflash_write_stores(poll_tiflash_context: &mut TiFlashManagementConte
     tidb_ddl_logutil::ddl_logger().debug(
         "updateTiFlashWriteStores finished",
         &[
-            Field::new("TiFlash store count", Value::I64(poll_tiflash_context.tiflash_stores.len() as i64)),
-            Field::new("TiKV store count", Value::I64(poll_tiflash_context.tikv_stores.len() as i64)),
+            Field::int("TiFlash store count", poll_tiflash_context.tiflash_stores.len()),
+            Field::int("TiKV store count", poll_tiflash_context.tikv_stores.len()),
         ],
     );
     Ok(())
@@ -671,7 +671,7 @@ impl TiFlashPoller {
             if inqueue && !enabled {
                 tidb_ddl_logutil::ddl_logger().info(
                     "Escape checking available status due to backoff",
-                    &[Field::new("tableId", Value::I64(table_id))],
+                    &[Field::int("tableId", table_id)],
                 );
                 continue;
             }
@@ -689,8 +689,8 @@ impl TiFlashPoller {
                         tidb_ddl_logutil::ddl_logger().debug(
                             "tiflashProgress",
                             &[
-                                Field::new("progress", Value::F64(progress)),
-                                Field::new("availProgress", Value::F64(avail_progress)),
+                                Field::float64("progress", progress),
+                                Field::float64("availProgress", avail_progress),
                             ],
                         );
                     }
@@ -699,7 +699,7 @@ impl TiFlashPoller {
                             "get tiflash sync progress failed",
                             &[
                                 zap_error(&error),
-                                Field::new("tableID", Value::I64(table_id)),
+                                Field::int("tableID", table_id),
                             ],
                         );
                         continue;
@@ -711,14 +711,14 @@ impl TiFlashPoller {
                     Ok(progress) => {
                         columnar_progress = progress;
                         tidb_ddl_logutil::ddl_logger()
-                            .debug("columnarProgress", &[Field::new("progress", Value::F64(progress))]);
+                            .debug("columnarProgress", &[Field::float64("progress", progress)]);
                     }
                     Err(error) => {
                         tidb_ddl_logutil::ddl_logger().error(
                             "calculate columnar progress failed",
                             &[
                                 zap_error(&error),
-                                Field::new("tableID", Value::I64(table_id)),
+                                Field::int("tableID", table_id),
                             ],
                         );
                         continue;
@@ -745,9 +745,9 @@ impl TiFlashPoller {
             }
             // Go ddl_tiflash_api.go:505-515.
             let progress_fields = [
-                Field::new("tableID", Value::I64(table_id)),
-                Field::new("progress", Value::F64(full_progress)),
-                Field::new("availProgress", Value::F64(one_replica_progress)),
+                Field::int("tableID", table_id),
+                Field::float64("progress", full_progress),
+                Field::float64("availProgress", one_replica_progress),
             ];
             let message = if full_progress != 1.0 {
                 if available {
@@ -766,8 +766,8 @@ impl TiFlashPoller {
             if let Err((code, error)) = self.ddl.update_replica_status(table_id, available) {
                 let fields = [
                     zap_error(&error),
-                    Field::new("tableID", Value::I64(table_id)),
-                    Field::new("isPartition", Value::Bool(table.is_partition)),
+                    Field::int("tableID", table_id),
+                    Field::bool("isPartition", table.is_partition),
                 ];
                 if code == tidb_errno::errcode::ErrNoSuchTable && table.is_partition {
                     // May be due to blocking add partition.
@@ -832,8 +832,8 @@ impl TiFlashPoller {
                     };
                     if rule.id.is_empty() && count > 0 {
                         let fields = [
-                            Field::new("tableID", Value::I64(table.id)),
-                            Field::new("count", Value::U64(count)),
+                            Field::int("tableID", table.id),
+                            Field::uint("count", count),
                         ];
                         match self.ddl.reset_tiflash_replica(
                             database.original(),

@@ -270,8 +270,8 @@ impl Manager {
             tidb_logutil::bg_logger().error(
                 message,
                 &[
-                    tidb_log::Field::new("table", tidb_log::Value::Str(TABLE_NAME.to_owned())),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error)),
+                    tidb_log::Field::string("table", TABLE_NAME),
+                    tidb_log::Field::string("error", error),
                 ],
             );
         };
@@ -284,8 +284,8 @@ impl Manager {
             tidb_logutil::bg_logger().error(
                 "time column is not public in table",
                 &[
-                    tidb_log::Field::new("table", tidb_log::Value::Str(TABLE_NAME.to_owned())),
-                    tidb_log::Field::new("column", tidb_log::Value::Str(COL_NAME.to_owned())),
+                    tidb_log::Field::string("table", TABLE_NAME),
+                    tidb_log::Field::string("column", COL_NAME),
                 ],
             );
             return;
@@ -325,9 +325,9 @@ impl Manager {
             tidb_logutil::bg_logger().info(
                 "start to delete the expired rows",
                 &[
-                    tidb_log::Field::new("rows", tidb_log::Value::I64(rows.len() as i64)),
-                    tidb_log::Field::new("batch-size", tidb_log::Value::I64(batch_size as i64)),
-                    tidb_log::Field::new("delete-size", tidb_log::Value::I64(delete_size as i64)),
+                    tidb_log::Field::int("rows", rows.len()),
+                    tidb_log::Field::int("batch-size", batch_size as i64),
+                    tidb_log::Field::int("delete-size", delete_size as i64),
                 ],
             );
             left_rows = rows;
@@ -338,11 +338,8 @@ impl Manager {
                         tidb_logutil::bg_logger().error(
                             "build delete SQL failed when deleting system table",
                             &[
-                                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                                tidb_log::Field::new(
-                                    "table",
-                                    tidb_log::Value::Str(format!("{SYSTEM_SCHEMA}.{TABLE_NAME}")),
-                                ),
+                                tidb_log::Field::string("error", error.to_string()),
+                                tidb_log::Field::string("table", format!("{SYSTEM_SCHEMA}.{TABLE_NAME}")),
                             ],
                         );
                         return;
@@ -352,8 +349,8 @@ impl Manager {
                     tidb_logutil::bg_logger().error(
                         "delete SQL failed when deleting system table",
                         &[
-                            tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                            tidb_log::Field::new("SQL", tidb_log::Value::Str(sql)),
+                            tidb_log::Field::string("error", error),
+                            tidb_log::Field::string("SQL", sql),
                         ],
                     );
                 }
@@ -361,9 +358,9 @@ impl Manager {
             tidb_logutil::bg_logger().info(
                 "deleted expired rows",
                 &[
-                    tidb_log::Field::new("rows", tidb_log::Value::I64(left_rows.len() as i64)),
-                    tidb_log::Field::new("batch-size", tidb_log::Value::I64(batch_size as i64)),
-                    tidb_log::Field::new("delete-size", tidb_log::Value::I64(delete_size as i64)),
+                    tidb_log::Field::int("rows", left_rows.len()),
+                    tidb_log::Field::int("batch-size", batch_size as i64),
+                    tidb_log::Field::int("delete-size", delete_size as i64),
                 ],
             );
         }
@@ -391,7 +388,7 @@ impl Manager {
                         }
                         tidb_logutil::bg_logger().warn(
                             "failed to get last insert id when adding runaway watch",
-                            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
+                            &[tidb_log::Field::string("error", error.clone())],
                         );
                     }
                     match execute_internal(session, "SELECT LAST_INSERT_ID();", &[]) {

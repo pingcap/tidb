@@ -20,8 +20,6 @@
 use tidb_planner_core_operator_logicalop::ShowContents;
 use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use tidb_datatype::Datum;
-use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
-use tidb_stats_handle_usage_predicatecolumn::cluster_predicate_column::ColumnStatsUsageProvider;
 use tidb_hack::{GoCaseCompare, GoToLower};
 use tidb_hack::go_to_lower;
 
@@ -138,9 +136,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         Ok(rows)
     }
     /// Go `statstypes.ColumnStatsUsage` storage reader.
-    fn column_stats_usage_provider(&self) -> Option<std::sync::Arc<dyn ColumnStatsUsageProvider>>;
-    /// Go's `mysql.analyze_jobs` reader.
-    fn analyze_status_provider(&self) -> Option<std::sync::Arc<dyn AnalyzeStatusProvider>>;
+    fn stats_usage(&self) -> Option<std::sync::Arc<tidb_stats_handle_usage::Tracker>>;
     /// Whether SEM hides the status variable `name`.
     fn sem_hides_status_var(&self, name: &str) -> bool;
     /// Go `ShowExec.fetchShowStatus`: one `Variable_name | Value` row per
@@ -816,16 +812,14 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// `information_schema.ANALYZE_STATUS` answer with: the recorded analyze
     /// jobs the session may see, with a running job's progress estimate.
     fn fetch_show_analyze_status(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
-        let provider = self.analyze_status_provider();
+        let viewer = self.viewer_state();
         let ctx = self.execution_context();
-        let visibility = self.schema_visibility();
         let zone = self.session_time_zone();
         let stats_handle = self.stats_handle();
         self.with_catalog_mut(|catalog| {
             crate::infoschema_reader::data_for_analyze_status_helper(
-                provider.as_deref(),
                 &ctx,
-                &visibility,
+                &viewer,
                 &zone,
                 &stats_handle,
                 catalog,

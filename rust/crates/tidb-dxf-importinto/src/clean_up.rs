@@ -12,7 +12,7 @@ use tidb_dxf_scheduler::{BatchCleaner, Cleaner};
 use tidb_executor_importer::chunk_process::ChunkError;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::proto::{PostProcessStepMeta, TaskMeta};
 use crate::{plain, Error};
@@ -131,7 +131,7 @@ fn send_meter_on_clean_in_parallel(
                 eg.run(|| {
                     for task in &task_rx {
                         let logger =
-                            tidb_logutil::bg_logger().with_fields(&[Field::new("task-id", Value::I64(task.base.id))]);
+                            tidb_logutil::bg_logger().with_fields(&[Field::int("task-id", task.base.id)]);
                         if let Err(error) = send_fn(eg_ctx, task, &logger) {
                             logger.warn("failed to send metering data on cleanup", &[tidb_logutil::zap_error(&error)]);
                             return Err(error);
@@ -226,7 +226,7 @@ fn clean_table_mode(ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
         Err(e) if e.to_string().contains("doesn't exist") => {
             tidb_logutil::bg_logger().warn(
                 "table not found during import cleanup, skip altering table mode",
-                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(table.id))],
+                &[tidb_log::Field::int("tableID", table.id)],
             );
             Ok(())
         }
@@ -237,14 +237,14 @@ fn clean_table_mode(ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
 /// Go `cleanExternalFiles`.
 fn clean_external_files(ctx: &Context, uri: &str, group: &CleanFileGroup) -> Result<(), Error> {
     let task = tidb_lightning_log::begin_logutil_task(
-        tidb_logutil::bg_logger().with_fields(&[tidb_log::Field::new("task-ids", tidb_log::Value::Str(format!("{:?}", group.task_ids)))]),
+        tidb_logutil::bg_logger().with_fields(&[tidb_log::Field::string("task-ids", format!("{:?}", group.task_ids))]),
         "cleanup global sorted data",
     );
     let store = match tidb_executor_importer::get_sort_store(ctx, uri) {
         Ok(store) => store,
         Err(e) => {
             tidb_logutil::bg_logger()
-                .warn("failed to create store", &[tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))]);
+                .warn("failed to create store", &[tidb_log::Field::string("error", e.to_string())]);
             return Err(crate::driver(e));
         }
     };
@@ -254,7 +254,7 @@ fn clean_external_files(ctx: &Context, uri: &str, group: &CleanFileGroup) -> Res
     result.map_err(|e| {
         tidb_logutil::bg_logger().warn(
             "failed to clean up files of tasks",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))],
+            &[tidb_log::Field::string("error", e.to_string())],
         );
         crate::planner::global_sort_error(e)
     })

@@ -29,7 +29,7 @@ pub trait SimpleExec: crate::admin::AdminExec {
     fn execute_alter_instance(&mut self, alter: &tidb_ast::AlterInstanceStmt) -> Result<(), DriverError> {
         tidb_logutil::bg_logger().info(
             "execute reload tls",
-            &[tidb_log::Field::new("NoRollbackOnError", tidb_log::Value::Bool(alter.no_rollback_on_error))],
+            &[tidb_log::Field::bool("NoRollbackOnError", alter.no_rollback_on_error)],
         );
         self.reload_tls(alter.no_rollback_on_error)
     }

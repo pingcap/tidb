@@ -96,7 +96,7 @@ struct Registry {
 }
 
 fn nil_pointer() -> RuntimeError {
-    RuntimeError("runtime error: invalid memory address or nil pointer dereference".to_owned())
+    RuntimeError(tidb_goruntime::go_runtime::NIL_POINTER_DEREFERENCE.to_owned())
 }
 
 impl Registry {

@@ -258,9 +258,7 @@ use tidb_kv::lock_waits::DataLockWaitsProvider;
 
 
 
-use tidb_stats_handle_usage_predicatecolumn::cluster_predicate_column::ColumnStatsUsageProvider;
 
-use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
 
 
 /// The cluster's BDR role, Go's meta key `BDRRole`, where a front end keeps
@@ -531,7 +529,7 @@ pub struct Session {
     /// an in-process session.
     domain_services: Option<crate::domain_services::DomainServices>,
     /// Go's `analyzeStatsHandleKey` value.
-    bound_analyze_stats_handle: Option<domain_services::AnalyzeStatsHandle>,
+    bound_analyze_stats_handle: Option<std::sync::Arc<tidb_stats_handle_analyze::Handle>>,
     /// Go `Domain.NotifyUpdateAllUsersPrivilege`: the domain's reload of
     /// every user and its announcement to every node of the cluster after
     /// FLUSH PRIVILEGES. `None` for a session with no domain, which reloads
@@ -847,13 +845,6 @@ pub struct Session {
     /// Go `cc.ctx.Value(plannercore.PointPlanKey)` for the running statement.
     pub(crate) point_plan_val: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// The statistics handle's persisted predicate-column usage reader.
-    column_stats_usage: Option<std::sync::Arc<dyn ColumnStatsUsageProvider>>,
-    /// The persisted analyze-job reader shared by SHOW and ANALYZE_STATUS.
-    analyze_status: Option<std::sync::Arc<dyn AnalyzeStatusProvider>>,
-    /// Go `pdhelper.GlobalPDHelper`: the node's, installed when the session
-    /// opens; a session with no node behind it has a store without PD.
-    approximate_table_counts:
-        std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>,
     /// Pinned Go's fresh information-schema table-size reader.
     table_storage_stats: Option<std::sync::Arc<dyn TableStorageStatsProvider>>,
     /// Go `session.store`, installed by the node that opened the session.
@@ -1314,11 +1305,6 @@ impl Session {
             inspection_table_cache: std::sync::Arc::default(),
             prefetched_point_plans: Vec::new(),
             point_plan_val: None,
-            column_stats_usage: None,
-            analyze_status: None,
-            approximate_table_counts: std::sync::Arc::new(
-                tidb_pdhelper::NoPdApproximateTableCounts::default(),
-            ),
             table_storage_stats: None,
             store: None,
             regions: std::sync::Arc::new(tidb_kv::region_map::LocalRegionStore::default()),
@@ -1570,7 +1556,6 @@ pub mod txn_mode;
 mod txn;
 pub use txn::{
     HistoricalRead, HistoricalReadProvider, SnapshotSchemaProvider, StatementTxnActivator,
-    TxnManagerOps,
 };
 mod user_table;
 mod variables;
@@ -2142,31 +2127,6 @@ impl Session {
         self.tiflash_client = Some(client);
     }
 
-    /// Installs the node-global persisted predicate-column usage reader.
-    pub fn set_column_stats_usage_provider(
-        &mut self,
-        provider: std::sync::Arc<dyn ColumnStatsUsageProvider>,
-    ) {
-        self.column_stats_usage = Some(provider);
-    }
-
-    /// Installs the node-global persisted analyze-job reader.
-    /// Installs the node's `GlobalPDHelper`.
-    pub fn set_approximate_table_count_provider(
-        &mut self,
-        provider: std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>,
-    ) {
-        self.approximate_table_counts = provider;
-    }
-
-    /// The reader `ANALYZE_STATUS` and `SHOW ANALYZE STATUS` read jobs from.
-    pub fn set_analyze_status_provider(
-        &mut self,
-        provider: std::sync::Arc<dyn AnalyzeStatusProvider>,
-    ) {
-        self.analyze_status = Some(provider);
-    }
-
     /// Installs the node-global restricted reader used by
     /// `information_schema.TABLES` and `PARTITIONS`.
     pub fn set_table_storage_stats_provider(
@@ -2654,7 +2614,7 @@ impl Session {
 
     /// Go `ResetContextOfStmt`'s OOM log hook: the domain's
     /// `ExpensiveQueryHandle().LogOnQueryExceedMemQuota`.
-    pub fn set_oom_log_hook(&mut self, hook: tidb_variable::mem_quota::OomLogHook) {
+    pub fn set_oom_log_hook(&mut self, hook: tidb_memory::LogHook) {
         self.session_memory.set_log_hook(hook);
     }
 
@@ -3741,7 +3701,6 @@ mod session_source_tests {
     }
 }
 
-mod tests_analyze_service;
 pub mod mysql_bootstrap;
 pub mod upgrade_def;
 pub mod upgrade_run;
@@ -3940,35 +3899,33 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             &tidb_gocontext::Context::background(),
             tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
         );
-        handle
-            .plan
-            .exec_rows(&ctx, sql, args)
-            .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
+        let mut rows = Vec::new();
+        handle.session_pool.call_with_sctx(
+            &mut |sctx| {
+                rows = tidb_stats_handle_util::exec_rows_with_ctx(&ctx, sctx, sql, args)?.0;
+                Ok(())
+            },
+            &[],
+        )?;
+        Ok(rows)
     }
 
     fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
         let Some(handle) = self.analyze_stats_handle() else {
             return Ok(Vec::new());
         };
-        handle
-            .plan
-            .get_predicate_columns(table)
-            .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
+        Ok(handle.get_predicate_columns(table)?)
     }
 
     fn analyze_version_matches(
         &self,
         physical_ids: &[i64],
-        table: &tidb_model::TableInfo,
         version: i64,
     ) -> Result<bool, tidb_planner_core_base::PlanError> {
         let Some(handle) = self.analyze_stats_handle() else {
             return Ok(true);
         };
-        handle
-            .plan
-            .analyze_version_matches(physical_ids, table, version)
-            .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
+        Ok(handle.analyze_version_checker.analyze_version_matches(physical_ids, version)?)
     }
 
     fn is_auto_analyze_process(&self, connection_id: u64) -> bool {

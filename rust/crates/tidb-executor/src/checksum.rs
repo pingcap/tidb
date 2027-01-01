@@ -38,7 +38,7 @@ use tidb_kv::TransportRequest;
 use tidb_proto::tipb;
 
 use tidb_kv::storage::StorageError;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use crate::statement_request::StatementRequest;
 use crate::{DriverError, ExecError, StmtContext};
 
@@ -338,12 +338,12 @@ impl ChecksumTableExec {
                     self.logger.info(
                         "got one checksum result",
                         &[
-                            Field::new("tableID", Value::I64(table.table_id)),
-                            Field::new("physicalTableID", Value::I64(result.physical_table_id)),
-                            Field::new("indexID", Value::I64(result.index_id)),
-                            Field::new("checksum", Value::U64(response.checksum())),
-                            Field::new("totalKvs", Value::U64(response.total_kvs())),
-                            Field::new("totalBytes", Value::U64(response.total_bytes())),
+                            Field::int("tableID", table.table_id),
+                            Field::int("physicalTableID", result.physical_table_id),
+                            Field::int("indexID", result.index_id),
+                            Field::uint("checksum", response.checksum()),
+                            Field::uint("totalKvs", response.total_kvs()),
+                            Field::uint("totalBytes", response.total_bytes()),
                         ],
                     );
                     table.handle_response(&response);
@@ -416,7 +416,7 @@ impl ChecksumTableExec {
             return Ok(response);
         };
         let backend = |error: String| DriverError::from(StorageError::Backend(error));
-        let mut result = tidb_distsql::checksum(client.as_ref(), request).map_err(backend)?;
+        let mut result = tidb_distsql::checksum(client.as_ref(), request);
         let read = (|| {
             while let Some(data) = result
                 .next_raw()
@@ -613,46 +613,6 @@ mod tests {
         );
     }
 
-    #[derive(Debug)]
-    struct Regions(Vec<tipb::ChecksumResponse>);
-
-    struct Responses(VecDeque<Vec<u8>>);
-
-    impl tidb_kv::Response for Responses {
-        fn next(
-            &mut self,
-        ) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
-            Ok(self.0.pop_front().map(|data| tidb_kv::QueryResultSubset {
-                data: data.into(),
-                runtime: None,
-            }))
-        }
-
-        fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
-            Ok(())
-        }
-    }
-
-    impl tidb_kv::Client for Regions {
-        fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-        // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-            assert_eq!(
-                request.metadata().request_type,
-                tidb_kv::RequestType::Checksum
-            );
-            Ok(Box::new(Responses(
-                self.0.iter().map(Message::encode_to_vec).collect(),
-            )))
-        })()
-        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
-    }
-
-        fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
-            true
-        }
-    }
-
     fn exec(
         client: Option<Arc<dyn tidb_kv::Client>>,
         tables: Vec<ChecksumContext>,
@@ -668,7 +628,7 @@ mod tests {
     /// Every region response of every task folds into its own table.
     #[test]
     fn every_region_of_every_task_folds_into_its_table() {
-        let regions = Regions(vec![
+        let regions = [
             tipb::ChecksumResponse {
                 checksum: Some(0xF0),
                 total_kvs: Some(10),
@@ -679,11 +639,16 @@ mod tests {
                 total_kvs: Some(20),
                 total_bytes: Some(200),
             },
-        ]);
+        ]
+        .map(|response| response.encode_to_vec());
+        let client = tidb_kv::mock::Client(move |request: &tidb_kv::TransportRequest| {
+            assert_eq!(request.metadata().request_type, tidb_kv::RequestType::Checksum);
+            tidb_kv::mock::response(regions.clone())
+        });
         let mut other = context(Vec::new(), Vec::new());
         other.table_id = 200;
         let tables = exec(
-            Some(Arc::new(regions)),
+            Some(Arc::new(client)),
             vec![context(Vec::new(), vec![1]), other],
         )
         .run(4)

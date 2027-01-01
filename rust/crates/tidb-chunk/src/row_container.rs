@@ -122,8 +122,8 @@ impl BaseSpillDiskAction {
                     tidb_logutil::bg_logger().info(
                         "memory exceeds quota, spill to disk now.",
                         &[
-                            tidb_log::Field::new("consumed", tidb_log::Value::I64(t.bytes_consumed())),
-                            tidb_log::Field::new("quota", tidb_log::Value::I64(t.get_bytes_limit())),
+                            tidb_log::Field::int("consumed", t.bytes_consumed()),
+                            tidb_log::Field::int("quota", t.get_bytes_limit()),
                         ],
                     );
                     let test_wg = self.test_wg.clone();

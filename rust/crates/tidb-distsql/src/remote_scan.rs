@@ -41,6 +41,8 @@ pub struct PushdownStatementContext {
     pub memory: tidb_variable::mem_quota::StatementMemory,
     /// Go's TryCopLiteWorker permits only one inline reader per statement.
     pub cop_lite_worker: Arc<std::sync::atomic::AtomicBool>,
+    /// Go `DistSQLContext.OriginalSQL`.
+    pub original_sql: Option<Arc<str>>,
     /// Go `DistSQLContext.KVVars`.
     pub kv_vars: tidb_kv::KvVars,
     /// Go `DistSQLContext.EnabledRateLimitAction`.

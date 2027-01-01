@@ -23,7 +23,7 @@ use tidb_goruntime::sync::Mutex;
 
 use regex::Regex;
 use tidb_go_semver::Version;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::metapb;
 
 use crate::errors::{self, Result, ERR_VERSION_MISMATCH};
@@ -151,10 +151,10 @@ pub fn check_cluster_version(
         tidb_log::debug(
             "checking compatibility of store in cluster",
             &[
-                Field::new("ID", Value::U64(s.id)),
-                Field::new("TiFlash?", Value::Bool(tiflash)),
-                Field::new("address", Value::Str(s.address.clone())),
-                Field::new("version", Value::Str(s.version.clone())),
+                Field::uint("ID", s.id),
+                Field::bool("TiFlash?", tiflash),
+                Field::string("address", s.address.clone()),
+                Field::string("version", s.version.clone()),
             ],
         );
         if tiflash {
@@ -391,7 +391,7 @@ pub fn normalize_backup_version(version: &str) -> Option<Version> {
         Err(err) => {
             tidb_log::warn(
                 "cannot parse backup version",
-                &[Field::new("version", Value::Str(normalized.to_owned())), Field::new("error", Value::Str(err))],
+                &[Field::string("version", normalized), Field::string("error", err)],
             );
             None
         }
@@ -520,15 +520,15 @@ pub fn parse_server_info(src: &str) -> ServerInfo {
     let server_version = tidb_go_semver::new_version(&version_str).unwrap_or_else(|_| {
         tidb_log::warn(
             "fail to parse version, fallback to 0.0.0",
-            &[Field::new("version", Value::Str(version_str.clone()))],
+            &[Field::string("version", version_str.clone())],
         );
         tidb_go_semver::new("0.0.0")
     });
     tidb_log::info(
         "detect server version",
         &[
-            Field::new("type", Value::Str(server_type.to_string())),
-            Field::new("version", Value::Str(server_version.to_string())),
+            Field::string("type", server_type.to_string()),
+            Field::string("version", server_version.to_string()),
         ],
     );
     ServerInfo { server_type, server_version, has_tikv: false, next_gen }

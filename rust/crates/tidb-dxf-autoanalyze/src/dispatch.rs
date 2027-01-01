@@ -92,7 +92,7 @@ impl tidb_stats_handle_autoanalyze_exec::Dispatcher for Dispatcher {
         let session = sctx.dispatching_session();
         tidb_intest::assert_with_message(session.is_some(), "the session cannot show the statement of the task");
         let session = session.ok_or("the session cannot dispatch an auto analyze statement")?;
-        let table = session.stats_session().latest_table_meta_by_id(table_id).ok_or_else(|| does_not_exist(table_id))?;
+        let table = session.stats_session().get_latest_info_schema().table_info_by_id(table_id).ok_or_else(|| does_not_exist(table_id))?;
         let task_meta = new_task_meta(&table.read(), sql, params)?;
         self.run_as_task(session, task_meta)
     }
@@ -195,9 +195,9 @@ impl Dispatcher {
             fail_left_jobs(sctx, &task_meta, proc_id);
         }
         let mut fields = vec![
-            Field::new("taskID", Value::I64(task.id)),
+            Field::int("taskID", task.id),
             Field::string("taskKey", &task.key),
-            Field::new("adopted", Value::Bool(is_adopted)),
+            Field::bool("adopted", is_adopted),
             Field::string("sql", &task_meta.sql),
             Field::new("params", Value::Array(task_meta.params.iter().cloned().map(Value::Str).collect())),
             Field::duration("cost", start.elapsed()),
@@ -211,9 +211,10 @@ impl Dispatcher {
     /// from the storage into the stats cache.
     fn load_table_stats(&self, sctx: &dyn DispatchingSession, table_id: i64) -> Result<(), SqlExecError> {
         // Nothing to load for a table that is gone.
-        let Some(table) = sctx.stats_session().latest_table_meta_by_id(table_id) else { return Ok(()) };
+        let latest_schema = sctx.stats_session().get_latest_info_schema();
+        let Some(table) = latest_schema.table_info_by_id(table_id) else { return Ok(()) };
         let ids = table.read().physical_table_ids();
-        self.stats_cache.update(&ids)
+        Ok(self.stats_cache.update(&latest_schema, &ids)?)
     }
 }
 
@@ -357,7 +358,7 @@ fn fail_left_jobs(sctx: &dyn DispatchingSession, meta: &TaskMeta, proc_id: u64) 
     ) {
         tidb_stats_handle_logutil::stats_logger().warn(
             "fail the jobs left by an auto analyze task failed",
-            &[Field::new("tableID", Value::I64(meta.table_id)), tidb_logutil::zap_error(error)],
+            &[Field::int("tableID", meta.table_id), tidb_logutil::zap_error(error)],
         );
     }
 }

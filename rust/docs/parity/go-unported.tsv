@@ -116,7 +116,7 @@ func	pkg/server/internal/packetio	8
 func	pkg/server/internal/resultset	2
 func	pkg/server/internal/testserverclient	9
 func	pkg/server/internal/util	3
-func	pkg/session	34
+func	pkg/session	33
 func	pkg/session/syssession	3
 func	pkg/session/txninfo	4
 func	pkg/sessionctx/slowlogrule	1
@@ -185,9 +185,9 @@ func	pkg/util/importer	30
 func	pkg/util/injectfailpoint	2
 func	pkg/util/intest	2
 func	pkg/util/intset	1
-func	pkg/util/logutil	18
+func	pkg/util/logutil	17
 func	pkg/util/mathutil	1
-func	pkg/util/memory	18
+func	pkg/util/memory	17
 func	pkg/util/metricsutil	1
 func	pkg/util/mvmap	3
 func	pkg/util/partialjson	1
@@ -202,7 +202,7 @@ func	pkg/util/rowcodec	12
 func	pkg/util/serialization	3
 func	pkg/util/set	8
 func	pkg/util/stmtsummary	1
-func	pkg/util/stmtsummary/v2	21
+func	pkg/util/stmtsummary/v2	20
 func	pkg/util/stringutil	3
 func	pkg/util/sys/linux	1
 func	pkg/util/table-router	1
@@ -405,10 +405,10 @@ test	pkg/statistics/handle/handletest/initstats	8
 test	pkg/statistics/handle/handletest/lockstats	17
 test	pkg/statistics/handle/handletest/statstest	17
 test	pkg/statistics/handle/lockstats	11
-test	pkg/statistics/handle/storage	23
+test	pkg/statistics/handle/storage	8
 test	pkg/statistics/handle/syncload	4
 test	pkg/statistics/handle/updatetest	22
-test	pkg/statistics/handle/usage	12
+test	pkg/statistics/handle/usage	7
 test	pkg/statistics/handle/usage/collector	3
 test	pkg/statistics/handle/usage/indexusage	4
 test	pkg/statistics/handle/util	2

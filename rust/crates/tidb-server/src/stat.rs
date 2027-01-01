@@ -50,7 +50,7 @@ impl Statistics for ServerStatistics {
                 }
                 Err(error) => tidb_logutil::bg_logger().warn(
                     "Failed to parse TLS certificates to get server status",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                    &[tidb_log::Field::string("error", error)],
                 ),
             }
         }

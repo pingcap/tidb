@@ -308,9 +308,9 @@ impl Session {
                     }
                 });
                 let job = &mut run.jobs[index];
-                let sql = Field::new("dmlSQL", Value::Str(tidb_parser::normalize(&job.sql, self.redact_mode())));
+                let sql = Field::string("dmlSQL", tidb_parser::normalize(&job.sql, self.redact_mode()));
                 let [id, size] = [("jobID", job.job_id), ("jobSize", job.job_size)]
-                    .map(|(name, value)| Field::new(name, Value::U64(value as u64)));
+                    .map(|(name, value)| Field::uint(name, value as u64));
                 match outcome {
                     Ok(_) => {
                         self.logger().info("Non-transactional DML SQL finished successfully", &[id, size, sql]);
@@ -837,8 +837,8 @@ impl Session {
         cancelled: tidb_gocontext::CtxError,
     ) -> DriverError {
         let mut fields = vec![
-            Field::new("finished", Value::U64(run.next as u64)),
-            Field::new("total", Value::U64(run.jobs.len() as u64)),
+            Field::uint("finished", run.next as u64),
+            Field::uint("total", run.jobs.len()),
         ];
         let failed: Vec<Value> = run
             .jobs
@@ -901,8 +901,8 @@ impl Session {
                 self.logger().info(
                     "start a Non-transactional DML",
                     &[
-                        Field::new("job", Value::Str(job.describe(redact))),
-                        Field::new("totalJobCount", Value::U64(total as u64)),
+                        Field::string("job", job.describe(redact)),
+                        Field::uint("totalJobCount", total as u64),
                     ],
                 );
                 let text = format!("/* job {}/{total} */ {}", job.job_id, job.sql);
@@ -963,8 +963,8 @@ impl Session {
         self.logger().error(
             "Non-transactional DML failed",
             &[
-                Field::new("num_failed_jobs", Value::U64(failed.len() as u64)),
-                Field::new("failed_jobs", Value::Str(errors.clone())),
+                Field::uint("num_failed_jobs", failed.len()),
+                Field::string("failed_jobs", errors.clone()),
             ],
         );
         // Go `errStr[:min(500, len(errStr)-1)]`.

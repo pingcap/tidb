@@ -526,7 +526,7 @@ pub(super) fn create_table(
             };
             tidb_ddl_logutil::ddl_logger().info(
                 "Set TiFlash replica pd rule for partitioned table when creating",
-                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+                &[tidb_log::Field::int("tableID", info.id)],
             );
             configure_tiflash_pd_for_partitions(false, &definitions, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
@@ -537,7 +537,7 @@ pub(super) fn create_table(
         } else {
             tidb_ddl_logutil::ddl_logger().info(
                 "Set TiFlash replica pd rule when creating",
-                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id))],
+                &[tidb_log::Field::int("tableID", info.id)],
             );
             configure_tiflash_pd_for_table(info.id, count, &labels).map_err(|error| cancel_ddl_job(active, error))?;
         }

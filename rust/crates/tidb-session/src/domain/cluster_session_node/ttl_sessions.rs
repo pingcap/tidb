@@ -22,13 +22,15 @@ use tidb_ttl::session::Store;
 
 use super::sessions::ClusterStatsSessionContext;
 
+impl tidb_infoschema::LatestInfoSchema for ClusterStatsSessionContext {
+    fn get_latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {
+        self.with_session(|session| Ok(session.node.domain().catalog.get_latest())).expect("a pooled system session is open")
+    }
+}
+
 impl tidb_ttl::session::SessionContext for ClusterStatsSessionContext {
     fn get_store(&self) -> Store {
         self.with_session(|session| Ok(session.node.domain().region_store.clone())).ok().flatten()
-    }
-
-    fn get_latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {
-        self.with_session(|session| Ok(session.node.domain().catalog.get_latest())).expect("a pooled system session is open")
     }
 
     /// Go `txnManager.GetTxnInfoSchema()`: the transaction's schema, and the

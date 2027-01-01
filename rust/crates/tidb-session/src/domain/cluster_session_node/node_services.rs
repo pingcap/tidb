@@ -18,9 +18,7 @@
 //! the session layer ([`Domain::set_session_services`]), which owns the type.
 
 use std::sync::Arc;
-use tidb_goruntime::sync::RwLock;
 
-use tidb_executor::cluster_analyze_seam::ClusterAnalyze;
 use tidb_executor::cluster_config::ClusterConfigClient;
 use tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient;
 use tidb_executor::cluster_peer::ClusterPeerClient;
@@ -29,10 +27,8 @@ use tidb_executor::PlanCacheInvalidation;
 use super::Domain;
 
 /// The node's session-layer services.
+#[derive(Default)]
 pub struct NodeServices {
-    /// The route an `ANALYZE TABLE` takes; see
-    /// `tidb_executor::cluster_analyze_seam`.
-    analyze: RwLock<Arc<dyn ClusterAnalyze>>,
     /// The instance plan cache, for the node's lifetime: independent of each
     /// connection's rebuilt catalog.
     pub plan_cache_invalidation: Arc<PlanCacheInvalidation>,
@@ -46,18 +42,6 @@ pub struct NodeServices {
 }
 
 impl NodeServices {
-    /// Services over `analyze`, with no cluster clients.
-    #[must_use]
-    pub fn new(analyze: Arc<dyn ClusterAnalyze>) -> Self {
-        Self {
-            analyze: RwLock::new(analyze),
-            plan_cache_invalidation: Arc::default(),
-            cluster_config: None,
-            cluster_diagnostics: None,
-            cluster_peer: None,
-        }
-    }
-
     /// Binds outgoing cluster administration to the process RPC owner.
     #[must_use]
     pub fn with_cluster_peer_client(mut self, client: Arc<ClusterPeerClient>) -> Self {
@@ -77,17 +61,6 @@ impl NodeServices {
     pub fn with_cluster_diagnostics_client(mut self, client: Arc<ClusterDiagnosticsClient>) -> Self {
         self.cluster_diagnostics = Some(client);
         self
-    }
-
-    /// The node's ANALYZE client.
-    pub fn analyze(&self) -> Arc<dyn ClusterAnalyze> {
-        Arc::clone(&self.analyze.read().unwrap_or_else(std::sync::PoisonError::into_inner))
-    }
-
-    /// Replaces the node's ANALYZE client.
-    #[cfg(test)]
-    pub fn set_analyze(&self, analyze: Arc<dyn ClusterAnalyze>) {
-        *self.analyze.write().unwrap_or_else(std::sync::PoisonError::into_inner) = analyze;
     }
 
     /// Binds these services to `domain`; a node binds them once, as it is built.

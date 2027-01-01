@@ -205,9 +205,9 @@ impl<C: ?Sized + 'static> Manager<C> {
         tidb_logutil::bg_logger().info(
             "acquire cross keyspace runtime",
             &[
-                tidb_log::Field::new("targetKS", tidb_log::Value::Str(ks.to_owned())),
-                tidb_log::Field::new("holderID", tidb_log::Value::Str(holder_id.to_owned())),
-                tidb_log::Field::new("activeHolderCount", tidb_log::Value::I64(holder_count as i64)),
+                tidb_log::Field::string("targetKS", ks),
+                tidb_log::Field::string("holderID", holder_id),
+                tidb_log::Field::int("activeHolderCount", holder_count as i64),
             ],
         );
         Ok(Arc::new(RuntimeHandle {
@@ -326,9 +326,9 @@ impl<C: ?Sized + 'static> Manager<C> {
                     tidb_logutil::bg_logger().warn(
                         "cross keyspace runtime already acquired",
                         &[
-                            tidb_log::Field::new("targetKS", tidb_log::Value::Str(ks.to_owned())),
-                            tidb_log::Field::new("holderID", tidb_log::Value::Str(holder_id.to_owned())),
-                            tidb_log::Field::new("activeHolderCount", tidb_log::Value::I64(holder_count as i64)),
+                            tidb_log::Field::string("targetKS", ks),
+                            tidb_log::Field::string("holderID", holder_id),
+                            tidb_log::Field::int("activeHolderCount", holder_count as i64),
                         ],
                     );
                     return Err(format!(
@@ -443,9 +443,9 @@ impl<C: ?Sized + 'static> Manager<C> {
         tidb_logutil::bg_logger().info(
             "release cross keyspace runtime",
             &[
-                tidb_log::Field::new("targetKS", tidb_log::Value::Str(handle.target_ks.clone())),
-                tidb_log::Field::new("holderID", tidb_log::Value::Str(handle.holder_id.clone())),
-                tidb_log::Field::new("activeHolderCount", tidb_log::Value::I64(holder_count as i64)),
+                tidb_log::Field::string("targetKS", handle.target_ks.clone()),
+                tidb_log::Field::string("holderID", handle.holder_id.clone()),
+                tidb_log::Field::int("activeHolderCount", holder_count as i64),
             ],
         );
         if should_close {
@@ -552,11 +552,8 @@ impl<C: ?Sized + 'static> Manager<C> {
             tidb_logutil::bg_logger().info(
                 "evict idle cross keyspace runtime",
                 &[
-                    tidb_log::Field::new("targetKS", tidb_log::Value::Str(ks.clone())),
-                    tidb_log::Field::new(
-                        "idleTimeout",
-                        tidb_log::Value::Duration(idle_timeout.as_nanos() as i64),
-                    ),
+                    tidb_log::Field::string("targetKS", ks.clone()),
+                    tidb_log::Field::duration("idleTimeout", idle_timeout),
                 ],
             );
             self.close_entry(&ks, id);

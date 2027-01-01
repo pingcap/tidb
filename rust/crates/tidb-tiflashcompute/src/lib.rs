@@ -192,10 +192,7 @@ pub fn init_global_topo_fetcher(
 fn log(message: &str, detail: &str) {
     tidb_log::info(
         message,
-        &[tidb_log::Field::new(
-            "topology",
-            tidb_log::Value::Str(detail.to_owned()),
-        )],
+        &[tidb_log::Field::string("topology", detail)],
     );
 }
 fn http_error() -> TopologyError {

@@ -139,12 +139,9 @@ impl UserResource {
             tidb_logutil::bg_logger().error(
                 "the maximum allowed connections exceeded",
                 &[
-                    tidb_log::Field::new("user", tidb_log::Value::Str(login.clone())),
-                    tidb_log::Field::new("max-user-connections", tidb_log::Value::U64(u64::from(limit))),
-                    tidb_log::Field::new(
-                        "error",
-                        tidb_log::Value::Str(tidb_server_err::ERR_CON_COUNT.to_string()),
-                    ),
+                    tidb_log::Field::string("user", login.clone()),
+                    tidb_log::Field::uint("max-user-connections", limit),
+                    tidb_log::Field::string("error", tidb_server_err::ERR_CON_COUNT.to_string()),
                 ],
             );
             return Err(too_many_user_connections(&login));

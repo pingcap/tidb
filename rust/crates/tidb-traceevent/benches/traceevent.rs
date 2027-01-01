@@ -20,7 +20,7 @@ use tidb_jemalloc as _;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_traceevent::{
     enable, get_flight_recorder, set_mode, start_log_flight_recorder, trace_event,
     FlightRecorderConfig, MODE_FULL, MODE_OFF, TXN_LIFECYCLE,
@@ -64,8 +64,8 @@ fn run(name: &str, mode: &str) {
                 "benchmark-enabled"
             },
             vec![
-                Field::new("key", Value::Str("value".to_owned())),
-                Field::new("iteration", Value::I64(iteration as i64)),
+                Field::string("key", "value"),
+                Field::int("iteration", iteration as i64),
             ],
         );
         black_box(());

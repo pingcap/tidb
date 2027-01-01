@@ -32,8 +32,8 @@ use tikv_client::kv::{ReplicaReadConfig, ReplicaReadType};
 use tikv_client::StoreAddr;
 
 use super::log_fields::{
-    build_exceeds_bound_diag_fields, format_ranges, int, key_field, lock_info_text, log_out_of_bound_location,
-    range_issues_field, region_error_text, region_of, stack, task_text, time_cop_task_text, uint,
+    build_exceeds_bound_diag_fields, format_ranges, key_field, lock_info_text, log_out_of_bound_location,
+    range_issues_field, region_error_text, region_of, stack, task_text, time_cop_task_text, 
     MAX_EXCEEDS_BOUND_RETRIES,
 };
 use super::native_transport::{
@@ -127,8 +127,8 @@ pub(super) fn build_cop_tasks<S: NativeCopStore + ?Sized>(
             "buildCopTasks takes too much time",
             &[
                 tidb_log::Field::duration("elapsed", elapsed),
-                int("range len", ranges.len()),
-                int("task len", tasks.len()),
+                tidb_log::Field::int("range len", ranges.len()),
+                tidb_log::Field::int("task len", tasks.len()),
             ],
         );
     }
@@ -150,7 +150,7 @@ fn trace_build_ranges(
     let key = |key: &[u8]| {
         if tidb_redact::need_redact() { Value::Str("?".to_owned()) } else { Value::Binary(key.to_vec()) }
     };
-    let mut formatted = vec![int("count", ranges.len())];
+    let mut formatted = vec![tidb_log::Field::int("count", ranges.len())];
     if !ranges.is_empty() {
         let ranges = ranges.iter().map(|range| {
             let range = range.borrow();
@@ -163,9 +163,9 @@ fn trace_build_ranges(
         TraceCategory::KV_REQUEST,
         "copr.build_ranges",
         vec![
-            Field::new("connID", Value::U64(metadata.connection_id)),
-            Field::new("connAlias", Value::Str(metadata.connection_alias.clone())),
-            int("rangeCount", ranges.len()),
+            Field::uint("connID", metadata.connection_id),
+            Field::string("connAlias", metadata.connection_alias.clone()),
+            tidb_log::Field::int("rangeCount", ranges.len()),
             Field::new("ranges", Value::Object(formatted)),
         ],
     );
@@ -204,7 +204,7 @@ pub(crate) fn reorder_ranges(ranges: &[impl Borrow<KeyRange>]) -> Vec<KeyRange> 
     tidb_logutil::bg_logger().error(
         "key ranges not monotonic, reorder before BatchLocateKeyRanges",
         &[
-            int("rangeCount", owned.len()),
+            tidb_log::Field::int("rangeCount", owned.len()),
             format_ranges(&owned.clone().into()),
             stack(),
             range_issues_field("rangeIssues", range_issues(owned.iter())),
@@ -804,14 +804,14 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 tidb_logutil::bg_logger().warn(
                     "Retrying persists-after-skipBuckets request range exceeds bound",
                     &[
-                        uint("connID", metadata.connection_id),
+                        tidb_log::Field::uint("connID", metadata.connection_id),
                         tidb_log::Field::string("connAlias", metadata.connection_alias.clone()),
-                        uint("txnStartTS", metadata.start_ts),
-                        uint("regionID", region.0),
-                        uint("regionVer", region.2),
-                        uint("regionConfVer", region.1),
-                        int("retry", retry as usize + 1),
-                        int("maxRetry", MAX_EXCEEDS_BOUND_RETRIES as usize),
+                        tidb_log::Field::uint("txnStartTS", metadata.start_ts),
+                        tidb_log::Field::uint("regionID", region.0),
+                        tidb_log::Field::uint("regionVer", region.2),
+                        tidb_log::Field::uint("regionConfVer", region.1),
+                        tidb_log::Field::int("retry", retry as usize + 1),
+                        tidb_log::Field::int("maxRetry", MAX_EXCEEDS_BOUND_RETRIES as usize),
                     ],
                 );
                 format!(
@@ -844,15 +844,15 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         }
         let region = region_of(task);
         let mut fields = vec![
-            uint("connID", metadata.connection_id),
+            tidb_log::Field::uint("connID", metadata.connection_id),
             tidb_log::Field::string("connAlias", metadata.connection_alias.clone()),
-            uint("txnStartTS", metadata.start_ts),
-            uint("regionID", region.0),
-            uint("regionVer", region.2),
-            uint("regionConfVer", region.1),
-            uint("bucketsVer", task.buckets_version),
-            uint("latestBucketsVer", response.latest_buckets_version),
-            int("rangeNums", task.ranges.len()),
+            tidb_log::Field::uint("txnStartTS", metadata.start_ts),
+            tidb_log::Field::uint("regionID", region.0),
+            tidb_log::Field::uint("regionVer", region.2),
+            tidb_log::Field::uint("regionConfVer", region.1),
+            tidb_log::Field::uint("bucketsVer", task.buckets_version),
+            tidb_log::Field::uint("latestBucketsVer", response.latest_buckets_version),
+            tidb_log::Field::int("rangeNums", task.ranges.len()),
             tidb_log::Field::string("storeAddr", task.store_addr.as_str()),
             tidb_log::Field::string("error", other_error.clone()),
         ];
@@ -1035,7 +1035,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             if any_response {
                 tidb_logutil::bg_logger().error(
                     "response of batched task missing",
-                    &[&[uint("id", task.task_id)][..], &batched_task_fields(metadata.start_ts, &task)].concat(),
+                    &[&[tidb_log::Field::uint("id", task.task_id)][..], &batched_task_fields(metadata.start_ts, &task)].concat(),
                 );
             }
             fallback += 1;
@@ -1083,9 +1083,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             tidb_logutil::bg_logger().debug(
                 "tikv reports `BucketVersionNotMatch` for batched cop task",
                 &[
-                    uint("latest bucket version", mismatch.version),
-                    uint("request bucket version", task.buckets_version),
-                    uint("regionID", task.region_id),
+                    tidb_log::Field::uint("latest bucket version", mismatch.version),
+                    tidb_log::Field::uint("request bucket version", task.buckets_version),
+                    tidb_log::Field::uint("regionID", task.region_id),
                 ],
             );
             shared
@@ -1378,12 +1378,12 @@ fn batched_task_fields(start_ts: u64, task: &CopTask) -> [tidb_log::Field; 9] {
     let region = region_of(task);
     let (start, end) = first_start_and_last_end(task);
     [
-        uint("txnStartTS", start_ts),
-        uint("regionID", region.0),
-        uint("regionVer", region.2),
-        uint("regionConfVer", region.1),
-        uint("bucketsVer", task.buckets_version),
-        int("rangeNums", task.ranges.len()),
+        tidb_log::Field::uint("txnStartTS", start_ts),
+        tidb_log::Field::uint("regionID", region.0),
+        tidb_log::Field::uint("regionVer", region.2),
+        tidb_log::Field::uint("regionConfVer", region.1),
+        tidb_log::Field::uint("bucketsVer", task.buckets_version),
+        tidb_log::Field::int("rangeNums", task.ranges.len()),
         key_field("firstRangeStartKey", start),
         key_field("lastRangeEndKey", end),
         tidb_log::Field::string("storeAddr", task.store_addr.as_str()),

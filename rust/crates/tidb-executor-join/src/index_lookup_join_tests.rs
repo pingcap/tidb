@@ -197,9 +197,9 @@ fn test_index_join_inner_result_cleanup() {
             if next_calls == 1 {
                 chk.append_datum(0, &Datum::Int(1));
                 if mode == "oom" {
-                    let killer = Arc::new(tidb_sqlkiller::SqlKiller::default());
                     tracker.set_bytes_limit(1);
-                    tracker.set_action_on_exceed(Some(Arc::new(tidb_memory::PanicOnExceed::new(killer))));
+                    let killer = Arc::clone(&tracker.killer);
+                    tracker.set_action_on_exceed(Some(Arc::new(tidb_memory::PanicOnExceed::new(killer, 1, None))));
                 }
             }
             Ok(())
@@ -208,10 +208,8 @@ fn test_index_join_inner_result_cleanup() {
         match mode {
             "oom" => {
                 // The real List.add -> Tracker.consume -> PanicOnExceed path.
-                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _ = shared.fetch_inner_results(&mut inner, max_rows, None);
-                }));
-                assert!(panicked.is_err(), "{mode}");
+                let error = shared.fetch_inner_results(&mut inner, max_rows, None).err().unwrap();
+                assert!(error.error_string().contains("memory limit for a single SQL query"), "{mode}: {error:?}");
             }
             "error" => {
                 let error = shared.fetch_inner_results(&mut inner, max_rows, None).err().unwrap();

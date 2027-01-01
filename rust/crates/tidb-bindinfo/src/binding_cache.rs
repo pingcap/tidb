@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tidb_goruntime::sync::{Mutex, RwLock};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use tidb_driver_error::DriverError;
 
@@ -424,13 +424,13 @@ impl BindingCacheUpdater {
         let has_new_binding = matches!(loaded, Ok(true));
         if full_load || cache_size_change || has_new_binding {
             let mut fields = vec![
-                Field::new("fullLoad", Value::Bool(full_load)),
-                Field::new("fromRemote", Value::Bool(from_remote)),
-                Field::new("cacheSizeChange", Value::Bool(cache_size_change)),
-                Field::new("hasNewBinding", Value::Bool(has_new_binding)),
-                Field::new("cacheCapacity", Value::I64(self.mem_capacity())),
-                Field::new("cacheUsage", Value::I64(self.mem_usage())),
-                Field::new("cachedBindingNum", Value::I64(self.size() as i64)),
+                Field::bool("fullLoad", full_load),
+                Field::bool("fromRemote", from_remote),
+                Field::bool("cacheSizeChange", cache_size_change),
+                Field::bool("hasNewBinding", has_new_binding),
+                Field::int("cacheCapacity", self.mem_capacity()),
+                Field::int("cacheUsage", self.mem_usage()),
+                Field::int("cachedBindingNum", self.size() as i64),
                 Field::duration("duration", begin.elapsed()),
             ];
             fields.extend(loaded.as_ref().err().map(tidb_logutil::zap_error));

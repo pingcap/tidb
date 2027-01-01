@@ -336,7 +336,7 @@ pub(crate) fn open_table_read<'a>(
         read.dag.into().attach(&mut builder);
         builder.set_cacheable(read.cacheable);
         let request = send_request(statement, &mut builder)?;
-        let result = tidb_distsql::select_with_runtime_stats_over_client(
+        let result = tidb_distsql::select_with_runtime_stats(
             client,
             &request,
             SelectInput { in_restricted_sql: statement.request.in_restricted_sql, ..SelectInput::default() },
@@ -347,8 +347,7 @@ pub(crate) fn open_table_read<'a>(
                 .with_time_zone(statement.time_zone.clone()),
             cop_plan_ids,
             read.root_plan_id,
-        )
-        .map_err(|error| error.to_string())?;
+        );
         Ok(result
             .into_select_iter(intermediate_output_types)
             .with_dist_sql_stats(statement.dist_sql_stats.clone())
@@ -390,6 +389,10 @@ fn send_request(
         .with_cop_lite_worker(Arc::clone(&statement.cop_lite_worker))
         .with_session_mem_tracker(Arc::clone(statement.memory.session_tracker()), statement.enabled_rate_limit_action)
         .with_rpc_interceptor(statement.rpc_interceptor.clone());
+    let request = match log_cop_meet_lock(request.metadata().start_ts, statement.original_sql.as_ref()) {
+        Some(event_cb) => request.with_event_callback(event_cb),
+        None => request,
+    };
     if request.metadata().store_type != tidb_kv::StoreType::TiFlash {
         return Ok(request.with_kv_context(kv_context));
     }
@@ -398,6 +401,26 @@ fn send_request(
     Ok(request.with_kv_context(kv_context).with_append_warning(tidb_kv::AppendWarning(Arc::new(move |warning| {
         warnings.append_warning(warning);
     }))))
+}
+
+/// Go `distsql.Select`'s `eventCb`, for a server that logs at the debug level.
+fn log_cop_meet_lock(start_ts: u64, original_sql: Option<&Arc<str>>) -> Option<tidb_trxevents::EventCallback> {
+    if !tidb_logutil::bg_logger().enabled(tidb_log::Level::Debug) {
+        return None;
+    }
+    let original_sql = original_sql.cloned();
+    Some(Arc::new(move |event| {
+        if let Some(lock) = event.get_cop_meet_lock().and_then(|event| event.lock_info.as_deref()) {
+            tidb_logutil::bg_logger().debug(
+                "coprocessor encounters lock",
+                &[
+                    tidb_log::Field::uint("startTS", start_ts),
+                    tidb_log::Field::string("lock", tidb_copr::cop_paging::lock_info_text(lock)),
+                    tidb_log::Field::string("stmt", original_sql.as_deref().unwrap_or_default()),
+                ],
+            );
+        }
+    }))
 }
 
 /// Go copIteratorWorker/liteCopIteratorWorker turns task panics into errors.
@@ -461,33 +484,17 @@ mod tests {
     #[test]
     fn a_table_read_sends_the_statements_paging_byte_budget_and_tiflash_replica_read() {
         use tidb_proto::tipb::{DagRequest, ExecType, TableScan};
-        #[derive(Debug, Default)]
-        struct Capture(tidb_goruntime::sync::Mutex<Vec<(u64, tidb_tiflash::ReplicaRead, Option<String>)>>);
-        struct Done;
-        impl tidb_kv::Response for Done {
-            fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
-                Ok(None)
-            }
-            fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
-                Ok(())
-            }
-        }
-        impl tidb_kv::Client for Capture {
-            fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-                let metadata = request.metadata();
-                let ctx = request.kv_context().trace_context().unwrap_or_default();
-                let threads = tikv_client::trace::outgoing_metadata_from_context(&ctx)
-                    .iter()
-                    .find(|(key, _)| *key == "tidb_max_tiflash_threads")
-                    .map(|(_, value)| value.clone());
-                self.0.lock().unwrap().push((metadata.paging.size_bytes, metadata.tiflash_replica_read, threads));
-                Box::new(Done)
-            }
-            fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
-                true
-            }
-        }
-        let client = Capture::default();
+        let sent = tidb_goruntime::sync::Mutex::new(Vec::new());
+        let client = tidb_kv::mock::Client(|request: &tidb_kv::TransportRequest| {
+            let metadata = request.metadata();
+            let ctx = request.kv_context().trace_context().unwrap_or_default();
+            let threads = tikv_client::trace::outgoing_metadata_from_context(&ctx)
+                .iter()
+                .find(|(key, _)| *key == "tidb_max_tiflash_threads")
+                .map(|(_, value)| value.clone());
+            sent.lock().unwrap().push((metadata.paging.size_bytes, metadata.tiflash_replica_read, threads));
+            tidb_kv::mock::response([])
+        });
         let ctx = crate::StmtContext::for_query();
         let mut statement = crate::remote_scan::pushdown_statement_context(&ctx);
         statement.request.paging.size_bytes = 4_194_304;
@@ -519,9 +526,51 @@ mod tests {
         );
         let policy = tidb_tiflash::ReplicaRead::ClosestReplicas;
         assert_eq!(
-            *client.0.lock().unwrap(),
+            *sent.lock().unwrap(),
             [(4_194_304, policy, None), (4_194_304, policy, Some("8".to_owned()))]
         );
+    }
+
+    /// Go `distsql.Select`'s `eventCb`: the debug log of a lock that a read
+    /// meets names the read's start TS and the statement.
+    #[test]
+    fn a_table_read_logs_the_lock_it_meets_with_its_statement() {
+        use tidb_proto::tipb::{DagRequest, ExecType, TableScan};
+        let _guard = tidb_logutil::global_logger_test_guard();
+        let path = tidb_logutil::capture_log("cop-meet-lock");
+        tidb_logutil::set_level("debug").unwrap();
+        let client = tidb_kv::mock::Client(|request: &tidb_kv::TransportRequest| {
+            let lock = tidb_proto::KvrpcLockInfo { lock_version: 41, ..Default::default() };
+            request.event_callback().expect("the request's event callback")(tidb_trxevents::wrap_cop_meet_lock(Some(
+                Arc::new(tidb_trxevents::CopMeetLock { lock_info: Some(Arc::new(lock)) }),
+            )));
+            tidb_kv::mock::response([])
+        });
+        let mut statement = crate::remote_scan::pushdown_statement_context(&crate::StmtContext::for_query());
+        statement.original_sql = Some("select b from locked_rows".into());
+        let dag = DagRequest {
+            executors: vec![tidb_proto::tipb::Executor {
+                tbl_scan: Some(TableScan::default()),
+                ..crate::dag_request::go_executor(ExecType::TypeTableScan)
+            }],
+            output_offsets: vec![0],
+            ..Default::default()
+        };
+        let ranges = tidb_kv::PartitionedKeyRanges::new_non_partitioned(vec![tidb_kv::KeyRange {
+            start_key: tidb_kv::Key::from_bytes(b"a".to_vec()),
+            end_key: tidb_kv::Key::from_bytes(b"b".to_vec()),
+        }]);
+        let _ = open_table_read(
+            &client,
+            &statement,
+            TableRead::new(&statement, dag, ranges, 77, vec![FieldType::new(FieldTypeCode::LongLong)]),
+        );
+        tidb_logutil::set_level("info").unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        let line = log.lines().find(|line| line.contains("coprocessor encounters lock")).expect("the lock's log");
+        for field in ["[DEBUG]", "[startTS=77]", "lock_version:41", "[stmt=\"select b from locked_rows\"]"] {
+            assert!(line.contains(field), "{field}: {line}");
+        }
     }
 
     /// Go TestIssue54969: a combined Scan -> Limit request uses the

@@ -58,7 +58,7 @@ pub struct KvExecDetails {
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::runtime_stats::{DurationWithAddr, Percentile};
 
@@ -633,10 +633,7 @@ fn merge_scan_detail(dst: &mut Option<ScanDetail>, src: Option<&ScanDetail>) {
 
 fn push_zap_duration_field(fields: &mut Vec<Field>, key: &str, duration: Duration) {
     if duration > Duration::ZERO {
-        fields.push(Field::new(
-            key,
-            Value::Str(format!("{}s", format_seconds(duration))),
-        ));
+        fields.push(Field::string(key, format!("{}s", format_seconds(duration))));
     }
 }
 
@@ -809,30 +806,18 @@ impl ExecDetails {
             self.cop_exec_details.backoff_time,
         );
         if self.request_count > 0 {
-            fields.push(Field::new(
-                REQUEST_COUNT_STR.to_ascii_lowercase(),
-                Value::Str(self.request_count.to_string()),
-            ));
+            fields.push(Field::string(REQUEST_COUNT_STR.to_ascii_lowercase(), self.request_count.to_string()));
         }
         if let Some(scan) = &self.cop_exec_details.scan_detail {
             if scan.total_keys > 0 {
-                fields.push(Field::new(
-                    TOTAL_KEYS_STR.to_ascii_lowercase(),
-                    Value::Str(scan.total_keys.to_string()),
-                ));
+                fields.push(Field::string(TOTAL_KEYS_STR.to_ascii_lowercase(), scan.total_keys.to_string()));
             }
             if scan.processed_keys > 0 {
-                fields.push(Field::new(
-                    PROCESS_KEYS_STR.to_ascii_lowercase(),
-                    Value::Str(scan.processed_keys.to_string()),
-                ));
+                fields.push(Field::string(PROCESS_KEYS_STR.to_ascii_lowercase(), scan.processed_keys.to_string()));
             }
         }
         if let Some(details) = self.read_pool_task_details.as_ref().filter(|details| !details.is_empty()) {
-            fields.push(Field::new(
-                READ_POOL_TASK_DETAILS_STR.to_ascii_lowercase(),
-                Value::Str(details.to_string()),
-            ));
+            fields.push(Field::string(READ_POOL_TASK_DETAILS_STR.to_ascii_lowercase(), details.to_string()));
         }
         if let Some(commit) = &self.commit_detail {
             push_zap_duration_field(&mut fields, "prewrite_time", commit.prewrite_time);
@@ -846,41 +831,41 @@ impl ExecDetails {
                 );
             }
             if !commit.detail.prewrite_backoff_types.is_empty() {
-                fields.push(Field::new(
+                fields.push(Field::string(
                     format!("Prewrite_{BACKOFF_TYPES_STR}"),
-                    Value::Str(format_go_string_slice(
+                    format_go_string_slice(
                         &commit.detail.prewrite_backoff_types,
-                    )),
+                    ),
                 ));
             }
             if !commit.detail.commit_backoff_types.is_empty() {
-                fields.push(Field::new(
+                fields.push(Field::string(
                     format!("Commit_{BACKOFF_TYPES_STR}"),
-                    Value::Str(format_go_string_slice(&commit.detail.commit_backoff_types)),
+                    format_go_string_slice(&commit.detail.commit_backoff_types),
                 ));
             }
             if commit.detail.slowest_prewrite.request_total_time > Duration::ZERO {
-                fields.push(Field::new(
+                fields.push(Field::string(
                     SLOWEST_PREWRITE_RPC_DETAIL_STR,
-                    Value::Str(format!(
+                    format!(
                         "total:{}s, region_id: {}, store: {}, {}}}",
                         format_seconds_3(commit.detail.slowest_prewrite.request_total_time),
                         commit.detail.slowest_prewrite.region,
                         commit.detail.slowest_prewrite.store_address,
                         commit.detail.slowest_prewrite.exec_details,
-                    )),
+                    ),
                 ));
             }
             if commit.detail.commit_primary.request_total_time > Duration::ZERO {
-                fields.push(Field::new(
+                fields.push(Field::string(
                     COMMIT_PRIMARY_RPC_DETAIL_STR,
-                    Value::Str(format!(
+                    format!(
                         "{{total:{}s, region_id: {}, store: {}, {}}}",
                         format_seconds_3(commit.detail.commit_primary.request_total_time),
                         commit.detail.commit_primary.region,
                         commit.detail.commit_primary.store_address,
                         commit.detail.commit_primary.exec_details,
-                    )),
+                    ),
                 ));
             }
             if commit.resolve_lock.resolve_lock_time_ns > 0 {
@@ -896,28 +881,16 @@ impl ExecDetails {
                 commit.local_latch_time,
             );
             if commit.write_keys > 0 {
-                fields.push(Field::new(
-                    "write_keys",
-                    Value::I64(commit.write_keys as i64),
-                ));
+                fields.push(Field::int("write_keys", commit.write_keys as i64));
             }
             if commit.write_size > 0 {
-                fields.push(Field::new(
-                    "write_size",
-                    Value::I64(commit.write_size as i64),
-                ));
+                fields.push(Field::int("write_size", commit.write_size as i64));
             }
             if commit.prewrite_region_num > 0 {
-                fields.push(Field::new(
-                    "prewrite_region",
-                    Value::I64(i64::from(commit.prewrite_region_num)),
-                ));
+                fields.push(Field::int("prewrite_region", commit.prewrite_region_num));
             }
             if commit.transaction_retry > 0 {
-                fields.push(Field::new(
-                    "txn_retry",
-                    Value::I64(commit.transaction_retry as i64),
-                ));
+                fields.push(Field::int("txn_retry", commit.transaction_retry as i64));
             }
         }
         fields
@@ -974,32 +947,17 @@ impl CopTasksDetails {
             return Vec::new();
         }
         let mut fields = Vec::with_capacity(10);
-        fields.push(Field::new("num_cop_tasks", Value::I64(self.num_cop_tasks)));
+        fields.push(Field::int("num_cop_tasks", self.num_cop_tasks));
         let (avg, p90, max) = self.process_time_stats.format_float_fields();
-        fields.push(Field::new(
-            "process_avg_time",
-            Value::Str(format!("{avg}s")),
-        ));
-        fields.push(Field::new(
-            "process_p90_time",
-            Value::Str(format!("{p90}s")),
-        ));
-        fields.push(Field::new(
-            "process_max_time",
-            Value::Str(format!("{max}s")),
-        ));
-        fields.push(Field::new(
-            "process_max_addr",
-            Value::Str(self.process_time_stats.max_address.clone()),
-        ));
+        fields.push(Field::string("process_avg_time", format!("{avg}s")));
+        fields.push(Field::string("process_p90_time", format!("{p90}s")));
+        fields.push(Field::string("process_max_time", format!("{max}s")));
+        fields.push(Field::string("process_max_addr", self.process_time_stats.max_address.clone()));
         let (avg, p90, max) = self.wait_time_stats.format_float_fields();
-        fields.push(Field::new("wait_avg_time", Value::Str(format!("{avg}s"))));
-        fields.push(Field::new("wait_p90_time", Value::Str(format!("{p90}s"))));
-        fields.push(Field::new("wait_max_time", Value::Str(format!("{max}s"))));
-        fields.push(Field::new(
-            "wait_max_addr",
-            Value::Str(self.wait_time_stats.max_address.clone()),
-        ));
+        fields.push(Field::string("wait_avg_time", format!("{avg}s")));
+        fields.push(Field::string("wait_p90_time", format!("{p90}s")));
+        fields.push(Field::string("wait_max_time", format!("{max}s")));
+        fields.push(Field::string("wait_max_addr", self.wait_time_stats.max_address.clone()));
         fields
     }
 }

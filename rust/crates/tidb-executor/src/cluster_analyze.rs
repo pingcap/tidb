@@ -151,8 +151,8 @@ pub fn index_state_analyzable(index: &IndexInfo, enable_ddl_analyze_exec_opt: bo
 /// table itself for a special global index, each partition in turn for a
 /// multi-valued one. The keys are summarized by the store through
 /// `AnalyzeIndexReq` (Go `analyzeIndexPushdown`).
-pub(crate) fn analyze_independent_index_with_progress<S>(
-    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
+pub(crate) fn analyze_independent_index_with_progress(
+    client: &dyn tidb_kv::Client,
     physical_id: i64,
     index: &IndexInfo,
     statement: &AnalyzeStatement,
@@ -161,16 +161,13 @@ pub(crate) fn analyze_independent_index_with_progress<S>(
     killer: &tidb_sqlkiller::SqlKiller,
     resource_group: &str,
     progress: &dyn Fn(i64),
-) -> Result<AnalyzeReport, AnalyzeError>
-where
-    S: tidb_store_driver_txn::transaction::StoreClient,
-{
+) -> Result<AnalyzeReport, AnalyzeError> {
     let num_topn = statement.options.histogram.num_top_n as u32;
     let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
     let _cancel_guard = sampling::SamplingCancellation::start(killer, cancellation.clone())?;
     // Go `buildAnalyzeIndexPushdown`.
     let exec = crate::analyze_idx::AnalyzeIndexExec {
-        opener,
+        client,
         physical_id,
         index_id: index.id,
         num_columns: index.columns.len(),

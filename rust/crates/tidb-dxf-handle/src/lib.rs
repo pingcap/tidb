@@ -34,7 +34,7 @@ use tidb_dxf::{ExtraParams, Task, TaskBase, TaskType, TASK_STATE_FAILED, TASK_ST
 use tidb_dxf_storage::{get_dxf_svc_task_mgr, get_task_manager, StorageError};
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{Context, CtxError};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 /// Go `checkTaskFinishInterval`.
 pub static CHECK_TASK_FINISH_INTERVAL: RwLock<Duration> = RwLock::new(Duration::from_millis(300));
@@ -105,7 +105,7 @@ pub fn notify_task_change() {
 #[must_use]
 pub fn new_sample_err_verbose_logger(fields: &[Field]) -> tidb_logutil::SampledLogger {
     let mut all_fields = Vec::with_capacity(fields.len() + 1);
-    all_fields.push(Field::new(tidb_logutil::LOG_FIELD_CATEGORY, Value::Str(DXF_LOG_CATEGORY.into())));
+    all_fields.push(Field::string(tidb_logutil::LOG_FIELD_CATEGORY, DXF_LOG_CATEGORY));
     all_fields.extend_from_slice(fields);
     tidb_logutil::sample_err_verbose_logger_factory(SAMPLE_LOG_TICK, SAMPLE_LOG_FIRST, all_fields)()
 }
@@ -202,7 +202,7 @@ pub fn wait_task_done_or_paused(ctx: &Context, id: i64) -> Result<()> {
 /// The task was reverted or failed, `ctx` ended, or the task manager
 /// failed.
 pub fn wait_task_done_or_paused_with_result(ctx: &Context, id: i64) -> Result<Task> {
-    let logger = tidb_logutil::bg_logger().with_fields(&[Field::new("task-id", Value::I64(id))]);
+    let logger = tidb_logutil::bg_logger().with_fields(&[Field::int("task-id", id)]);
     wait_task(ctx, id, |t| t.is_done() || t.state == TASK_STATE_PAUSED)?;
     let task_manager = get_dxf_svc_task_mgr()?;
     let found = task_manager.get_task_by_id_with_history(ctx, id)?;
@@ -211,7 +211,7 @@ pub fn wait_task_done_or_paused_with_result(ctx: &Context, id: i64) -> Result<Ta
         Ok(found)
     } else if found.base.state == TASK_STATE_REVERTED {
         let error = found.error.as_ref().map_or_else(String::new, ToString::to_string);
-        logger.error("task reverted", &[Field::new("error", Value::Str(error))]);
+        logger.error("task reverted", &[Field::string("error", error)]);
         match &found.error {
             Some(error) => Err(HandleError::Task(Arc::clone(error))),
             None => Err(task_stopped(format!("task stopped with state {}", found.base.state))),
@@ -255,8 +255,8 @@ pub fn wait_task(ctx: &Context, id: i64, match_fn: impl Fn(&TaskBase) -> bool) -
         SAMPLE_LOG_TICK,
         SAMPLE_LOG_FIRST,
         vec![
-            Field::new(tidb_logutil::LOG_FIELD_CATEGORY, Value::Str(DXF_LOG_CATEGORY.into())),
-            Field::new("task-id", Value::I64(id)),
+            Field::string(tidb_logutil::LOG_FIELD_CATEGORY, DXF_LOG_CATEGORY),
+            Field::int("task-id", id),
         ],
     )();
     let done = ctx.done();
@@ -267,7 +267,7 @@ pub fn wait_task(ctx: &Context, id: i64, match_fn: impl Fn(&TaskBase) -> bool) -
                 let task = match task_manager.get_task_base_by_id_with_history(ctx, id) {
                     Ok(task) => task,
                     Err(error) => {
-                        sample_logger.error("cannot get task during waiting", &[Field::new("error", Value::Str(error.to_string()))]);
+                        sample_logger.error("cannot get task during waiting", &[Field::string("error", error.to_string())]);
                         continue;
                     }
                 };
@@ -288,7 +288,7 @@ pub fn cancel_task(ctx: &tidb_gocontext::Context, task_key: &str) -> Result<()> 
     let task = match task_manager.get_task_by_key(ctx, task_key) {
         Ok(task) => task,
         Err(error) if error.is(&StorageError::TaskNotFound) => {
-            tidb_logutil::bg_logger().info("task not exist", &[Field::new("taskKey", Value::Str(task_key.into()))]);
+            tidb_logutil::bg_logger().info("task not exist", &[Field::string("taskKey", task_key)]);
             return Ok(());
         }
         Err(error) => return Err(error.into()),
@@ -304,7 +304,7 @@ pub fn pause_task(ctx: &tidb_gocontext::Context, task_key: &str) -> Result<()> {
     let task_manager = get_dxf_svc_task_mgr()?;
     // Go's `found` is false on an error, which the not-pausable branch hides.
     if !task_manager.pause_task(ctx, task_key).unwrap_or(false) {
-        tidb_logutil::bg_logger().info("task not pausable", &[Field::new("taskKey", Value::Str(task_key.into()))]);
+        tidb_logutil::bg_logger().info("task not pausable", &[Field::string("taskKey", task_key)]);
     }
     Ok(())
 }
@@ -317,7 +317,7 @@ pub fn resume_task(ctx: &tidb_gocontext::Context, task_key: &str) -> Result<()> 
     let task_manager = get_dxf_svc_task_mgr()?;
     // Go's `found` is false on an error, which the not-resumable branch hides.
     if !task_manager.resume_task(ctx, task_key).unwrap_or(false) {
-        tidb_logutil::bg_logger().info("task not resumable", &[Field::new("taskKey", Value::Str(task_key.into()))]);
+        tidb_logutil::bg_logger().info("task not resumable", &[Field::string("taskKey", task_key)]);
     }
     Ok(())
 }
@@ -366,9 +366,9 @@ pub fn run_with_retry<E: std::fmt::Display>(
         logger.warn(
             "met retryable error",
             &[
-                Field::new("retry-count", Value::I64(i as i64)),
-                Field::new("max-retry", Value::I64(max_retry as i64)),
-                Field::new("error", Value::Str(err.to_string())),
+                Field::int("retry-count", i as i64),
+                Field::int("max-retry", max_retry as i64),
+                Field::string("error", err.to_string()),
             ],
         );
         last_err = Some(err);
@@ -415,9 +415,9 @@ pub fn get_cloud_storage_uri(cluster_id: Option<u64>) -> String {
         tidb_logutil::bg_logger().warn(
             "Can't get cluster id from store, use default cloud storage uri",
             &[
-                Field::new("schema", Value::Str(String::from_utf8_lossy(&u.scheme).into_owned())),
-                Field::new("bucket", Value::Str(String::from_utf8_lossy(&u.host).into_owned())),
-                Field::new("prefix", Value::Str(prefix.as_str().to_owned())),
+                Field::string("schema", String::from_utf8_lossy(&u.scheme).into_owned()),
+                Field::string("bucket", String::from_utf8_lossy(&u.host).into_owned()),
+                Field::string("prefix", prefix.as_str()),
             ],
         );
     }
@@ -722,8 +722,8 @@ pub fn send_row_and_size_meter_data(
     tidb_logutil::bg_logger().info(
         "send size and row metering data",
         &[
-            tidb_log::Field::new("data", tidb_log::Value::Str(format!("{item:?}"))),
-            tidb_log::Field::new("error", tidb_log::Value::Str(result.clone().err().unwrap_or_default())),
+            tidb_log::Field::string("data", format!("{item:?}")),
+            tidb_log::Field::string("error", result.clone().err().unwrap_or_default()),
         ],
     );
     result?;

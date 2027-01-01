@@ -24,7 +24,7 @@ use std::time::Duration;
 use prost::Message as _;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::Context;
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 use tidb_proto::backup::StreamBackupTaskInfo;
 
 use super::client::{etcd_error, MetaDataClient, PauseTaskOption, RetryableMetaError};
@@ -139,13 +139,13 @@ fn run_metadata_request_with_retry<T>(
         let retryable = attempt + 1 < METADATA_REQUEST_TIMEOUTS.len()
             && ctx.err().is_none()
             && errors::cause(err.as_ref()).downcast_ref::<RetryableMetaError>().is_some();
-        let mut log_fields = vec![Field::new("category", Value::Str("log backup advancer".into()))];
+        let mut log_fields = vec![Field::string("category", "log backup advancer")];
         log_fields.extend_from_slice(fields);
-        log_fields.push(Field::new("attempt", Value::U64(attempt as u64 + 1)));
-        log_fields.push(Field::new("max-attempts", Value::U64(METADATA_REQUEST_TIMEOUTS.len() as u64)));
-        log_fields.push(Field::new("timeout", Value::Duration(timeout.as_nanos() as i64)));
-        log_fields.push(Field::new("retry", Value::Bool(retryable)));
-        log_fields.push(Field::new("error", Value::Str(err.to_string())));
+        log_fields.push(Field::uint("attempt", attempt as u64 + 1));
+        log_fields.push(Field::uint("max-attempts", METADATA_REQUEST_TIMEOUTS.len()));
+        log_fields.push(Field::duration("timeout", timeout));
+        log_fields.push(Field::bool("retry", retryable));
+        log_fields.push(Field::string("error", err.to_string()));
         tidb_log::warn(warn_message, &log_fields);
         if !retryable {
             return Err(err);
@@ -255,8 +255,8 @@ impl AdvancerExt {
                         tidb_log::warn(
                             "Meet error during receiving the task event.",
                             &[
-                                Field::new("category", Value::Str("log backup advancer".into())),
-                                Field::new("error", Value::Str(err.to_string())),
+                                Field::string("category", "log backup advancer"),
+                                Field::string("error", err.to_string()),
                             ],
                         );
                         stopped.store(true, Ordering::SeqCst);
@@ -334,8 +334,8 @@ impl AdvancerExt {
             ctx,
             "failed to get global checkpoint from metadata store",
             &[
-                Field::new("key", Value::Str(tidb_redact::key_owned(key.as_bytes()))),
-                Field::new("task", Value::Str(task_name.to_owned())),
+                Field::string("key", tidb_redact::key_owned(key.as_bytes())),
+                Field::string("task", task_name),
             ],
             |timeout| {
                 if tidb_failpoint::eval(
@@ -362,9 +362,9 @@ impl AdvancerExt {
             tidb_log::warn(
                 "skipping upload global checkpoint",
                 &[
-                    Field::new("category", Value::Str("log backup advancer".into())),
-                    Field::new("old", Value::U64(old)),
-                    Field::new("new", Value::U64(checkpoint)),
+                    Field::string("category", "log backup advancer"),
+                    Field::uint("old", old),
+                    Field::uint("new", checkpoint),
                 ],
             );
             return Ok(());
@@ -373,9 +373,9 @@ impl AdvancerExt {
             ctx,
             "failed to upload global checkpoint to metadata store",
             &[
-                Field::new("key", Value::Str(tidb_redact::key_owned(key.as_bytes()))),
-                Field::new("task", Value::Str(task_name.to_owned())),
-                Field::new("checkpoint", Value::U64(checkpoint)),
+                Field::string("key", tidb_redact::key_owned(key.as_bytes())),
+                Field::string("task", task_name),
+                Field::uint("checkpoint", checkpoint),
             ],
             |timeout| {
                 if tidb_failpoint::eval(

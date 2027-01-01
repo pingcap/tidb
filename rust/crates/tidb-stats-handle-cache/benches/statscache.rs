@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tidb_config::config_tree::Config;
-use tidb_stats_handle_cache::{CacheUpdate, StatsCacheImpl};
+use tidb_stats_handle_cache::{CacheUpdate, Cache};
 use tidb_stats_handle_cache_internal_testutil::new_mock_statistics_table;
 
 const OPERATIONS: usize = 1_000;
@@ -49,7 +49,7 @@ fn table(id: i64) -> Arc<tidb_stats::Table> {
     Arc::new(table)
 }
 
-fn with_cache(enable_quota: bool, operation: impl FnOnce(&Arc<StatsCacheImpl>)) {
+fn with_cache(enable_quota: bool, operation: impl FnOnce(&Arc<Cache>)) {
     let _restore = RestoreCacheConfig {
         config: tidb_config::config_tree::config::get_global_config().into(),
         quota: tidb_vardef::STATS_CACHE_MEM_QUOTA.swap(BENCHMARK_QUOTA, Ordering::SeqCst),
@@ -57,7 +57,7 @@ fn with_cache(enable_quota: bool, operation: impl FnOnce(&Arc<StatsCacheImpl>)) 
     tidb_config::config_tree::config::update_global(|config| {
         config.performance.enable_stats_cache_mem_quota = enable_quota;
     });
-    let cache = Arc::new(StatsCacheImpl::new().expect("statistics cache"));
+    let cache = Arc::new(Cache::new().expect("statistics cache"));
     operation(&cache);
     cache.close();
 }

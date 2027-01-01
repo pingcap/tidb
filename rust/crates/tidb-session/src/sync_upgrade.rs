@@ -18,13 +18,13 @@
 use std::time::{Duration, Instant};
 
 use tidb_ddl_serverstate::{StateInfo, Syncer, STATE_NORMAL_RUNNING, STATE_UPGRADING};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 /// Go `util.DDLOwnerKey`.
 use tidb_ddl_util::DDL_OWNER_KEY;
 
 fn upgrading_logger() -> tidb_logutil::Logger {
-    tidb_logutil::bg_logger().with_fields(&[Field::new("category", Value::Str("upgrading".to_owned()))])
+    tidb_logutil::bg_logger().with_fields(&[Field::string("category", "upgrading")])
 }
 
 /// Go `SyncUpgradeState` syncs upgrade state to etcd.
@@ -47,7 +47,7 @@ pub fn sync_upgrade_state(
         logger.error(
             "update global state failed",
             &[
-                Field::new("state", Value::Str(STATE_UPGRADING.to_owned())),
+                Field::string("state", STATE_UPGRADING),
                 tidb_logutil::zap_error(&error),
             ],
         );
@@ -59,7 +59,7 @@ pub fn sync_upgrade_state(
         if Instant::now() >= deadline {
             logger.error(
                 "get owner op failed",
-                &[Field::new("timeout", Value::Duration(timeout.as_nanos() as i64))],
+                &[Field::duration("timeout", timeout)],
             );
             return Err("context deadline exceeded".to_owned());
         }
@@ -72,7 +72,7 @@ pub fn sync_upgrade_state(
         if i % 10 == 0 {
             let mut fields = Vec::new();
             match &op {
-                Ok(op) => fields.push(Field::new("op", Value::Str(op.to_string()))),
+                Ok(op) => fields.push(Field::string("op", op.to_string())),
                 Err(error) => fields.push(tidb_logutil::zap_error(error)),
             }
             logger.warn("get owner op failed", &fields);
@@ -82,7 +82,7 @@ pub fn sync_upgrade_state(
 
     logger.info(
         "update global state to upgrading",
-        &[Field::new("state", Value::Str(STATE_UPGRADING.to_owned()))],
+        &[Field::string("state", STATE_UPGRADING)],
     );
     Ok(())
 }

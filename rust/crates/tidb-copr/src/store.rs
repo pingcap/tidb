@@ -20,7 +20,7 @@ use tidb_config::tikvcfg::CoprocessorCache;
 use tidb_kv::driver::tikv_store::TikvStore;
 
 use crate::cop_client::CopClient;
-use crate::cop_paging::{CopRuntimeConfig, NativeCopTransport};
+use crate::cop_paging::CopRuntimeConfig;
 use crate::copr_cache::{CoprCache, CoprCacheError};
 
 /// Go `getEndPointType`.
@@ -60,21 +60,10 @@ impl<S: tikv_client::PdClient + 'static> Store<S> {
 
     /// Go `GetClient`.
     #[must_use]
-    pub fn get_client(self: &Arc<Self>) -> Arc<dyn tidb_kv::Client> {
-        Arc::new(CopClient::new(Arc::clone(self)))
-    }
-
-    /// The TiKV store itself.
-    pub(crate) fn kv_store(&self) -> &TikvStore<S> {
-        &self.kv_store
-    }
-
-    /// One read's transport over the store.
-    #[must_use]
-    pub fn transport(&self) -> NativeCopTransport<TikvStore<S>> {
-        NativeCopTransport::new(
+    pub fn get_client(&self) -> Arc<dyn tidb_kv::Client> {
+        Arc::new(CopClient::new(
             Arc::clone(&self.kv_store),
             CopRuntimeConfig { shared_cache: self.copr_cache.clone(), ..CopRuntimeConfig::default() },
-        )
+        ))
     }
 }

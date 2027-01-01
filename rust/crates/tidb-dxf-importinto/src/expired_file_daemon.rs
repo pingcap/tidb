@@ -45,7 +45,7 @@ impl ExpiredFileDaemon {
             if ctx.err().is_none() {
                 self.param.logger.warn(
                     "expired file cleanup failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(err.to_string()))],
+                    &[tidb_log::Field::string("error", err.to_string())],
                 );
             }
         }

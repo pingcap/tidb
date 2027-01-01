@@ -27,7 +27,7 @@ use tidb_dxf::{
 };
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context};
-use tidb_log::{Field, Value};
+use tidb_log::Field;
 
 use crate::balancer::Balancer;
 use crate::interface::{get_cleaner_factory, get_scheduler_factory, BatchCleaner, Cleaner, Error, Param};
@@ -339,7 +339,7 @@ impl Manager {
                 self.logger.warn(
                     "unknown task type",
                     &[
-                        Field::new("task-id", Value::I64(task.id)),
+                        Field::int("task-id", task.id),
                         tidb_log::Field::string("task-key", task.key.clone()),
                         tidb_log::Field::string("task-type", task.tp.to_string()),
                     ],
@@ -380,7 +380,7 @@ impl Manager {
                 self.logger.info(
                     "start scheduler without allocating slots",
                     &[
-                        Field::new("task-id", Value::I64(task.id)),
+                        Field::int("task-id", task.id),
                         tidb_log::Field::string("task-key", task.key.clone()),
                         tidb_log::Field::string("state", task.state.to_string()),
                     ],
@@ -396,7 +396,7 @@ impl Manager {
         match self.task_mgr.fail_task(&self.ctx, id, curr_state, Some(as_dyn(err.as_ref()))) {
             Err(err2) => self.logger.warn(
                 "failed to update task state to failed",
-                &[Field::new("task-id", Value::I64(id)), tidb_log::Field::string("error", err2.to_string())],
+                &[Field::int("task-id", id), tidb_log::Field::string("error", err2.to_string())],
             ),
             Ok(()) => on_task_finished(&TASK_STATE_FAILED, Some(as_dyn(err.as_ref()))),
         }
@@ -431,7 +431,7 @@ impl Manager {
                 self.logger.error(
                     "get task failed",
                     &[
-                        Field::new("task-id", Value::I64(basic_task.id)),
+                        Field::int("task-id", basic_task.id),
                         tidb_log::Field::string("task-key", basic_task.key.clone()),
                         tidb_log::Field::string("error", err.to_string()),
                     ],
@@ -449,7 +449,7 @@ impl Manager {
                     self.logger.warn(
                         "acquire task runtime failed",
                         &[
-                            Field::new("task-id", Value::I64(basic_task.id)),
+                            Field::int("task-id", basic_task.id),
                             tidb_log::Field::string("task-key", basic_task.key.clone()),
                             tidb_log::Field::string("error", err.to_string()),
                         ],
@@ -483,7 +483,7 @@ impl Manager {
         if allocate_slots {
             self.slot_mgr.reserve(basic_task, reserved_exec_id);
         }
-        self.logger.info("task scheduler started", &[Field::new("task-id", Value::I64(task_id)), tidb_log::Field::string("task-key", task_key.clone())]);
+        self.logger.info("task scheduler started", &[Field::int("task-id", task_id), tidb_log::Field::string("task-key", task_key.clone())]);
         let manager = Arc::clone(self);
         let basic_task = basic_task.clone();
         let reserved_exec_id = reserved_exec_id.to_owned();
@@ -506,7 +506,7 @@ impl Manager {
                     manager.slot_mgr.un_reserve(&basic_task, &reserved_exec_id);
                 }
                 tidb_dxf_handle::notify_task_change();
-                manager.logger.info("task scheduler exit", &[Field::new("task-id", Value::I64(task_id)), tidb_log::Field::string("task-key", task_key)]);
+                manager.logger.info("task scheduler exit", &[Field::int("task-id", task_id), tidb_log::Field::string("task-key", task_key)]);
             })
             .expect("the task scheduler thread spawns");
         self.scheduler_wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(handle);
@@ -568,9 +568,9 @@ impl Manager {
         self.logger.info(
             "task cleanup finished",
             &[
-                Field::new("transferred-task-count", Value::I64(transferred_task_count as i64)),
-                Field::new("total-task-count", Value::I64(total as i64)),
-                Field::new("batch-fully-handled", Value::Bool(batch_fully_handled)),
+                Field::int("transferred-task-count", transferred_task_count as i64),
+                Field::int("total-task-count", total as i64),
+                Field::bool("batch-fully-handled", batch_fully_handled),
             ],
         );
         batch_fully_handled
@@ -589,7 +589,7 @@ impl Manager {
         let mut cleaned_tasks = Vec::with_capacity(tasks.len());
         let mut first_err: Option<Error> = None;
         for task in tasks {
-            self.logger.info("cleanup task", &[Field::new("task-id", Value::I64(task.base.id)), tidb_log::Field::string("task-key", task.base.key.clone())]);
+            self.logger.info("cleanup task", &[Field::int("task-id", task.base.id), tidb_log::Field::string("task-key", task.base.key.clone())]);
             if let Some((_, group)) = batch_cleaner_task_groups.iter_mut().find(|(tp, _)| *tp == task.base.tp) {
                 group.tasks.push(task);
                 continue;

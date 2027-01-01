@@ -510,9 +510,9 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
             "importing data from select statement",
             &[
                 tidb_log::Field::string("import-id", &*import_id),
-                tidb_log::Field::new("concurrency", tidb_log::Value::I64(controller.plan.thread_cnt as i64)),
+                tidb_log::Field::int("concurrency", controller.plan.thread_cnt as i64),
                 tidb_log::Field::string("target-table", controller.full_table_name()),
-                tidb_log::Field::new("target-table-id", tidb_log::Value::I64(table_id)),
+                tidb_log::Field::int("target-table-id", table_id),
             ],
         );
         let ti = std::sync::Arc::new(

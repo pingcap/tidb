@@ -22,7 +22,6 @@ use tidb_chunk::chunk::Chunk as DecodedChunk;
 use tidb_chunk::codec::Codec as ChunkCodec;
 use tidb_codec::{COMPACT_BYTES_FLAG, VARINT_FLAG};
 use tidb_datatype::{BinaryJSON, Datum, FieldType, FieldTypeCode, VectorFloat32};
-use tidb_distsql::select_with_runtime_stats;
 use tidb_copr::response_channel::ResponseChannel;
 use tidb_copr::response_channel::ResponseChannelError;
 use tidb_distsql::SelectInput;
@@ -799,14 +798,14 @@ fn open_empty_source_is_pending_and_can_receive_a_later_response() {
 
 #[test]
 fn consumed_responses_only_record_present_runtime_samples_losslessly() {
-    let metadata = select_with_runtime_stats(
-        SelectInput {
+    let metadata = tidb_distsql::SelectResultMetadata {
+        cop_plan_ids: vec![1234].into(),
+        root_plan_id: Some(1234),
+        ..tidb_distsql::select_result_metadata(SelectInput {
             store_type: StoreType::TiKv,
             ..SelectInput::default()
-        },
-        vec![1234],
-        1234,
-    );
+        })
+    };
     let mut first_summary = complete_summary(1);
     first_summary.executor_id = Some("executor_1".to_owned());
     first_summary.ru_consumption = Some(vec![1]);

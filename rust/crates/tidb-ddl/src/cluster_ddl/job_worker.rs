@@ -213,7 +213,7 @@ fn run_recoverable_job_step(
             &tikv_client::trace::current_trace_context(),
             tidb_tracing::TraceCategory::DDL_JOB,
             "runDDLJob callback",
-            vec![tidb_log::Field::new("ActionType", tidb_log::Value::Str(active.job.type_.to_string()))],
+            vec![tidb_log::Field::string("ActionType", active.job.type_.to_string())],
         );
     }
     let (step, err) = split_error(
@@ -300,7 +300,7 @@ fn convert_job_2_rollback_job(
         if job.error_count > limit && !rollingback::needs_schema_read_only_rollback(job) {
             logger.warn(
                 "rollback DDL job error count exceed the limit, cancelled it now",
-                &[tidb_log::Field::new("errorCountLimit", tidb_log::Value::I64(limit))],
+                &[tidb_log::Field::int("errorCountLimit", limit)],
             );
             job.error = Some(GoShared::new(unknown_ddl_job_error(format!(
                 "rollback DDL job error count exceed the limit {limit}, cancelled it now"
@@ -342,7 +342,7 @@ fn count_for_error(job: &mut Job, error: DdlPlanError, load_limit: &dyn Fn() -> 
     if job.error_count > limit && job.is_running() && job.is_rollbackable() {
         logger.warn(
             "DDL job error count exceed the limit, cancelling it now",
-            &[tidb_log::Field::new("errorCountLimit", tidb_log::Value::I64(limit))],
+            &[tidb_log::Field::int("errorCountLimit", limit)],
         );
         job.state = JobState::CANCELLING;
     }

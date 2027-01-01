@@ -14,7 +14,7 @@ use tidb_gocontext::Context;
 
 type StepResult<T> = tidb_dxf_execute::Result<T>;
 use tidb_ingestor_engineapi::ConflictInfo;
-use tidb_log::{Field, Logger, Value};
+use tidb_log::{Field, Logger};
 
 use crate::collect_conflicts::handle_conflicted_kvs;
 use crate::proto::{self, BaseExternalMeta as _, ConflictResolutionStepMeta, TaskMeta};
@@ -71,7 +71,7 @@ impl ConflictResolutionStepExecutor {
             &self.summary,
             self.get_meter_recorder(),
         )?;
-        let logger = self.logger.with_fields(&[Field::new("subtask-id", Value::I64(subtask.base.id))]);
+        let logger = self.logger.with_fields(&[Field::int("subtask-id", subtask.base.id)]);
         let task = tidb_lightning_log::begin_logutil_task(logger, "run subtask");
         let result = self.resolve_conflicts(ctx, subtask, &recorded.store);
         task.end(tidb_log::Level::Error, as_std(&result), &[]);
@@ -113,10 +113,10 @@ impl ConflictResolutionStepExecutor {
         }
         let task = tidb_lightning_log::begin_logutil_task(
             self.logger.with_fields(&[
-                Field::new("kvGroup", Value::Str(kv_group.to_owned())),
-                Field::new("duplicates", Value::U64(ci.count)),
-                Field::new("fileCount", Value::I64(ci.files.len() as i64)),
-                Field::new("concurrency", Value::I64(concurrency as i64)),
+                Field::string("kvGroup", kv_group),
+                Field::uint("duplicates", ci.count),
+                Field::int("fileCount", ci.files.len()),
+                Field::int("concurrency", concurrency as i64),
             ]),
             "resolve conflicts of kv group",
         );

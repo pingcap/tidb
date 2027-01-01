@@ -10,7 +10,7 @@ use tidb_goruntime::go_heap;
 use tidb_ingestor_simplesst::{MergePropIter, MultipleFilesStat, RangeProperty};
 use tidb_objstore::storeapi::Storage;
 
-use crate::{int_field, Result};
+use crate::Result;
 
 /// Go `writeStepMemShareCount`.
 pub(crate) const WRITE_STEP_MEM_SHARE_COUNT: f64 = 6.5;
@@ -113,12 +113,12 @@ impl RangeSplitter {
         tidb_log::info(
             "create range splitter",
             &[
-                int_field("rangesGroupSize", ranges_group_size),
-                int_field("rangesGroupKeyCnt", ranges_group_key_cnt),
-                int_field("rangeJobSize", range_job_size),
-                int_field("rangeJobKeyCnt", range_job_key_cnt),
-                int_field("regionSplitSize", region_split_size),
-                int_field("regionSplitKeyCnt", region_split_key_cnt),
+                tidb_log::Field::int("rangesGroupSize", ranges_group_size),
+                tidb_log::Field::int("rangesGroupKeyCnt", ranges_group_key_cnt),
+                tidb_log::Field::int("rangeJobSize", range_job_size),
+                tidb_log::Field::int("rangeJobKeyCnt", range_job_key_cnt),
+                tidb_log::Field::int("regionSplitSize", region_split_size),
+                tidb_log::Field::int("regionSplitKeyCnt", region_split_key_cnt),
             ],
         );
         let prop_iter = MergePropIter::new(ctx, &mut multi_file_stat, external_storage).map_err(crate::sst)?;
