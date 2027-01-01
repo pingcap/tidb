@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/types"
 )
 
 const (
@@ -49,6 +50,7 @@ type indexWithScore struct {
 	interestingCount     int     // Total number of interesting columns covered (handle-prefix columns included)
 	consecutiveColumnIDs []int64 // IDs of consecutive columns from the start of the effective key
 	coveredColumnIDs     []int64 // IDs of all covered interesting columns in key order; consecutive ones come first
+	includedColumnIDs    []int64 // Sorted IDs of interesting included columns; see interestingIncludedColumnIDs
 	// coversNonDiscounted is true when the index covers at least one interesting column
 	// outside the equality-bound leading handle prefix. When it is false the index's only
 	// access is the handle prefix, which the clustered table path already serves directly,
@@ -173,7 +175,7 @@ func PruneIndexesByWhereAndOrder(ds *logicalop.DataSource, paths []*util.AccessP
 		idxScore := scoreIndexPath(ds, path, req, tableColumns)
 
 		if path.FullIdxCols != nil {
-			path.IsSingleScan = ds.IsSingleScan(path.FullIdxCols, path.FullIdxColLens)
+			path.IsSingleScan = ds.IsSingleScan(path.CoveringCols())
 		}
 
 		// Check if this index is specified in IndexMerge hints
@@ -413,6 +415,34 @@ func buildCoveredSetKey(info indexWithScore) string {
 	return buildOrderingKey(sorted)
 }
 
+// interestingIncludedColumnIDs returns the sorted IDs of the interesting columns that are included
+// columns of the index, but whose complete value is not in its key.
+func interestingIncludedColumnIDs(ds *logicalop.DataSource, path *util.AccessPath, req columnRequirements) []int64 {
+	if len(path.IncludeCols) == 0 {
+		return nil
+	}
+	handleCols, handleLens := ds.HandleColsToAppend(path, path.FullIdxCols)
+	inKey := func(cols []*expression.Column, lens []int, id int64) bool {
+		for i, col := range cols {
+			if col != nil && col.ID == id && lens[i] == types.UnspecifiedLength {
+				return true
+			}
+		}
+		return false
+	}
+	var ids []int64
+	for _, col := range path.IncludeCols {
+		if col == nil || inKey(path.FullIdxCols, path.FullIdxColLens, col.ID) || inKey(handleCols, handleLens, col.ID) {
+			continue
+		}
+		if _, ok := req.interestingColIDs[col.ID]; ok {
+			ids = append(ids, col.ID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
 // isPrefixOf reports whether short is a leading subsequence of long.
 func isPrefixOf(short, long []int64) bool {
 	if len(short) > len(long) {
@@ -481,7 +511,7 @@ func scoreIndexPath(
 	req columnRequirements,
 	tableColumns []*model.ColumnInfo,
 ) indexWithScore {
-	score := indexWithScore{path: path}
+	score := indexWithScore{path: path, includedColumnIDs: interestingIncludedColumnIDs(ds, path, req)}
 
 	if path.Index != nil && path.Index.ConditionExprString != "" {
 		for _, col := range path.Index.AffectColumn {
@@ -549,6 +579,13 @@ func scoreIndexPath(
 		}
 	}
 
+	// An interesting included column can filter the entries before the table lookup, like a key column
+	// that is not in the consecutive prefix.
+	for _, id := range score.includedColumnIDs {
+		if !slices.Contains(score.coveredColumnIDs, id) {
+			score.interestingCount++
+		}
+	}
 	return score
 }
 
@@ -558,10 +595,12 @@ type scoredIndex struct {
 	info             indexWithScore
 	score            int
 	columns          int
+	includeColumns   int
 	isSingleScan     bool
 	totalConsecutive int
 	// droppable marks an index whose only covered access is the equality-bound leading
-	// handle prefix (coversNonDiscounted is false) and that is not a covering scan. The
+	// handle prefix (coversNonDiscounted is false), that is not a covering scan, and that
+	// has no included column that could filter its entries before the table lookup. The
 	// clustered table path serves the same rows, so such an index is redundant and is
 	// skipped during selection.
 	droppable bool
@@ -587,17 +626,26 @@ func scoreAndSort(indexes []indexWithScore, req columnRequirements) []scoredInde
 			continue
 		}
 		cols := len(candidate.path.FullIdxCols)
+		includeCols := 0
+		if candidate.path.Index != nil {
+			includeCols = len(candidate.path.Index.IncludeColumns)
+		}
 		coveredKey := ""
 		if len(candidate.consecutiveColumnIDs) > 0 {
 			coveredKey = buildCoveredSetKey(candidate)
+			if len(candidate.includedColumnIDs) > 0 {
+				// Its included columns can filter the entries, which an index without them cannot do.
+				coveredKey += "/" + buildOrderingKey(candidate.includedColumnIDs)
+			}
 		}
 		scored = append(scored, scoredIndex{
 			info:             candidate,
 			score:            score,
 			columns:          cols,
+			includeColumns:   includeCols,
 			isSingleScan:     candidate.path.IsSingleScan,
 			totalConsecutive: len(candidate.consecutiveColumnIDs),
-			droppable:        !candidate.coversNonDiscounted && !candidate.path.IsSingleScan,
+			droppable:        !candidate.coversNonDiscounted && !candidate.path.IsSingleScan && len(candidate.includedColumnIDs) == 0,
 			coveredKey:       coveredKey,
 		})
 	}
@@ -630,6 +678,10 @@ func scoreAndSort(indexes []indexWithScore, req columnRequirements) []scoredInde
 		// ordering) starts earlier in the effective index.
 		if a.columns != b.columns {
 			return a.columns - b.columns
+		}
+		// Tie-breaker: prefer indexes with fewer included columns, for the same reason
+		if a.includeColumns != b.includeColumns {
+			return a.includeColumns - b.includeColumns
 		}
 		// Tie-breaker: use index ID for deterministic ordering when all other criteria are equal
 		// This ensures stable sorting for functionally identical indexes (e.g., k1 and k2 with same expressions)

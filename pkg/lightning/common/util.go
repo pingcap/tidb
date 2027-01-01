@@ -559,6 +559,9 @@ loop:
 			colStrs = append(colStrs, colStr)
 		}
 		fmt.Fprintf(&buf, "(%s)", strings.Join(colStrs, ","))
+		if include := desiredIdxInfo.IncludeClause(EscapeIdentifier); include != "" {
+			fmt.Fprintf(&buf, " %s", include)
+		}
 
 		if desiredIdxInfo.Invisible {
 			fmt.Fprint(&buf, " INVISIBLE")

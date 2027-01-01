@@ -279,6 +279,18 @@ CREATE TABLE multi_indexes (
 				"ALTER TABLE `test`.`multi_indexes` ADD KEY `idx_prefix_c11`(`c11`(3)) COMMENT 'single column index with prefix'",
 				"ALTER TABLE `test`.`multi_indexes` ADD UNIQUE KEY `c2`(`c2`)",
 			},
+		},
+		{
+			table:   "`test`.`include_indexes`",
+			current: "CREATE TABLE include_indexes (a int, b int, `c``d` int)",
+			desired: "CREATE TABLE include_indexes (a int, b int, `c``d` int, " +
+				"INDEX i1(a) INCLUDE (b, `c``d`) COMMENT 'x', UNIQUE INDEX i2(a) INCLUDE (*))",
+			singleSQL: "ALTER TABLE `test`.`include_indexes` ADD KEY `i1`(`a`) INCLUDE (`b`,`c``d`) COMMENT 'x'" +
+				", ADD UNIQUE KEY `i2`(`a`) INCLUDE (*)",
+			multiSQLs: []string{
+				"ALTER TABLE `test`.`include_indexes` ADD KEY `i1`(`a`) INCLUDE (`b`,`c``d`) COMMENT 'x'",
+				"ALTER TABLE `test`.`include_indexes` ADD UNIQUE KEY `i2`(`a`) INCLUDE (*)",
+			},
 		}}
 
 	p := parser.New()

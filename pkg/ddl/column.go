@@ -184,6 +184,7 @@ func (w *worker) onDropColumn(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 		failpoint.InjectCall("onDropColumnStateWriteOnly")
 		colInfo.State = model.StateDeleteOnly
 		tblInfo.MoveColumnInfo(colInfo.Offset, len(tblInfo.Columns)-1)
+		RemoveColumnFromIncludeAllIndexes(tblInfo, colInfo)
 		if len(idxInfos) > 0 {
 			newIndices := make([]*model.IndexInfo, 0, len(tblInfo.Indices))
 			for _, idx := range tblInfo.Indices {
@@ -361,10 +362,23 @@ func UpdateIndexCol(idxCol *model.IndexColumn, changingCol *model.ColumnInfo) {
 	}
 }
 
+// UpdateIndexColsByName applies UpdateIndexCol to the key column and the included column with the
+// given name, and returns the updated index columns.
+func UpdateIndexColsByName(idx *model.IndexInfo, name ast.CIStr, changingCol *model.ColumnInfo) []*model.IndexColumn {
+	var updated []*model.IndexColumn
+	for _, idxCol := range idx.EntryColumns() {
+		if idxCol.Name.L == name.L {
+			UpdateIndexCol(idxCol, changingCol)
+			updated = append(updated, idxCol)
+		}
+	}
+	return updated
+}
+
 func removeChangingColAndIdxs(tblInfo *model.TableInfo, changingColID int64) {
 	restIdx := tblInfo.Indices[:0]
 	for _, idx := range tblInfo.Indices {
-		if !idx.HasColumnInIndexColumns(tblInfo, changingColID) {
+		if !idx.HasColumnInEntry(tblInfo, changingColID) {
 			restIdx = append(restIdx, idx)
 		}
 	}
@@ -402,11 +416,7 @@ func removeOldIndexes(tblInfo *model.TableInfo, changingIdxs []*model.IndexInfo)
 func updateNewIdxColsNameOffset(changingIdxs []*model.IndexInfo,
 	oldName ast.CIStr, changingCol *model.ColumnInfo) {
 	for _, idx := range changingIdxs {
-		for _, col := range idx.Columns {
-			if col.Name.L == oldName.L {
-				UpdateIndexCol(col, changingCol)
-			}
-		}
+		UpdateIndexColsByName(idx, oldName, changingCol)
 	}
 }
 
@@ -466,7 +476,7 @@ func indexContainsOtherReorg(
 	idx *model.IndexInfo,
 	currentChangingCol *model.ColumnInfo,
 ) bool {
-	for _, idxCol := range idx.Columns {
+	for _, idxCol := range idx.EntryColumns() {
 		tblCol := tblInfo.Columns[idxCol.Offset]
 		if tblCol.ID == currentChangingCol.ID {
 			continue // ignore current changing column.
@@ -504,10 +514,26 @@ func swapIndexInfoByID(tblInfo *model.TableInfo, idxIDA, idxIDB int64) {
 	tblInfo.Indices[offsetA], tblInfo.Indices[offsetB] = tblInfo.Indices[offsetB], tblInfo.Indices[offsetA]
 }
 
+// buildRelatedIndexInfos returns the indexes that have the column in their keys, sorted by ID.
 func buildRelatedIndexInfos(tblInfo *model.TableInfo, colID int64) []*model.IndexInfo {
+	return buildIndexInfosByFilter(tblInfo, func(idx *model.IndexInfo) bool {
+		return idx.HasColumnInIndexColumns(tblInfo, colID)
+	})
+}
+
+// buildStoringIndexInfos returns the indexes that store the column, as a key column or as an
+// included column, sorted by ID. These are the indexes to rebuild when the row data of the column
+// is rewritten.
+func buildStoringIndexInfos(tblInfo *model.TableInfo, colID int64) []*model.IndexInfo {
+	return buildIndexInfosByFilter(tblInfo, func(idx *model.IndexInfo) bool {
+		return idx.HasColumnInEntry(tblInfo, colID)
+	})
+}
+
+func buildIndexInfosByFilter(tblInfo *model.TableInfo, filter func(*model.IndexInfo) bool) []*model.IndexInfo {
 	var indexInfos []*model.IndexInfo
 	for _, idx := range tblInfo.Indices {
-		if idx.HasColumnInIndexColumns(tblInfo, colID) {
+		if filter(idx) {
 			indexInfos = append(indexInfos, idx)
 		}
 	}
@@ -540,7 +566,7 @@ func getIngestTempIndexIDs(job *model.Job, idxInfos []*model.IndexInfo) []int64 
 func getRelatedIndexIDs(tblInfo *model.TableInfo, colID int64, needTempIndex bool) []int64 {
 	var idxIDs []int64
 	for _, idx := range tblInfo.Indices {
-		if idx.HasColumnInIndexColumns(tblInfo, colID) {
+		if idx.HasColumnInEntry(tblInfo, colID) {
 			idxIDs = append(idxIDs, idx.ID)
 			if needTempIndex {
 				idxIDs = append(idxIDs, tablecodec.TempIndexPrefix|idx.ID)
@@ -1007,7 +1033,7 @@ func removeOldObjects(tblInfo *model.TableInfo, oldCol *model.ColumnInfo, oldIdx
 
 func renameColumnTo(col *model.ColumnInfo, idxInfos []*model.IndexInfo, newName ast.CIStr) {
 	for _, idx := range idxInfos {
-		for _, idxCol := range idx.Columns {
+		for _, idxCol := range idx.EntryColumns() {
 			if idxCol.Name.L == col.Name.L {
 				idxCol.Name = newName
 			}
@@ -1229,6 +1255,13 @@ func isColumnWithIndex(colName string, indices []*model.IndexInfo) bool {
 
 func isColumnCanDropWithIndex(colName string, indices []*model.IndexInfo) error {
 	for _, indexInfo := range indices {
+		if !indexInfo.IncludeAll {
+			for _, col := range indexInfo.IncludeColumns {
+				if col.Name.L == colName && !col.Implicit {
+					return dbterror.ErrCantDropColWithIndex.GenWithStack("can't drop column %s included in index %s", colName, indexInfo.Name)
+				}
+			}
+		}
 		if indexInfo.Primary || len(indexInfo.Columns) > 1 || indexInfo.IsColumnarIndex() {
 			for _, col := range indexInfo.Columns {
 				if col.Name.L == colName {

@@ -50,6 +50,8 @@ const (
 	FeatureIDSplitRegion = "region_split"
 	// FeatureIDAffinityTableGroup is the `affinity table group` feature.
 	FeatureIDAffinityTableGroup = "affinity_table_group"
+	// FeatureIDIncludeIndex is the `INCLUDE (...)` clause of an index definition.
+	FeatureIDIncludeIndex = "include_index"
 )
 
 var featureIDs = map[string]struct{}{
@@ -67,6 +69,7 @@ var featureIDs = map[string]struct{}{
 	FeatureIDAffinityPolicy:     {},
 	FeatureIDSplitRegion:        {},
 	FeatureIDAffinityTableGroup: {},
+	FeatureIDIncludeIndex:       {},
 }
 
 // CanParseFeature is used to check if a feature can be parsed.

@@ -47,6 +47,9 @@ func NewDecoder(columns []ColInfo, handleColIDs []int64, loc *time.Location) *de
 
 // ColInfo is used as column meta info for row decoder.
 type ColInfo struct {
+	// MissingVal is the value, in the old datum format, to use if the restored data of an index
+	// entry does not have the column. It is NULL if it is not set.
+	MissingVal    []byte
 	ID            int64
 	IsPKHandle    bool
 	VirtualGenCol bool

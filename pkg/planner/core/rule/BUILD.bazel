@@ -73,7 +73,7 @@ go_test(
     ],
     embed = [":rule"],
     flaky = True,
-    shard_count = 16,
+    shard_count = 17,
     deps = [
         "//pkg/expression",
         "//pkg/infoschema",

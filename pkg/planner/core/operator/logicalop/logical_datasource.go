@@ -193,6 +193,7 @@ func (ds *DataSource) ExplainInfo() string {
 
 // PredicatePushDown implements base.LogicalPlan.<1st> interface.
 func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]expression.Expression, base.LogicalPlan, error) {
+	predicates = ds.restoreNotNullOfVirtualColumns(predicates)
 	predicates = ruleutil.ApplyPredicateSimplification(ds.SCtx(), predicates, true, nil)
 	// Add tidb_shard() prefix to the condtion for shard index in some scenarios
 	// TODO: remove it to the place building logical plan
@@ -212,6 +213,36 @@ func (ds *DataSource) PredicatePushDown(predicates []expression.Expression) ([]e
 		ds.ftsResolveErr = ds.resolveFTSWherePredicate()
 	}
 	return predicates, ds, nil
+}
+
+// restoreNotNullOfVirtualColumns gives the virtual columns in the predicates the NOT NULL flag of the table
+// again. An outer join removes it, and the flag decides whether another column with the same expression can
+// be used, see Column.EqualByExprAndID.
+func (ds *DataSource) restoreNotNullOfVirtualColumns(predicates []expression.Expression) []expression.Expression {
+	if !slices.ContainsFunc(ds.TblCols, func(col *expression.Column) bool {
+		return col.VirtualExpr != nil && mysql.HasNotNullFlag(col.RetType.GetFlag())
+	}) {
+		return predicates
+	}
+	var changed []*expression.Column
+	nullable := func(col *expression.Column) bool {
+		return col.VirtualExpr != nil && !mysql.HasNotNullFlag(col.RetType.GetFlag())
+	}
+	for _, col := range expression.ExtractColumnsFromExpressions(predicates, nullable) {
+		tblCol := ds.TblColsByID[col.ID]
+		if tblCol != nil && tblCol.UniqueID == col.UniqueID && mysql.HasNotNullFlag(tblCol.RetType.GetFlag()) {
+			changed = append(changed, tblCol)
+		}
+	}
+	if len(changed) == 0 {
+		return predicates
+	}
+	schema, exprs := expression.NewSchema(changed...), expression.Column2Exprs(changed)
+	restored := make([]expression.Expression, 0, len(predicates))
+	for _, predicate := range predicates {
+		restored = append(restored, expression.ColumnSubstitute(ds.SCtx().GetExprCtx(), predicate, schema, exprs))
+	}
+	return restored
 }
 
 // FTSResolveError returns an error captured while resolving the local FTS
@@ -342,7 +373,7 @@ func (ds *DataSource) refreshSingleScanOfIndexPaths() {
 				len(path.PartialIndexPaths) > 0 || len(path.PartialAlternativeIndexPaths) > 0 {
 				continue
 			}
-			path.IsSingleScan = ds.IsSingleScan(path.FullIdxCols, path.FullIdxColLens)
+			path.IsSingleScan = ds.IsSingleScan(path.CoveringCols())
 		}
 	}
 }
@@ -958,15 +989,23 @@ func (ds *DataSource) handleCoveringColumn(column *expression.Column, ignoreLen 
 }
 
 func isIndexColsCoveringCol(sctx expression.EvalContext, col *expression.Column, indexCols []*expression.Column, idxColLens []int, ignoreLen bool) bool {
+	coveredByExpr, hasPrefix := false, false
 	for i, indexCol := range indexCols {
 		if indexCol == nil || !col.EqualByExprAndID(sctx, indexCol) {
 			continue
 		}
 		if ignoreLen || idxColLens[i] == types.UnspecifiedLength || idxColLens[i] == col.RetType.GetFlen() {
-			return true
+			if col.ID == indexCol.ID {
+				return true
+			}
+			coveredByExpr = true
+		} else if col.ID == indexCol.ID {
+			hasPrefix = true
 		}
 	}
-	return false
+	// The executor reads the column itself if the index has it, even if it is only a prefix. So a
+	// complete column with the same virtual expression does not help in that case.
+	return coveredByExpr && !hasPrefix
 }
 
 // AppendTableCol appends a column to the original columns of the table before pruning,

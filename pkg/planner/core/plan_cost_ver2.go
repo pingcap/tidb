@@ -135,7 +135,11 @@ func getPlanCostVer24PhysicalIndexScan(pp base.PhysicalPlan, taskType property.T
 	}
 
 	rows := getCardinality(p, option.CostFlag)
-	rowSize := getAvgRowSize(p.StatsInfo(), p.Schema().Columns) // consider all index columns
+	cols := p.Schema().Columns // consider all index columns
+	if len(p.UnreadIncludeCols) > 0 {
+		cols = slices.Concat(cols, p.UnreadIncludeCols)
+	}
+	rowSize := getAvgRowSize(p.StatsInfo(), cols)
 	scanFactor := getTaskScanFactorVer2(p, kv.TiKV, taskType)
 
 	p.PlanCostVer2 = scanCostVer2(option, rows, rowSize, scanFactor)

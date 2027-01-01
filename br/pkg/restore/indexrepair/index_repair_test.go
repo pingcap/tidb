@@ -42,6 +42,7 @@ func TestRepairGlobalIndexes(t *testing.T) {
 		{"common_handle", "id int, a int, b varchar(30), primary key(id,b) clustered, key local_idx(id), key idx(a) global, unique key uk(a) global"},
 		{"hidden_handle", "id int, a int, b varchar(30), key local_idx(id), key idx(a) global, unique key uk(a) global"},
 		{"global_primary", "id int, a int auto_increment, b varchar(30), primary key(a) nonclustered global, key local_idx(id), key idx(b) global"},
+		{"include_columns", "id int, a int, b varchar(30), key local_idx(id), key idx(a) include (b, id) global, unique key uk(a) include (*) global"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := utiltest.CreateRestoreSchemaSuite(t)
@@ -129,11 +130,15 @@ func TestRepairGlobalIndexes(t *testing.T) {
 			}
 			after, err := s.Mock.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("t"))
 			require.NoError(t, err)
+			require.Len(t, after.Meta().Indices, len(before.Indices))
 			for _, oldIdx := range before.Indices {
+				require.NotNil(t, after.Meta().FindIndexByName(oldIdx.Name.L), oldIdx.Name.O)
 				for _, newIdx := range after.Meta().Indices {
 					if oldIdx.Name != newIdx.Name {
 						continue
 					}
+					require.Equal(t, oldIdx.IncludeColumns, newIdx.IncludeColumns)
+					require.Equal(t, oldIdx.IncludeAll, newIdx.IncludeAll)
 					if oldIdx.Global {
 						require.Greater(t, newIdx.ID, oldIdx.ID)
 					} else {

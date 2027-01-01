@@ -16,6 +16,7 @@ package physicalop
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -61,9 +62,12 @@ type PhysicalIndexScan struct {
 	Index      *model.IndexInfo `plan-cache-clone:"shallow"`
 	IdxCols    []*expression.Column
 	IdxColLens []int
-	Ranges     []*ranger.Range     `plan-cache-clone:"shallow"`
-	Columns    []*model.ColumnInfo `plan-cache-clone:"shallow"`
-	DBName     ast.CIStr           `plan-cache-clone:"shallow"`
+	// IncludeCols are the non-key columns to read from the index entries. In the schema they are
+	// right after the index key columns.
+	IncludeCols []*expression.Column
+	Ranges      []*ranger.Range     `plan-cache-clone:"shallow"`
+	Columns     []*model.ColumnInfo `plan-cache-clone:"shallow"`
+	DBName      ast.CIStr           `plan-cache-clone:"shallow"`
 
 	TableAsName *ast.CIStr `plan-cache-clone:"shallow"`
 
@@ -101,6 +105,9 @@ type PhysicalIndexScan struct {
 	// tblColHists contains all columns before pruning, which are used to calculate row-size
 	TblColHists   *statistics.HistColl `plan-cache-clone:"shallow"`
 	PkIsHandleCol *expression.Column
+	// UnreadIncludeCols are the included columns that the scan does not return. They still count for
+	// the size of the entries.
+	UnreadIncludeCols []*expression.Column `plan-cache-clone:"shallow"`
 
 	// ConstColsByCond records the constant part of the index columns caused by the access conds.
 	// e.g. the index is (a, b, c) and there's filter a = 1 and b = 2, then the column a and b are const part.
@@ -141,6 +148,7 @@ func (p *PhysicalIndexScan) Clone(newCtx base.PlanContext) (base.PhysicalPlan, e
 		cloned.Index = p.Index.Clone()
 	}
 	cloned.IdxCols = util.CloneCols(p.IdxCols)
+	cloned.IncludeCols = util.CloneCols(p.IncludeCols)
 	cloned.IdxColLens = make([]int, len(p.IdxColLens))
 	copy(cloned.IdxColLens, p.IdxColLens)
 	cloned.Ranges = sliceutil.DeepClone(p.Ranges)
@@ -188,6 +196,12 @@ func (p *PhysicalIndexScan) MemoryUsage() (sum int64) {
 		sum += cond.MemoryUsage()
 	}
 	for _, col := range p.IdxCols {
+		sum += col.MemoryUsage()
+	}
+	for _, col := range p.IncludeCols {
+		sum += col.MemoryUsage()
+	}
+	for _, col := range p.UnreadIncludeCols {
 		sum += col.MemoryUsage()
 	}
 	for _, rang := range p.Ranges {
@@ -363,7 +377,78 @@ func (p *PhysicalIndexScan) GetScanRowSize() float64 {
 	} else {
 		scanCols = p.Schema().Columns
 	}
+	if len(p.UnreadIncludeCols) > 0 {
+		scanCols = slices.Concat(scanCols, p.UnreadIncludeCols)
+	}
 	return cardinality.GetIndexAvgRowSize(p.SCtx(), p.TblColHists, scanCols, p.Index.Unique)
+}
+
+// SetIncludeCols sets IncludeCols to the included columns that the scan has to read. It must be
+// called before InitSchema.
+func (p *PhysicalIndexScan) SetIncludeCols(ds *logicalop.DataSource, path *util.AccessPath, isDoubleRead bool, indexFilters []expression.Expression) {
+	if !p.Index.HasIncludeColumns() {
+		return
+	}
+	defer func() {
+		for _, idxCol := range p.Index.IncludeColumns {
+			id := p.Table.Columns[idxCol.Offset].ID
+			sameID := func(c *expression.Column) bool { return c.ID == id }
+			if slices.ContainsFunc(p.IncludeCols, sameID) {
+				continue
+			}
+			if i := slices.IndexFunc(ds.TblCols, sameID); i >= 0 {
+				p.UnreadIncludeCols = append(p.UnreadIncludeCols, ds.TblCols[i])
+			}
+		}
+	}()
+	if !isDoubleRead {
+		p.IncludeCols = slices.Clone(path.IncludeCols)
+		return
+	}
+	// The other columns are read from the table.
+	// The coverage check accepts a virtual column with the same expression as an included one.
+	evalCtx := ds.SCtx().GetExprCtx().GetEvalCtx()
+	usedCols := expression.ExtractColumnsFromExpressions(indexFilters, nil)
+	for _, col := range path.IncludeCols {
+		if slices.ContainsFunc(usedCols, func(c *expression.Column) bool { return c.EqualByExprIgnoreNullability(evalCtx, col) }) {
+			p.IncludeCols = append(p.IncludeCols, col)
+		}
+	}
+	// See model.IndexColumn.Implicit. The original strings are needed to build the handle.
+	for _, col := range ds.CommonHandleCols {
+		if col == nil || !types.NeedRestoredData(col.RetType) || !slices.ContainsFunc(p.Index.IncludeColumns, func(c *model.IndexColumn) bool {
+			return p.Table.Columns[c.Offset].ID == col.ID
+		}) || slices.ContainsFunc(p.IncludeCols, func(c *expression.Column) bool { return c.EqualColumn(col) }) {
+			continue
+		}
+		p.IncludeCols = append(p.IncludeCols, col)
+	}
+}
+
+// HandleOffset returns the offset of the first handle column in the schema.
+func (p *PhysicalIndexScan) HandleOffset() int {
+	return len(p.Index.Columns) + len(p.IncludeCols)
+}
+
+// HandleColOffset returns the offset in the schema from which to read the i-th handle column.
+// The entry of an index with included columns only has the collation key of a string in the
+// handle, so read the original string that is stored next to it. This does not apply to
+// CommonHandleVersion 0, for which the executor builds the handle from the collation key.
+func (p *PhysicalIndexScan) HandleColOffset(i int) int {
+	offset := p.HandleOffset() + i
+	if !p.Index.HasIncludeColumns() || !p.NeedCommonHandle || p.Table.CommonHandleVersion == 0 || offset >= p.Schema().Len() {
+		return offset
+	}
+	col := p.Schema().Columns[offset]
+	if !types.NeedRestoredData(col.RetType) {
+		return offset
+	}
+	for j, c := range p.Schema().Columns[:p.HandleOffset()] {
+		if c.ID == col.ID && (j >= len(p.Index.Columns) || p.Index.Columns[j].Length == types.UnspecifiedLength) {
+			return j
+		}
+	}
+	return offset
 }
 
 // InitSchema is used to set the schema of PhysicalIndexScan. Before calling this,
@@ -458,6 +543,9 @@ func (p *PhysicalIndexScan) InitSchema(idxExprCols []*expression.Column, isDoubl
 		indexCols = append(indexCols, extraPhysTblCol)
 	}
 
+	if len(p.IncludeCols) > 0 {
+		indexCols = slices.Insert(indexCols, len(p.Index.Columns), p.IncludeCols...)
+	}
 	p.SetSchema(expression.NewSchema(indexCols...))
 }
 
@@ -566,9 +654,10 @@ func (p *PhysicalIndexScan) IsPointGetByUniqueKey(tc types.Context) bool {
 }
 
 // ToPB implements PhysicalPlan ToPB interface.
-func (p *PhysicalIndexScan) ToPB(_ *base.BuildPBContext, _ kv.StoreType) (*tipb.Executor, error) {
+func (p *PhysicalIndexScan) ToPB(ctx *base.BuildPBContext, _ kv.StoreType) (*tipb.Executor, error) {
 	columns := make([]*model.ColumnInfo, 0, p.Schema().Len())
-	tableColumns := p.Table.Cols()
+	// UPDATE also reads the columns that are being added, which can be included in the index.
+	tableColumns := p.Table.Columns
 	for _, col := range p.Schema().Columns {
 		switch col.ID {
 		case model.ExtraHandleID:
@@ -583,10 +672,14 @@ func (p *PhysicalIndexScan) ToPB(_ *base.BuildPBContext, _ kv.StoreType) (*tipb.
 	if p.NeedCommonHandle {
 		pkColIDs = tables.TryGetCommonPkColumnIds(p.Table)
 	}
+	pbColumns := pkgutil.ColumnsToProto(columns, p.Table.PKIsHandle, true, false /* Doesn't support IndexScan on TiFlash for now */)
+	if err := tables.SetPBIncludeColumnsDefaultValue(ctx.GetExprCtx(), pbColumns, columns, p.Index, p.Table); err != nil {
+		return nil, err
+	}
 	idxExec := &tipb.IndexScan{
 		TableId:          p.Table.ID,
 		IndexId:          p.Index.ID,
-		Columns:          pkgutil.ColumnsToProto(columns, p.Table.PKIsHandle, true, false /* Doesn't support IndexScan on TiFlash for now */),
+		Columns:          pbColumns,
 		Desc:             p.Desc,
 		PrimaryColumnIds: pkColIDs,
 	}
@@ -691,6 +784,7 @@ func GetOriginalPhysicalIndexScan(ds *logicalop.DataSource, prop *property.Physi
 	is.SetNoncacheableReason(path.NoncacheableReason)
 
 	rowCount := path.CountAfterAccess
+	is.SetIncludeCols(ds, path, !isSingleScan, path.IndexFilters)
 	is.InitSchema(append(path.FullIdxCols, ds.CommonHandleCols...), !isSingleScan)
 
 	// If (1) tidb_opt_ordering_index_selectivity_threshold is enabled (not 0)

@@ -113,6 +113,16 @@ Special-case: `VARCHAR` â†’ `CHAR` may start as `ModifyTypePrecheck` and then â€
 
 - Precheck path: `pkg/ddl/modify_column.go:precheckForVarcharToChar`
 
+## Included index columns
+
+A column in the `INCLUDE (...)` part of an index is stored in the index value by column ID, in the
+same encoding as in a table row. Therefore:
+
+- Rename and other changes that reuse the row bytes only update the names in `IndexInfo.IncludeColumns`.
+- `ModifyTypeIndexReorg` rebuilds the indexes that have the column in the key, not those that only include it.
+- `ModifyTypeReorg` rebuilds the indexes that have the column in the key or include it
+  (`pkg/ddl/index.go:FindRelatedIndexesToChange` with `withIncluded`).
+
 ## Masking-policy column restrictions
 
 - `MODIFY COLUMN` and `CHANGE COLUMN` reject changes to type, length, precision,

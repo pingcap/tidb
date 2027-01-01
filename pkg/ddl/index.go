@@ -190,6 +190,151 @@ func buildIndexColumns(ctx *metabuild.Context, columns []*model.ColumnInfo, inde
 	return idxParts, mvIndex, nil
 }
 
+// buildIncludeColumns fills IncludeColumns and IncludeAll of idxInfo. idxInfo.Columns must
+// have been built.
+func buildIncludeColumns(tblInfo *model.TableInfo, idxInfo *model.IndexInfo, include *ast.IndexInclude, columnarIndexType model.ColumnarIndexType) error {
+	if columnarIndexType != model.ColumnarIndexTypeNA {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("INCLUDE columns in a columnar index")
+	}
+	if idxInfo.Primary {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("INCLUDE columns in a primary key")
+	}
+	if idxInfo.MVIndex {
+		// A multi-valued index is always followed by a table lookup, so the columns would not be used.
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("INCLUDE columns in a multi-valued index")
+	}
+
+	// A column is stored completely if it is a key column without prefix, or an included column.
+	stored := make(map[int]struct{}, len(idxInfo.Columns)+len(include.Columns))
+	for _, col := range idxInfo.Columns {
+		if col.Length == types.UnspecifiedLength {
+			stored[col.Offset] = struct{}{}
+		}
+	}
+	add := func(col *model.ColumnInfo) {
+		stored[col.Offset] = struct{}{}
+		idxInfo.IncludeColumns = append(idxInfo.IncludeColumns, &model.IndexColumn{
+			Name:   col.Name,
+			Offset: col.Offset,
+			Length: types.UnspecifiedLength,
+		})
+	}
+
+	idxInfo.IncludeAll = include.All
+	if include.All {
+		for _, col := range tblInfo.Columns {
+			if _, ok := stored[col.Offset]; ok || !canIncludeAllCover(col) {
+				continue
+			}
+			add(col)
+		}
+	}
+	for _, name := range include.Columns {
+		col := model.FindColumnInfo(tblInfo.Columns, name.L)
+		if col == nil || col.Hidden {
+			return dbterror.ErrKeyColumnDoesNotExits.GenWithStackByArgs(name)
+		}
+		if _, ok := stored[col.Offset]; ok {
+			return infoschema.ErrColumnExists.GenWithStackByArgs(name)
+		}
+		if !isIncludableColumnType(col) {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs(
+				fmt.Sprintf("INCLUDE column '%s' of type %s", name.O, col.FieldType.CompactStr()))
+		}
+		add(col)
+	}
+
+	addImplicitIncludeColumns(tblInfo, idxInfo)
+	return nil
+}
+
+// addImplicitIncludeColumns adds the clustered primary key columns whose original value cannot be
+// decoded from the handle in the index entry, because it only has their collation key. The original
+// strings are needed to read these columns and to build the handle for the table lookup.
+//
+// CREATE TABLE can build an index before the primary key, so it calls this again at the end.
+func addImplicitIncludeColumns(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {
+	if !tblInfo.IsCommonHandle || !idxInfo.HasIncludeColumns() {
+		return
+	}
+	pk := tables.FindPrimaryIndex(tblInfo)
+	if pk == nil {
+		return
+	}
+	for _, pkCol := range pk.Columns {
+		col := tblInfo.Columns[pkCol.Offset]
+		isStored := slices.ContainsFunc(idxInfo.EntryColumns(), func(c *model.IndexColumn) bool {
+			return c.Offset == col.Offset && c.Length == types.UnspecifiedLength
+		})
+		if !isStored && types.NeedRestoredData(&col.FieldType) {
+			idxInfo.IncludeColumns = append(idxInfo.IncludeColumns, &model.IndexColumn{
+				Name:     col.Name,
+				Offset:   col.Offset,
+				Length:   types.UnspecifiedLength,
+				Implicit: true,
+			})
+		}
+	}
+}
+
+// AddColumnToIncludeAllIndexes adds a new column to the `INCLUDE (*)` indexes, without rewriting
+// their existing entries.
+//
+// It must be done when the column enters write only, not when it becomes public. Otherwise, while
+// some TiDB nodes already see the public column, a node that still uses the previous schema could
+// rewrite the entry of a row without the value that the public column has in that row. The
+// missing value would then be read as the origin default value. The nodes that are still in
+// delete only can skip the column, because its value is always the origin default value until it
+// is public.
+func AddColumnToIncludeAllIndexes(tblInfo *model.TableInfo, col *model.ColumnInfo) {
+	// A virtual generated column has no origin default value that could stand for its value in the
+	// existing entries.
+	if col.Hidden || col.IsVirtualGenerated() || !isIncludableColumnType(col) {
+		return
+	}
+	for _, idx := range tblInfo.Indices {
+		if !idx.IncludeAll || slices.ContainsFunc(idx.IncludeColumns, func(c *model.IndexColumn) bool { return c.Offset == col.Offset }) {
+			continue
+		}
+		idx.IncludeColumns = append(idx.IncludeColumns, &model.IndexColumn{
+			Name:       col.Name,
+			Offset:     col.Offset,
+			Length:     types.UnspecifiedLength,
+			AddedLater: true,
+		})
+	}
+}
+
+// RemoveColumnFromIncludeAllIndexes removes a dropped column from the `INCLUDE (*)` indexes. The
+// existing entries still have its value, which is ignored because column IDs are never reused.
+// It must be done when the column enters delete only: the nodes that still read the column need
+// it in every new entry, and the nodes in delete only do not have its value.
+func RemoveColumnFromIncludeAllIndexes(tblInfo *model.TableInfo, col *model.ColumnInfo) {
+	for _, idx := range tblInfo.Indices {
+		if idx.IncludeAll {
+			idx.IncludeColumns = slices.DeleteFunc(idx.IncludeColumns, func(c *model.IndexColumn) bool { return c.Offset == col.Offset })
+		}
+	}
+}
+
+func isIncludableColumnType(col *model.ColumnInfo) bool {
+	switch col.GetType() {
+	case mysql.TypeGeometry, mysql.TypeTiDBVectorFloat32, mysql.TypeNull:
+		return false
+	}
+	return !col.FieldType.IsArray()
+}
+
+// canIncludeAllCover returns whether `INCLUDE (*)` stores the column.
+func canIncludeAllCover(col *model.ColumnInfo) bool {
+	if col.Hidden || col.ChangeStateInfo != nil || !isIncludableColumnType(col) {
+		return false
+	}
+	// An earlier ADD COLUMN sub-job of a multi-schema change stops at write reorganization. Until it
+	// is public, concurrent writes do not evaluate a virtual column, so they cannot store its value.
+	return col.State == model.StatePublic || (col.State == model.StateWriteReorganization && !col.IsVirtualGenerated())
+}
+
 // CheckPKOnGeneratedColumn checks the specification of PK is valid.
 func CheckPKOnGeneratedColumn(tblInfo *model.TableInfo, indexPartSpecifications []*ast.IndexPartSpecification) (*model.ColumnInfo, error) {
 	return checkPKColumns(tblInfo, indexPartSpecifications, false)
@@ -519,6 +664,11 @@ func BuildIndexInfo(
 	idxInfo.Columns, idxInfo.MVIndex, err = buildIndexColumns(ctx, allTableColumns, indexPartSpecifications, columnarIndexType)
 	if err != nil {
 		return nil, errors.Trace(err)
+	}
+	if indexOption != nil && indexOption.Include != nil {
+		if err = buildIncludeColumns(tblInfo, idxInfo, indexOption.Include, columnarIndexType); err != nil {
+			return nil, errors.Trace(err)
+		}
 	}
 
 	if indexOption != nil {
@@ -2892,9 +3042,10 @@ func (w *baseIndexWorker) getIndexRecord(idxInfo *model.IndexInfo, handle kv.Han
 			}
 		}
 	})
-	idxVal := make([]types.Datum, len(idxInfo.Columns))
+	entryCols := idxInfo.EntryColumns()
+	idxVal := make([]types.Datum, len(entryCols))
 	var err error
-	for j, v := range idxInfo.Columns {
+	for j, v := range entryCols {
 		col := cols[v.Offset]
 		idxColumnVal, ok := w.rowMap[col.ID]
 		if ok {
@@ -3213,7 +3364,7 @@ func writeChunk(
 			idxID := index.Meta().ID
 			idxDataBuf = ExtractDatumByOffsets(ectx,
 				row, copCtx.IndexColumnOutputOffsets(idxID), c.ExprColumnInfos, idxDataBuf)
-			idxData := idxDataBuf[:len(index.Meta().Columns)]
+			idxData := idxDataBuf[:index.Meta().EntryColumnCount()]
 			var rsData []types.Datum
 			if needRestoreForIndexes[i] {
 				rsData = getRestoreData(useNewCollate, c.TableInfo, copCtx.IndexInfo(idxID), c.PrimaryKeyInfo, restoreDataBuf)
@@ -3233,7 +3384,7 @@ func writeChunk(
 func maxIndexColumnCount(indexes []table.Index) int {
 	maxCnt := 0
 	for _, idx := range indexes {
-		colCnt := len(idx.Meta().Columns)
+		colCnt := idx.Meta().EntryColumnCount()
 		if colCnt > maxCnt {
 			maxCnt = colCnt
 		}
@@ -4460,23 +4611,26 @@ func (w *worker) updateReorgInfoForPartitions(t table.PartitionedTable, reorg *r
 // changingIndex is used to store the index that need to be changed during modifying column.
 type changingIndex struct {
 	IndexInfo *model.IndexInfo
-	// Column offset in idxInfo.Columns.
-	Offset int
 	// When the modifying column is contained in the index, a temp index is created.
 	// isTemp indicates whether the indexInfo is a temp index created by a previous modify column job.
 	isTemp bool
 }
 
-// FindRelatedIndexesToChange finds the indexes that covering the given column.
+// FindRelatedIndexesToChange finds the indexes that have the given column in their keys, and also
+// the indexes that only include the column if withIncluded is true.
 // The normal one will be overwritten by the temp one.
-func FindRelatedIndexesToChange(tblInfo *model.TableInfo, colName ast.CIStr) []changingIndex {
+func FindRelatedIndexesToChange(tblInfo *model.TableInfo, colName ast.CIStr, withIncluded bool) []changingIndex {
 	// In multi-schema change jobs that contains several "modify column" sub-jobs, there may be temp indexes for another temp index.
 	// To prevent reorganizing too many indexes, we should create the temp indexes that are really necessary.
 	var normalIdxInfos, tempIdxInfos []changingIndex
 	for _, idxInfo := range tblInfo.Indices {
-		if pos := findIdxCol(idxInfo, colName); pos != -1 {
+		idxCols := idxInfo.Columns
+		if withIncluded {
+			idxCols = idxInfo.EntryColumns()
+		}
+		if slices.ContainsFunc(idxCols, func(c *model.IndexColumn) bool { return c.Name.L == colName.L }) {
 			isTemp := isTempIndex(idxInfo, tblInfo)
-			r := changingIndex{IndexInfo: idxInfo, Offset: pos, isTemp: isTemp}
+			r := changingIndex{IndexInfo: idxInfo, isTemp: isTemp}
 			if isTemp {
 				tempIdxInfos = append(tempIdxInfos, r)
 			} else {
@@ -4502,7 +4656,7 @@ func FindRelatedIndexesToChange(tblInfo *model.TableInfo, colName ast.CIStr) []c
 
 // isColumnarIndexColumn checks if any index contains the given column is a columnar index.
 func isColumnarIndexColumn(tblInfo *model.TableInfo, col *model.ColumnInfo) bool {
-	indexesToChange := FindRelatedIndexesToChange(tblInfo, col.Name)
+	indexesToChange := FindRelatedIndexesToChange(tblInfo, col.Name, false)
 	for _, idx := range indexesToChange {
 		if idx.IndexInfo.IsColumnarIndex() {
 			return true
@@ -4516,21 +4670,12 @@ func isColumnarIndexColumn(tblInfo *model.TableInfo, col *model.ColumnInfo) bool
 // 1. The index contains a temp column that is newly added, indicated by ChangeStateInfo
 // 2. The index contains a old column changing its type in place, indicated by UsingChangingType
 func isTempIndex(idxInfo *model.IndexInfo, tblInfo *model.TableInfo) bool {
-	for _, idxCol := range idxInfo.Columns {
+	for _, idxCol := range idxInfo.EntryColumns() {
 		if idxCol.UseChangingType || tblInfo.Columns[idxCol.Offset].ChangeStateInfo != nil {
 			return true
 		}
 	}
 	return false
-}
-
-func findIdxCol(idxInfo *model.IndexInfo, colName ast.CIStr) int {
-	for offset, idxCol := range idxInfo.Columns {
-		if idxCol.Name.L == colName.L {
-			return offset
-		}
-	}
-	return -1
 }
 
 func renameIndexes(tblInfo *model.TableInfo, from, to ast.CIStr) {

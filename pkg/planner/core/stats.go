@@ -280,6 +280,7 @@ func fillIndexPath(ds *logicalop.DataSource, path *util.AccessPath, conds []expr
 	path.MaxCountAfterAccess = 0
 	path.IdxCols, path.IdxColLens, path.FullIdxCols, path.FullIdxColLens =
 		util.IndexInfo2Cols(ds.Columns, ds.Schema().Columns, path.Index)
+	path.IncludeCols = util.IndexInfo2IncludeCols(ds.Columns, ds.Schema().Columns, path.Index)
 	// Append the clustered-handle columns TiKV stores in a non-unique secondary index's
 	// key so ranger can turn predicates on them into scan ranges. The same layout is used
 	// by index pruning via ds.HandleColsToAppend (see rule_prune_indexes.go).
@@ -401,7 +402,8 @@ func deriveIndexPathStats(ds *logicalop.DataSource, path *util.AccessPath, _ []e
 		}
 	}
 	var indexFilters []expression.Expression
-	indexFilters, path.TableFilters = splitIndexFilterConditions(ds, path.TableFilters, path.FullIdxCols, path.FullIdxColLens)
+	coveringCols, coveringLens := path.CoveringCols()
+	indexFilters, path.TableFilters = splitIndexFilterConditions(ds, path.TableFilters, coveringCols, coveringLens)
 	path.IndexFilters = append(path.IndexFilters, indexFilters...)
 	if !isIm {
 		// Check if we need to apply a lower bound to CountAfterAccess
@@ -817,7 +819,7 @@ func derivePathStatsAndTryHeuristics(ds *logicalop.DataSource) error {
 			deriveIndexPathStats(ds, path, ds.PushedDownConds, false)
 			// Reevaluate path.IsSingleScan because it may have been set incorrectly
 			// in the pruning logic.
-			path.IsSingleScan = ds.IsSingleScan(path.FullIdxCols, path.FullIdxColLens)
+			path.IsSingleScan = ds.IsSingleScan(path.CoveringCols())
 		}
 		// step: 3
 		// Try some heuristic rules to select access path.

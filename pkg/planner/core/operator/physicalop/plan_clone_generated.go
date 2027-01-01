@@ -139,6 +139,7 @@ func (op *PhysicalIndexScan) CloneForPlanCache(newCtx base.PlanContext) (base.Pl
 	cloned.IdxCols = utilfuncp.CloneColumnsForPlanCache(op.IdxCols, nil)
 	cloned.IdxColLens = make([]int, len(op.IdxColLens))
 	copy(cloned.IdxColLens, op.IdxColLens)
+	cloned.IncludeCols = utilfuncp.CloneColumnsForPlanCache(op.IncludeCols, nil)
 	if op.GenExprs != nil {
 		return nil, false
 	}

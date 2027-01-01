@@ -58,7 +58,7 @@ func batchCheckTemporaryUniqueKey(
 		keyStr := string(key)
 		if val, found := batchVals[keyStr]; found {
 			// Found a value in the original index key.
-			matchDeleted, err := checkTempIndexKey(txn, idxRecords[i], val, tbl)
+			matchDeleted, err := checkTempIndexKey(txn, idxRecords[i], val, tbl, currentIndex.HasIncludeColumns())
 			if err != nil {
 				if kv.ErrKeyExists.Equal(err) {
 					return driver.ExtractKeyExistsErrFromIndex(key, val, tbl.Meta(), currentIndex.ID)
@@ -83,10 +83,27 @@ func batchCheckTemporaryUniqueKey(
 // For delete temp record, we decode the handle from the origin index value and temp index value.
 //   - if the handles match, we can delete the index key.
 //   - otherwise, we further check if the row exists in the table.
-func checkTempIndexKey(txn kv.Transaction, tmpRec *temporaryIndexRecord, originIdxVal []byte, tblInfo table.Table) (matchDelete bool, err error) {
+func checkTempIndexKey(txn kv.Transaction, tmpRec *temporaryIndexRecord, originIdxVal []byte, tblInfo table.Table, hasInclude bool) (matchDelete bool, err error) {
 	if !tmpRec.delete {
 		if tmpRec.distinct && !bytes.Equal(originIdxVal, tmpRec.vals) {
-			return false, kv.ErrKeyExists
+			if !hasInclude {
+				return false, kv.ErrKeyExists
+			}
+			// The value also has the included columns. It changes when they are updated, although
+			// the entry still belongs to the same row.
+			originHandle, err := tablecodec.DecodeHandleInIndexValue(originIdxVal)
+			if err != nil {
+				return false, errors.Trace(err)
+			}
+			newHandle, err := tablecodec.DecodeHandleInIndexValue(tmpRec.vals)
+			if err != nil {
+				return false, errors.Trace(err)
+			}
+			if !originHandle.Equal(newHandle) {
+				return false, kv.ErrKeyExists
+			}
+			// Overwrite it with the latest values.
+			return false, nil
 		}
 		// The key has been found in the original index, skip merging it.
 		tmpRec.skip = true

@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -3618,6 +3619,16 @@ func checkTiFlashReplicaCompatible(source *model.TiFlashReplicaInfo, target *mod
 	return true
 }
 
+// isSameOriginDefault returns whether rows without the column have the same value in both tables.
+func isSameOriginDefault(a, b *model.ColumnInfo) bool {
+	if a.GetOriginDefaultValue() != b.GetOriginDefaultValue() {
+		return false
+	}
+	// Version 0 has the value in the system time zone, later versions have it in UTC.
+	return a.GetType() != mysql.TypeTimestamp || a.GetOriginDefaultValue() == nil ||
+		(a.Version == model.ColumnInfoVersion0) == (b.Version == model.ColumnInfoVersion0)
+}
+
 // checkExchangePartitionTableDefCompatible checks whether the table definitions of a
 // partitioned table (source) and a non-partitioned table (target) are compatible for EXCHANGE PARTITION.
 // This helper is only intended for EXCHANGE PARTITION, and callers must pass the partitioned
@@ -3646,6 +3657,7 @@ func checkExchangePartitionTableDefCompatible(source *model.TableInfo, target *m
 	if len(source.Cols()) != len(target.Cols()) {
 		return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 	}
+	hasIncludeIndex := slices.ContainsFunc(source.Indices, (*model.IndexInfo).HasIncludeColumns)
 	// Col compatible check
 	for i, sourceCol := range source.Cols() {
 		targetCol := target.Cols()[i]
@@ -3666,6 +3678,13 @@ func checkExchangePartitionTableDefCompatible(source *model.TableInfo, target *m
 		}
 		if sourceCol.ID != targetCol.ID {
 			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("column: %s", sourceCol.Name))
+		}
+		// A row can lack an added column while its index entry has a value made from the origin default
+		// value, or the other way round. Both must mean the same value in the other table. An included
+		// virtual column can depend on any column, so all columns are checked.
+		if hasIncludeIndex && !sourceCol.IsVirtualGenerated() && !isSameOriginDefault(sourceCol, targetCol) {
+			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(
+				fmt.Sprintf("default value of existing rows for column: %s", sourceCol.Name))
 		}
 	}
 	if len(source.Indices) != len(target.Indices) {
@@ -3704,6 +3723,12 @@ func checkExchangePartitionTableDefCompatible(source *model.TableInfo, target *m
 				sourceIdxCol.Name.L != compatIdxCol.Name.L {
 				return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 			}
+		}
+		if sourceIdx.IncludeAll != compatIdx.IncludeAll ||
+			!slices.EqualFunc(sourceIdx.IncludeColumns, compatIdx.IncludeColumns, func(a, b *model.IndexColumn) bool {
+				return a.Name.L == b.Name.L && a.Implicit == b.Implicit
+			}) {
+			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
 		if sourceIdx.ID != compatIdx.ID {
 			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("index: %s", sourceIdx.Name))
@@ -6209,7 +6234,7 @@ func (e *executor) createIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context
 			Unique:                  unique,
 			IndexName:               indexName,
 			IndexPartSpecifications: bctx.resolvePreRenameIndexParts(indexPartSpecifications),
-			IndexOption:             indexOption,
+			IndexOption:             bctx.resolvePreRenameIncludeColumns(indexOption),
 			HiddenCols:              hiddenCols,
 			Global:                  global,
 			AutoPreSplit:            autoPreSplit,

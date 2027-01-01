@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -850,14 +851,43 @@ func reEncodeHandleConsiderNewCollation(useNewCollate bool, handle kv.Handle, co
 
 func decodeRestoredValues(columns []rowcodec.ColInfo, restoredVal []byte) ([][]byte, error) {
 	colIDs := make(map[int64]int, len(columns))
+	var missingVal func(int) ([]byte, error)
 	for i, col := range columns {
 		colIDs[col.ID] = i
+		if len(col.MissingVal) > 0 && missingVal == nil {
+			missingVal = func(i int) ([]byte, error) { return columns[i].MissingVal, nil }
+		}
+	}
+	if len(colIDs) < len(columns) {
+		return decodeRepeatedRestoredValues(columns, restoredVal)
 	}
 	// We don't need to decode handle here, and colIDs >= 0 always.
-	rd := rowcodec.NewByteDecoder(columns, []int64{-1}, nil, nil)
+	rd := rowcodec.NewByteDecoder(columns, []int64{-1}, missingVal, nil)
 	resultValues, err := rd.DecodeToBytesNoHandle(colIDs, restoredVal)
 	if err != nil {
 		return nil, errors.Trace(err)
+	}
+	return resultValues, nil
+}
+
+// decodeRepeatedRestoredValues is decodeRestoredValues for repeated columns: a prefix key column
+// can also be an included column.
+func decodeRepeatedRestoredValues(columns []rowcodec.ColInfo, restoredVal []byte) ([][]byte, error) {
+	distinct := make([]rowcodec.ColInfo, 0, len(columns))
+	offsets := make(map[int64]int, len(columns))
+	for _, col := range columns {
+		if _, ok := offsets[col.ID]; !ok {
+			offsets[col.ID] = len(distinct)
+			distinct = append(distinct, col)
+		}
+	}
+	values, err := decodeRestoredValues(distinct, restoredVal)
+	if err != nil {
+		return nil, err
+	}
+	resultValues := make([][]byte, 0, len(columns))
+	for _, col := range columns {
+		resultValues = append(resultValues, values[offsets[col.ID]])
 	}
 	return resultValues, nil
 }
@@ -1234,6 +1264,10 @@ func GetIndexKeyBuf(buf []byte, defaultCap int) []byte {
 // GenIndexKey generates index key using input physical table id
 func GenIndexKey(enc codec.Encoder, loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	phyTblID int64, indexedValues []types.Datum, h kv.Handle, buf []byte) (key []byte, distinct bool, err error) {
+	if idxInfo.HasIncludeColumns() {
+		// Included columns are only stored in the index value.
+		indexedValues = indexedValues[:min(len(indexedValues), len(idxInfo.Columns))]
+	}
 	if idxInfo.Unique {
 		// See https://dev.mysql.com/doc/refman/5.7/en/create-index.html
 		// A UNIQUE index creates a constraint such that all values in the index must be distinct.
@@ -1330,12 +1364,16 @@ const (
 	TempIndexValueFlagDeleted
 	// TempIndexValueFlagNonDistinctDeleted means the following value is the non-distinct deleted index value.
 	TempIndexValueFlagNonDistinctDeleted
+	// TempIndexValueFlagLargeNormal is the same as TempIndexValueFlagNormal, but the length of the value has 4 bytes.
+	// It is only used if the length does not fit in 2 bytes, which needs an index with included columns.
+	TempIndexValueFlagLargeNormal
 )
 
 // TempIndexValue is the value of temporary index.
 // It contains one or more element, each element represents a history index operations on the original index.
 // A temp index value element is encoded as one of:
 //   - [flag 1 byte][value_length 2 bytes ] [value value_len bytes]   [key_version 1 byte] {distinct normal}
+//   - [flag 1 byte][value_length 4 bytes ] [value value_len bytes]   [key_version 1 byte] {distinct normal, value_len > 65535}
 //   - [flag 1 byte][value value_len bytes]                           [key_version 1 byte] {non-distinct normal}
 //   - [flag 1 byte][handle_length 2 bytes] [handle handle_len bytes] [key_version 1 byte] {distinct deleted}
 //   - [flag 1 byte]                                                  [key_version 1 byte] {non-distinct deleted}
@@ -1382,6 +1420,7 @@ func (v TempIndexValue) FilterOverwritten() TempIndexValue {
 // TempIndexValueElem represents a history index operations on the original index.
 // A temp index value element is encoded as one of:
 //   - [flag 1 byte][value_length 2 bytes ] [value value_len bytes]   [key_version 1 byte] {distinct normal}
+//   - [flag 1 byte][value_length 4 bytes ] [value value_len bytes]   [key_version 1 byte] {distinct normal, value_len > 65535}
 //   - [flag 1 byte][value value_len bytes]                           [key_version 1 byte] {non-distinct normal}
 //   - [flag 1 byte][handle_length 2 bytes] [handle handle_len bytes] [partitionIdFlag 1 byte] [partitionID 8 bytes] [key_version 1 byte] {distinct deleted}
 //   - [flag 1 byte]                                                  [key_version 1 byte] {non-distinct deleted}
@@ -1455,11 +1494,15 @@ func (v *TempIndexValueElem) Encode(buf []byte) []byte {
 	if v.Distinct {
 		// flag + value length + value + temp key version
 		if buf == nil {
-			buf = make([]byte, 0, len(v.Value)+4)
+			buf = make([]byte, 0, len(v.Value)+6)
 		}
-		buf = append(buf, byte(TempIndexValueFlagNormal))
-		vLen := uint16(len(v.Value))
-		buf = append(buf, byte(vLen>>8), byte(vLen))
+		if vLen := len(v.Value); vLen <= math.MaxUint16 {
+			buf = append(buf, byte(TempIndexValueFlagNormal))
+			buf = binary.BigEndian.AppendUint16(buf, uint16(vLen))
+		} else {
+			buf = append(buf, byte(TempIndexValueFlagLargeNormal))
+			buf = binary.BigEndian.AppendUint32(buf, uint32(vLen))
+		}
 		buf = append(buf, v.Value...)
 		buf = append(buf, v.KeyVer)
 		return buf
@@ -1496,9 +1539,15 @@ func (v *TempIndexValueElem) DecodeOne(b []byte) (remain []byte, err error) {
 	flag := TempIndexValueFlag(b[0])
 	b = b[1:]
 	switch flag {
-	case TempIndexValueFlagNormal:
-		vLen := (uint16(b[0]) << 8) + uint16(b[1])
-		b = b[2:]
+	case TempIndexValueFlagNormal, TempIndexValueFlagLargeNormal:
+		var vLen int
+		if flag == TempIndexValueFlagNormal {
+			vLen = int(binary.BigEndian.Uint16(b))
+			b = b[2:]
+		} else {
+			vLen = int(binary.BigEndian.Uint32(b))
+			b = b[4:]
+		}
 		v.Value = b[:vLen]
 		b = b[vLen:]
 		v.KeyVer = b[0]
@@ -1644,6 +1693,9 @@ func TempIndexValueIsUntouched(b []byte) bool {
 func GenIndexValuePortal(useNewCollate bool, loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	needRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum, h kv.Handle,
 	partitionID int64, restoredData []types.Datum, buf []byte) ([]byte, error) {
+	if idxInfo.HasIncludeColumns() {
+		return genIndexValueWithIncludeColumns(loc, tblInfo, idxInfo, untouched, indexedValues, h, partitionID, buf)
+	}
 	if tblInfo.IsCommonHandle && tblInfo.CommonHandleVersion == 1 {
 		return GenIndexValueForClusteredIndexVersion1(useNewCollate, loc, tblInfo, idxInfo, needRestoredData, distinct, untouched, indexedValues, h, partitionID, restoredData, buf)
 	}
@@ -1737,6 +1789,64 @@ func GenIndexValueForClusteredIndexVersion1(useNewCollate bool, loc *time.Locati
 	return idxVal, nil
 }
 
+// genIndexValueWithIncludeColumns generates the value of an index with included columns.
+//
+// It uses the extensible layout (IndexValueVersion0) for every handle type, because this
+// is the only layout in which TiKV reads the index columns by column ID from the restored
+// data, instead of decoding them one by one from the key. No new layout is introduced, so
+// a TiKV that knows nothing about included columns can serve index-only reads. This needs:
+//
+//  1. The restored data holds all the key columns and all the included columns.
+//  2. The handle is always in the value, also for non-distinct entries. Otherwise TiKV
+//     looks for it in the key after skipping one datum per requested column.
+//
+// indexedValues has one value for each of idxInfo.EntryColumns().
+func genIndexValueWithIncludeColumns(loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
+	untouched bool, indexedValues []types.Datum, h kv.Handle, partitionID int64, buf []byte) ([]byte, error) {
+	keyCnt := len(idxInfo.Columns)
+	if len(indexedValues) != idxInfo.EntryColumnCount() {
+		return nil, errors.Errorf("index %s expects %d values, got %d", idxInfo.Name.O, idxInfo.EntryColumnCount(), len(indexedValues))
+	}
+	idxVal := append(buf[:0], 0)
+	if !h.IsInt() {
+		idxVal = encodeCommonHandle(idxVal, h)
+	}
+	if idxInfo.Global {
+		idxVal = encodePartitionID(idxVal, partitionID)
+	}
+	colIDs := make([]int64, 0, len(indexedValues))
+	values := make([]types.Datum, 0, len(indexedValues))
+	for i, col := range idxInfo.Columns {
+		// A prefix key column can also be an included column. The restored data is keyed by
+		// column ID, so only keep the complete value.
+		if slices.ContainsFunc(idxInfo.IncludeColumns, func(c *model.IndexColumn) bool { return c.Offset == col.Offset }) {
+			continue
+		}
+		colIDs = append(colIDs, tblInfo.Columns[col.Offset].ID)
+		values = append(values, indexedValues[i])
+	}
+	for i, col := range idxInfo.IncludeColumns {
+		colIDs = append(colIDs, tblInfo.Columns[col.Offset].ID)
+		values = append(values, indexedValues[keyCnt+i])
+	}
+	rd := rowcodec.Encoder{Enable: true}
+	idxVal, err := rd.Encode(loc, colIDs, values, nil, idxVal)
+	if err != nil {
+		return nil, err
+	}
+	tailLen := 0
+	if h.IsInt() {
+		tailLen += 8
+		idxVal = append(idxVal, EncodeHandleInUniqueIndexValue(h, false)...)
+	}
+	if untouched {
+		tailLen++
+		idxVal = append(idxVal, kv.UnCommitIndexKVFlag)
+	}
+	idxVal[0] = byte(tailLen)
+	return idxVal, nil
+}
+
 // genIndexValueVersion0 create index value for both local and global index.
 func genIndexValueVersion0(loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	idxValNeedRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum, h kv.Handle,
@@ -1817,8 +1927,8 @@ func genIndexValueVersion0(loc *time.Location, tblInfo *model.TableInfo, idxInfo
 
 // TruncateIndexValues truncates the index values created using only the leading part of column values.
 func TruncateIndexValues(tblInfo *model.TableInfo, idxInfo *model.IndexInfo, indexedValues []types.Datum) {
-	for i := range indexedValues {
-		idxCol := idxInfo.Columns[i]
+	// indexedValues can also have the values of the included columns, they are never truncated.
+	for i, idxCol := range idxInfo.Columns[:min(len(idxInfo.Columns), len(indexedValues))] {
 		tblCol := tblInfo.Columns[idxCol.Offset]
 		TruncateIndexValue(&indexedValues[i], idxCol, tblCol)
 	}
@@ -2006,9 +2116,13 @@ func decodeIndexKvGeneral(key, value []byte, colsLen int, hdStatus HandleStatus,
 	var handle kv.Handle
 	var err error
 	segs := splitIndexValueForIndexValueVersion0(value)
-	resultValues, keySuffix, err = CutIndexKeyNew(key, colsLen)
-	if err != nil {
-		return nil, err
+	if segs.RestoredValues == nil || (segs.IntHandle == nil && segs.CommonHandle == nil) {
+		// Otherwise nothing is needed from the key. In particular the key has less than colsLen
+		// columns if the index has included columns.
+		resultValues, keySuffix, err = CutIndexKeyNew(key, colsLen)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if segs.RestoredValues != nil { // new collation
 		resultValues, err = decodeRestoredValues(columns[:colsLen], segs.RestoredValues)

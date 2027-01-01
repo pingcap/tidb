@@ -865,6 +865,7 @@ func (d *SchemaTracker) addColumn(ctx sessionctx.Context, ti ast.Ident, spec *as
 	}
 	tblInfo.MoveColumnInfo(columnInfo.Offset, offset)
 	columnInfo.State = model.StatePublic
+	ddl.AddColumnToIncludeAllIndexes(tblInfo, columnInfo)
 	return nil
 }
 
@@ -889,9 +890,16 @@ func (d *SchemaTracker) dropColumn(_ sessionctx.Context, ti ast.Ident, spec *ast
 		return dbterror.ErrCantRemoveAllFields.GenWithStack("can't drop only column %s in table %s",
 			colName, tblInfo.Name)
 	}
+	for _, idx := range tblInfo.Indices {
+		// The same rule as in TiDB. Only `INCLUDE (*)` follows the columns of the table.
+		if i, _ := model.FindIndexColumnByName(idx.IncludeColumns, colName.L); i != -1 && !idx.IncludeAll {
+			return dbterror.ErrCantDropColWithIndex.GenWithStack("can't drop column %s included in index %s", colName, idx.Name)
+		}
+	}
 
 	// do drop column
 	tblInfo.MoveColumnInfo(colInfo.Offset, len(tblInfo.Columns)-1)
+	ddl.RemoveColumnFromIncludeAllIndexes(tblInfo, colInfo)
 	tblInfo.Columns = tblInfo.Columns[:len(tblInfo.Columns)-1]
 
 	newIndices := make([]*model.IndexInfo, 0, len(tblInfo.Indices))
@@ -961,6 +969,13 @@ func (d *SchemaTracker) renameColumn(_ sessionctx.Context, ident ast.Ident, spec
 	}
 
 	oldCol.Name = newColName
+	for _, idx := range tblInfo.Indices {
+		for _, idxCol := range idx.EntryColumns() {
+			if idxCol.Name.L == oldColName.L {
+				idxCol.Name = newColName
+			}
+		}
+	}
 	return nil
 }
 
@@ -1066,9 +1081,9 @@ func (d *SchemaTracker) handleModifyColumn(
 	newColInfo.ID = ddl.AllocateColumnID(tblInfo)
 	newColInfo.Offset = oldCol.Offset
 	tblInfo.Columns[oldCol.Offset] = newColInfo
-	indexesToChange := ddl.FindRelatedIndexesToChange(tblInfo, oldCol.Name)
+	indexesToChange := ddl.FindRelatedIndexesToChange(tblInfo, oldCol.Name, true)
 	for _, info := range indexesToChange {
-		ddl.UpdateIndexCol(info.IndexInfo.Columns[info.Offset], newColInfo)
+		ddl.UpdateIndexColsByName(info.IndexInfo, oldCol.Name, newColInfo)
 	}
 
 	destOffset, err := ddl.LocateOffsetToMove(newColInfo.Offset, spec.Position, tblInfo)

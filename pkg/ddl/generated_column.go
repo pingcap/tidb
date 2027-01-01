@@ -579,7 +579,7 @@ func checkIllegalFn4Generated(ctx exprctx.BuildContext, schemaName ast.CIStr, tb
 func checkIndexOrStored(tbl table.Table, oldCol, newCol *table.Column) error {
 	isIndexed := false
 	for _, idx := range tbl.Indices() {
-		for _, col := range idx.Meta().Columns {
+		for _, col := range idx.Meta().EntryColumns() {
 			if col.Name.L == oldCol.Name.L || col.Name.L == newCol.Name.L {
 				isIndexed = true
 				break

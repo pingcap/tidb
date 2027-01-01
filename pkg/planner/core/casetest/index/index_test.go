@@ -1196,3 +1196,48 @@ func TestSingleScanUnderJoin(t *testing.T) {
 		}
 	})
 }
+
+func TestIncludeIndexPlan(t *testing.T) {
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t, t2")
+		tk.MustExec(`create table t (id int primary key, a int, b int, c int, d varchar(200), e varchar(200),
+key narrow(a, b), key inc(a, b) include (c), key wide(a, b) include (*))`)
+		tk.MustExec("create table t2 (a int, b int)")
+		plan := func(sql string) string {
+			return fmt.Sprint(tk.MustQuery("explain format='brief' " + sql).Rows())
+		}
+		check := func(sql string, contains []string, notContains ...string) {
+			t.Helper()
+			p := plan(sql)
+			for _, s := range contains {
+				require.Contains(t, p, s, sql)
+			}
+			for _, s := range notContains {
+				require.NotContains(t, p, s, sql)
+			}
+		}
+		// The smallest index that covers the query is used.
+		check("select a, b, id from t where a = 1", []string{"IndexReader", "index:narrow"})
+		check("select a, c from t where a = 1", []string{"IndexReader", "index:inc"})
+		check("select * from t where a = 1", []string{"IndexReader", "index:wide"})
+
+		// An included column is a filter of the index scan, not an access condition.
+		check("select c from t where a = 1 and c = 2", []string{"IndexReader", "index:inc", "range:[1,1]", "eq(test.t.c, 2)"}, "range:[1 2,1 2]")
+		check("select * from t use index(inc) where a = 1 and c = 2", []string{"IndexLookUp", "eq(test.t.c, 2)"})
+
+		// The key columns give an order, the included columns do not.
+		check("select c from t use index(inc) where a = 1 order by b limit 5", []string{"keep order:true"}, "TopN", "Sort")
+		check("select c from t use index(inc) where a = 1 and b = 1 order by c limit 5", []string{"TopN"}, "keep order:true")
+		check("select a, c from t use index(inc) order by a, c", []string{"Sort"}, "keep order:true")
+
+		// Included columns do not match a column prefix of the key for joins either.
+		check("select /*+ inl_join(t) */ t.c from t2 join t use index(inc) on t2.a = t.a", []string{"IndexJoin", "IndexReader", "index:inc"}, "TableRowIDScan")
+		check("select /*+ inl_join(t) */ t.b from t2 join t use index(inc) on t2.a = t.a and t2.b = t.c", []string{"index:inc", "decided by [eq(test.t.a, test.t2.a)]"}, "eq(test.t.c, test.t2.b)]")
+
+		// A unique index with included columns is still unique by its key.
+		tk.MustExec("alter table t add unique index u(d) include (e)")
+		check("select e from t where d = 'x'", []string{"Point_Get"})
+		check("select distinct d, e from t use index(u) where d is not null and d > 'x'", []string{"IndexReader", "index:u"})
+	})
+}

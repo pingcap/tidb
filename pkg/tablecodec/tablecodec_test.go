@@ -15,6 +15,7 @@
 package tablecodec
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -640,6 +641,28 @@ func TestTempIndexKey(t *testing.T) {
 	iid2, err = DecodeIndexID(indexKey)
 	require.NoError(t, err)
 	require.Equal(t, iid, iid2)
+}
+
+func TestTempIndexValueCodecLength(t *testing.T) {
+	deleted := &TempIndexValueElem{Handle: kv.IntHandle(1), KeyVer: 'b', Delete: true, Distinct: true}
+	for _, size := range []int{0, 1, math.MaxUint16, math.MaxUint16 + 1, 70000, 1 << 20} {
+		elem := &TempIndexValueElem{Value: bytes.Repeat([]byte{'x'}, size), KeyVer: 'b', Distinct: true}
+		encoded := elem.Encode(nil)
+		if size <= math.MaxUint16 {
+			// The encoding of the values that fit in 2 bytes must not change.
+			require.Equal(t, []byte{byte(TempIndexValueFlagNormal), byte(size >> 8), byte(size)}, encoded[:3])
+			require.Len(t, encoded, size+4)
+		} else {
+			require.Equal(t, byte(TempIndexValueFlagLargeNormal), encoded[0])
+			require.Len(t, encoded, size+6)
+		}
+		// Elements before and after it are not affected.
+		encoded = append(deleted.Encode(nil), encoded...)
+		encoded = deleted.Encode(encoded)
+		decoded, err := DecodeTempIndexValue(encoded)
+		require.NoError(t, err)
+		require.Equal(t, TempIndexValue{deleted, elem, deleted}, decoded)
+	}
 }
 
 func TestTempIndexValueCodec(t *testing.T) {

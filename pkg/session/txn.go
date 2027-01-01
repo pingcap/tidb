@@ -601,13 +601,33 @@ func (txn *LazyTxn) KeysNeedToLock() ([]kv.Key, error) {
 	keys := make([]kv.Key, 0, txn.countHint())
 	buf := txn.Transaction.GetMemBuffer()
 	buf.InspectStage(txn.stagingHandle, func(k kv.Key, flags kv.KeyFlags, v []byte) {
-		if !KeyNeedToLock(k, v, flags) {
+		if !KeyNeedToLock(k, v, flags) || txn.isNonUniqueIncludeIndexKV(k, v, flags) {
 			return
 		}
 		keys = append(keys, k)
 	})
 
 	return keys, nil
+}
+
+// isNonUniqueIncludeIndexKV returns whether KeyNeedToLock takes the entry of a non-unique index
+// for a unique one. An index with included columns always has the handle in the value, which is
+// otherwise only the case for unique entries.
+func (txn *LazyTxn) isNonUniqueIncludeIndexKV(k kv.Key, v []byte, flags kv.KeyFlags) bool {
+	if flags.HasNeedLocked() || flags.HasPresumeKeyNotExists() || len(v) <= tablecodec.MaxOldEncodeValueLen ||
+		!tablecodec.IsIndexKey(k) || tablecodec.IsTempIndexKey(k) {
+		return false
+	}
+	tableID, indexID, _, err := tablecodec.DecodeKeyHead(k)
+	if err != nil {
+		return false
+	}
+	tblInfo := txn.GetTableInfo(tableID)
+	if tblInfo == nil {
+		return false
+	}
+	idxInfo := model.FindIndexInfoByID(tblInfo.Indices, indexID)
+	return idxInfo != nil && !idxInfo.Unique && idxInfo.HasIncludeColumns()
 }
 
 // Wait converts pending txn to valid

@@ -395,7 +395,8 @@ func (h tidbCodecFuncHelper) decodeIndexKey(
 		if targetIndex == nil {
 			return "", errors.Trace(errors.Errorf("index not found when decoding index key: %X", key))
 		}
-		colInfos := tables.BuildRowcodecColInfoForIndexColumns(targetIndex, tblInfo)
+		// The key does not have the included columns.
+		colInfos := tables.BuildRowcodecColInfoForIndexColumns(targetIndex, tblInfo)[:len(targetIndex.Columns)]
 		tps := tables.BuildFieldTypesForIndexColumns(targetIndex, tblInfo)
 		values, err := tablecodec.DecodeIndexKV(key, []byte{0}, len(colInfos), tablecodec.HandleNotNeeded, colInfos)
 		if err != nil {

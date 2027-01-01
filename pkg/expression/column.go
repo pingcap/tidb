@@ -331,14 +331,27 @@ func (col *Column) EqualColumn(expr Expression) bool {
 	return false
 }
 
-// EqualByExprAndID extends Equal by comparing virtual expression
+// EqualByExprAndID extends Equal by comparing virtual expression.
+// INSERT IGNORE can store a zero value instead of NULL in a NOT NULL column, so a nullable column and a
+// NOT NULL column with the same expression can have different values.
 func (col *Column) EqualByExprAndID(ctx EvalContext, expr Expression) bool {
-	if newCol, ok := expr.(*Column); ok {
-		expr, isOk := col.VirtualExpr.(*ScalarFunction)
-		isVirExprMatched := isOk && expr.Equal(ctx, newCol.VirtualExpr) && col.RetType.Equal(newCol.RetType)
-		return (newCol.UniqueID == col.UniqueID) || isVirExprMatched
+	newCol, ok := expr.(*Column)
+	return ok && (newCol.UniqueID == col.UniqueID || (col.sameNullability(newCol) && col.EqualByExprIgnoreNullability(ctx, newCol)))
+}
+
+// EqualByExprIgnoreNullability is EqualByExprAndID without comparing the NOT NULL flags. Use it only to find
+// the column to read after the planner has decided that it can be used: the flag of a column above an outer
+// join can differ from the one of the table.
+func (col *Column) EqualByExprIgnoreNullability(ctx EvalContext, other *Column) bool {
+	if other.UniqueID == col.UniqueID {
+		return true
 	}
-	return false
+	expr, ok := col.VirtualExpr.(*ScalarFunction)
+	return ok && expr.Equal(ctx, other.VirtualExpr) && col.RetType.Equal(other.RetType)
+}
+
+func (col *Column) sameNullability(other *Column) bool {
+	return mysql.HasNotNullFlag(col.RetType.GetFlag()) == mysql.HasNotNullFlag(other.RetType.GetFlag())
 }
 
 // VecEvalInt evaluates this expression in a vectorized manner.
@@ -736,17 +749,29 @@ func (col *Column) ResolveIndicesByVirtualExpr(ctx EvalContext, schema *Schema) 
 }
 
 func (col *Column) resolveIndicesByVirtualExpr(ctx EvalContext, schema *Schema) bool {
-	fallbackIdx := -1
+	// Different expression indexes may create hidden generated columns with the same
+	// virtual expression. Prefer the exact column ID when it exists; only fall back
+	// to expression equality when the selected schema has no exact column match.
+	if idx := schema.ColumnIndex(col); idx != -1 {
+		col.Index = idx
+		return true
+	}
+	fallbackIdx, fallbackRank := -1, -1
 	for i, c := range schema.Columns {
-		if c.EqualColumn(col) {
-			col.Index = i
-			return true
+		if !c.EqualByExprIgnoreNullability(ctx, col) {
+			continue
 		}
-		// Different expression indexes may create hidden generated columns with the same
-		// virtual expression. Prefer the exact column ID when it exists; only fall back
-		// to expression equality when the selected schema has no exact column match.
-		if fallbackIdx == -1 && c.EqualByExprAndID(ctx, col) {
-			fallbackIdx = i
+		// The planner only accepts a column with the same nullability, see EqualByExprAndID. It accepts a
+		// prefix for IS NULL. Otherwise a prefix only has a part of the value, so prefer a complete one.
+		rank := 0
+		if c.sameNullability(col) {
+			rank += 2
+		}
+		if !c.IsPrefix {
+			rank++
+		}
+		if rank > fallbackRank {
+			fallbackIdx, fallbackRank = i, rank
 		}
 	}
 	if fallbackIdx != -1 {

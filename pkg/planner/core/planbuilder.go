@@ -2053,6 +2053,7 @@ func (b *PlanBuilder) buildPhysicalIndexLookUpReader(_ context.Context, dbName a
 		Index:            idx,
 		IdxCols:          idxCols,
 		IdxColLens:       idxColLens,
+		IncludeCols:      idxColSchema.Columns[len(idx.Columns):],
 		DataSourceSchema: idxColSchema.Clone(),
 		Ranges:           ranger.FullRange(),
 		PhysicalTableID:  physicalID,
@@ -2128,16 +2129,17 @@ func (b *PlanBuilder) buildPhysicalIndexLookUpReader(_ context.Context, dbName a
 }
 
 func getIndexColumnInfos(tblInfo *model.TableInfo, idx *model.IndexInfo) []*model.ColumnInfo {
-	ret := make([]*model.ColumnInfo, len(idx.Columns))
-	for i, idxCol := range idx.Columns {
+	idxCols := idx.CheckColumns(tblInfo)
+	ret := make([]*model.ColumnInfo, len(idxCols))
+	for i, idxCol := range idxCols {
 		ret[i] = tblInfo.Columns[idxCol.Offset]
 	}
 	return ret
 }
 
 func getIndexColsSchema(tblInfo *model.TableInfo, idx *model.IndexInfo, allColSchema *expression.Schema) *expression.Schema {
-	schema := expression.NewSchema(make([]*expression.Column, 0, len(idx.Columns))...)
-	for _, idxCol := range idx.Columns {
+	schema := expression.NewSchema(make([]*expression.Column, 0, idx.EntryColumnCount())...)
+	for _, idxCol := range idx.CheckColumns(tblInfo) {
 		for i, colInfo := range tblInfo.Columns {
 			if colInfo.Name.L == idxCol.Name.L {
 				schema.Append(allColSchema.Columns[i])

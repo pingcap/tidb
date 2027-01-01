@@ -15,6 +15,7 @@
 package tables
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strings"
@@ -264,9 +265,14 @@ func checkIndexKeys(
 			continue
 		}
 
+		// The included columns are only in the value, so they cannot be checked for a deletion.
+		entryCols := indexInfo.EntryColumns()
+		if len(value) == 0 {
+			entryCols = indexInfo.Columns
+		}
 		decodedIndexValues, err := tablecodec.DecodeIndexKVWithCollate(
 			useNewCollate,
-			m.key, value, len(indexInfo.Columns), tablecodec.HandleNotNeeded, rowColInfos,
+			m.key, value, len(entryCols), tablecodec.HandleNotNeeded, rowColInfos,
 		)
 		if err != nil {
 			return errors.Trace(err)
@@ -281,7 +287,7 @@ func checkIndexKeys(
 
 		loc := tc.Location()
 		for i, v := range decodedIndexValues {
-			fieldType := t.Columns[indexInfo.Columns[i].Offset].FieldType.ArrayType()
+			fieldType := t.Columns[entryCols[i].Offset].FieldType.ArrayType()
 			datum, err := tablecodec.DecodeColumnValue(v, fieldType, loc)
 			if err != nil {
 				return errors.Trace(err)
@@ -302,6 +308,99 @@ func checkIndexKeys(
 		if err != nil {
 			return errors.Trace(err)
 		}
+		if indexInfo.HasIncludeColumns() && len(value) > 0 {
+			if err = checkHandlesOfIncludeIndex(m.key, value, indexInfo, t.Meta()); err != nil {
+				return errors.Trace(err)
+			}
+			if err = checkKeyOfIncludeIndex(
+				tc, t, m.key, input, indexInfo, extraIndexesLayout.GetIndexLayout(idxID),
+			); err != nil {
+				return errors.Trace(err)
+			}
+		}
+	}
+	return nil
+}
+
+// checkHandlesOfIncludeIndex checks that the key and the value of an entry have the same handle. The value
+// of an index with included columns always has the handle, also if the key has it.
+func checkHandlesOfIncludeIndex(key kv.Key, value []byte, indexInfo *model.IndexInfo, tblInfo *model.TableInfo) error {
+	_, suffix, err := tablecodec.CutIndexKeyNew(key, len(indexInfo.Columns))
+	if err != nil || len(suffix) == 0 {
+		return errors.Trace(err)
+	}
+	keyHandle, err := tablecodec.DecodeIndexHandle(key, nil, len(indexInfo.Columns))
+	if err != nil {
+		return errors.Trace(err)
+	}
+	valueHandle, err := tablecodec.DecodeHandleInIndexValue(value)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	// The key of a global index does not always have the partition ID.
+	if h, ok := keyHandle.(kv.PartitionHandle); ok {
+		keyHandle = h.Handle
+	}
+	if h, ok := valueHandle.(kv.PartitionHandle); ok {
+		valueHandle = h.Handle
+	}
+	// As in checkHandleConsistency, the types can be different for the same handle.
+	if valueHandle == nil || (keyHandle.IsInt() == valueHandle.IsInt() && !keyHandle.Equal(valueHandle)) {
+		err = ErrInconsistentHandle.GenWithStackByArgs(tblInfo.Name, indexInfo.Name.O, valueHandle, keyHandle, key, value)
+		logutil.BgLogger().Error("inconsistent handle in index value", zap.Error(err))
+		return err
+	}
+	return nil
+}
+
+// checkKeyOfIncludeIndex checks the key columns in the key of an index with included columns. The value
+// of such an index has the key columns too, and the other checks only see those.
+func checkKeyOfIncludeIndex(
+	tc types.Context, t *TableCommon, key kv.Key, input []types.Datum, indexInfo *model.IndexInfo,
+	extraIndexLayout table.IndexRowLayoutOption,
+) error {
+	keyValues, _, err := tablecodec.CutIndexKeyNew(key, len(indexInfo.Columns))
+	if err != nil {
+		return errors.Trace(err)
+	}
+	loc := tc.Location()
+	for i, idxCol := range indexInfo.Columns {
+		col := t.Columns[idxCol.Offset]
+		offsetInRow := idxCol.Offset
+		if len(extraIndexLayout) > 0 {
+			offsetInRow = extraIndexLayout[i]
+		}
+		expected := input[offsetInRow]
+		tablecodec.TruncateIndexValue(&expected, idxCol, col.ColumnInfo)
+
+		// The key can have a collation key instead of the original string, so compare the encoded values.
+		expectedKey, err := t.encoder.EncodeKey(loc, nil, expected)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if bytes.Equal(expectedKey, keyValues[i]) {
+			continue
+		}
+		decoded := types.NewBytesDatum(keyValues[i])
+		if !types.NeedRestoredDataWithCollate(&col.FieldType, t.encoder.UseNewCollate()) {
+			// Equal values can have different encodings, for example decimals.
+			if decoded, err = tablecodec.DecodeColumnValue(keyValues[i], &col.FieldType, loc); err != nil {
+				return errors.Trace(err)
+			}
+			cmp, err := CompareIndexAndVal(tc, expected, decoded,
+				collate.GetCollatorWithCollate(t.encoder.UseNewCollate(), decoded.Collation()), false)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			if cmp == 0 {
+				continue
+			}
+		}
+		err = ErrInconsistentIndexedValue.GenWithStackByArgs(
+			t.Meta().Name.O, indexInfo.Name.O, col.Name.O, decoded.String(), expected.String(),
+		)
+		logutil.BgLogger().Error("inconsistent indexed value in index key", zap.Error(err))
+		return err
 	}
 	return nil
 }
@@ -389,21 +488,22 @@ func compareIndexDataWithMVCache(
 	extraIndexLayout table.IndexRowLayoutOption,
 	mvElems *mvIndexSortedElems,
 ) error {
+	entryCols := indexInfo.EntryColumns()
 	for i := range indexData {
-		offsetInRow := indexInfo.Columns[i].Offset
+		offsetInRow := entryCols[i].Offset
 		if len(extraIndexLayout) > 0 {
 			offsetInRow = extraIndexLayout[i]
 		}
-		offsetInTable := indexInfo.Columns[i].Offset
+		offsetInTable := entryCols[i].Offset
 		decodedMutationDatum := indexData[i]
 		expectedDatum := input[offsetInRow]
 
 		tablecodec.TruncateIndexValue(
-			&expectedDatum, indexInfo.Columns[i],
+			&expectedDatum, entryCols[i],
 			cols[offsetInTable].ColumnInfo,
 		)
 		tablecodec.TruncateIndexValue(
-			&decodedMutationDatum, indexInfo.Columns[i],
+			&decodedMutationDatum, entryCols[i],
 			cols[offsetInTable].ColumnInfo,
 		)
 
@@ -417,10 +517,12 @@ func compareIndexDataWithMVCache(
 			comparison, err = compareMVIndexVal(
 				tc, &expectedDatum, &decodedMutationDatum, offsetInRow, mvElems)
 		} else {
-			comparison, err = CompareIndexAndVal(
-				tc, expectedDatum, decodedMutationDatum,
-				collate.GetCollatorWithCollate(useNewCollate, decodedMutationDatum.Collation()),
-				cmpMVIndex)
+			collator := collate.GetCollatorWithCollate(useNewCollate, decodedMutationDatum.Collation())
+			if i >= len(indexInfo.Columns) {
+				// An index-only read returns the included value, so it must be the same text.
+				collator = collate.GetBinaryCollator()
+			}
+			comparison, err = CompareIndexAndVal(tc, expectedDatum, decodedMutationDatum, collator, cmpMVIndex)
 		}
 		if err != nil {
 			return errors.Trace(err)

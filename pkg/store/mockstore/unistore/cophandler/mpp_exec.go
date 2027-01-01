@@ -438,13 +438,9 @@ func (e *indexScanExec) Process(key, value []byte, _ uint64) error {
 
 	// If we need common handle key, we should fill it here.
 	if e.commonHandleKeyIdx != nil && *e.commonHandleKeyIdx >= len(values) {
-		h, err := tablecodec.DecodeIndexHandle(decodedKey, value, e.numIdxCols)
+		commonHandle, err := decodeCommonHandle(decodedKey, value, e.numIdxCols)
 		if err != nil {
 			return err
-		}
-		commonHandle, ok := h.(*kv.CommonHandle)
-		if !ok {
-			return errors.New("common handle expected")
 		}
 		e.chk.AppendBytes(*e.commonHandleKeyIdx, commonHandle.Encoded())
 	}
@@ -459,6 +455,25 @@ func (e *indexScanExec) Process(key, value []byte, _ uint64) error {
 		e.chk = chunk.NewChunkWithCapacity(e.fieldTypes, DefaultBatchSize)
 	}
 	return nil
+}
+
+func decodeCommonHandle(key, value []byte, numIdxCols int) (*kv.CommonHandle, error) {
+	// An index with included columns always has the handle in the value. numIdxCols counts the requested
+	// included columns too, so it can't be used to find the handle in the key.
+	if len(value) > tablecodec.MaxOldEncodeValueLen {
+		if encoded := tablecodec.SplitIndexValue(value).CommonHandle; len(encoded) > 0 {
+			return kv.NewCommonHandle(encoded)
+		}
+	}
+	h, err := tablecodec.DecodeIndexHandle(key, value, numIdxCols)
+	if err != nil {
+		return nil, err
+	}
+	commonHandle, ok := h.(*kv.CommonHandle)
+	if !ok {
+		return nil, errors.New("common handle expected")
+	}
+	return commonHandle, nil
 }
 
 func (e *indexScanExec) scanDetail() *kvrpcpb.ScanDetailV2 {

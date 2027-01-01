@@ -231,7 +231,7 @@ func (p *multiSchemaPlanner) bindMutations(specs []*ast.AlterTableSpec) {
 }
 
 func (p *multiSchemaPlanner) projectIndexColumns(idx *model.IndexInfo) {
-	for _, part := range idx.Columns {
+	for _, part := range idx.EntryColumns() {
 		part.Name = p.projectedColumnName(part.Name)
 		if c := model.FindColumnInfo(p.projectedTable.Columns, part.Name.L); c != nil {
 			part.Offset = c.Offset
@@ -321,6 +321,20 @@ func (p *multiSchemaPlanner) bindReferences() {
 			}
 			if c.Option != nil && c.Option.Condition != nil {
 				p.readExpr(n, c.Option.Condition)
+			}
+			if c.Option != nil && c.Option.Include != nil {
+				for _, name := range c.Option.Include.Columns {
+					p.readColumn(n, name)
+				}
+				if c.Option.Include.All {
+					// Columns that the statement adds are not bound here: they can be included before
+					// or after the index is created.
+					for _, col := range p.projectedTable.Columns {
+						if col.ID > 0 && !col.Hidden && isIncludableColumnType(col) {
+							p.readColumn(n, col.Name)
+						}
+					}
+				}
 			}
 		case ast.AlterTableAddColumns, ast.AlterTableChangeColumn, ast.AlterTableModifyColumn:
 			if len(n.writes) == 0 {
@@ -786,6 +800,20 @@ func (b *multiSchemaBuildCtx) resolvePreRenameIndexParts(parts []*ast.IndexPartS
 		out[i] = &cp
 	}
 	return out
+}
+
+func (b *multiSchemaBuildCtx) resolvePreRenameIncludeColumns(opt *ast.IndexOption) *ast.IndexOption {
+	if b == nil || len(b.planner.edges) == 0 || opt == nil || opt.Include == nil {
+		return opt
+	}
+	include := *opt.Include
+	include.Columns = make([]ast.CIStr, len(opt.Include.Columns))
+	for i, name := range opt.Include.Columns {
+		include.Columns[i] = b.resolvePreRenameColumn(&ast.ColumnName{Name: name}).Name
+	}
+	cp := *opt
+	cp.Include = &include
+	return &cp
 }
 
 func (e *executor) submitOrCollect(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, w *JobWrapper) error {

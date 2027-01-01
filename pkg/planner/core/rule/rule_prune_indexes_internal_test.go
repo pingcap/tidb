@@ -78,3 +78,44 @@ func TestScoreIndexPathPartialIndexBadOffset(t *testing.T) {
 	score := scoreIndexPath(ds, path, req, tableColumns)
 	require.Zero(t, score.interestingCount)
 }
+
+// TestPruneIndexesWithIncludedColumns checks that an index is not dominated by one that only has a
+// prefix of a column of which the former includes the complete value, and that an index is not
+// redundant to the clustered primary key if it has an included column that the query uses.
+func TestPruneIndexesWithIncludedColumns(t *testing.T) {
+	newCol := func(id int64) *expression.Column {
+		return &expression.Column{ID: id, UniqueID: id, RetType: types.NewFieldType(mysql.TypeVarchar)}
+	}
+	ds := &logicalop.DataSource{TableInfo: &model.TableInfo{}}
+	req := columnRequirements{interestingColIDs: map[int64]struct{}{1: {}}}
+	newPath := func(id int64, keyLen int, include ...*expression.Column) indexWithScore {
+		path := &util.AccessPath{
+			Index:          &model.IndexInfo{ID: id, Columns: []*model.IndexColumn{{Name: ast.NewCIStr("a"), Length: keyLen}}},
+			FullIdxCols:    []*expression.Column{newCol(1)},
+			FullIdxColLens: []int{keyLen},
+			IncludeCols:    include,
+		}
+		for _, col := range include {
+			path.Index.IncludeColumns = append(path.Index.IncludeColumns, &model.IndexColumn{Offset: int(col.ID) - 1})
+		}
+		return scoreIndexPath(ds, path, req, nil)
+	}
+	count := func(indexes ...indexWithScore) int {
+		return len(buildFinalResult(nil, nil, nil, indexes, defaultMaxIndexes, false, req))
+	}
+	require.Equal(t, 2, count(newPath(1, 1), newPath(2, 1, newCol(1))))
+	// The key has the complete value, or the included column is not used by the query.
+	require.Equal(t, 1, count(newPath(1, types.UnspecifiedLength), newPath(2, types.UnspecifiedLength, newCol(1))))
+	require.Equal(t, 1, count(newPath(1, 1), newPath(2, 1, newCol(2))))
+
+	// The clustered primary key starts with a too, so only an included column makes the index useful.
+	req.interestingColIDs[2] = struct{}{}
+	req.discountedColIDs = map[int64]struct{}{1: {}}
+	for _, onlyPruneZeroScore := range []bool{true, false} {
+		keep := func(index indexWithScore) int {
+			return len(buildFinalResult(nil, nil, nil, []indexWithScore{index}, defaultMaxIndexes, onlyPruneZeroScore, req))
+		}
+		require.Equal(t, 0, keep(newPath(1, types.UnspecifiedLength)))
+		require.Equal(t, 1, keep(newPath(1, types.UnspecifiedLength, newCol(2))))
+	}
+}

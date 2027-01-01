@@ -595,3 +595,28 @@ func TestRepairIndexNeededInForeignKey(t *testing.T) {
 		require.Len(t, recorder.GetFKRecordMap(), 0)
 	}
 }
+
+func TestUpdateIncludeIndexTwice(t *testing.T) {
+	ctx := context.Background()
+	s := utiltest.CreateRestoreSchemaSuite(t)
+	tk := testkit.NewTestKit(t, s.Mock.Storage)
+	tk.MustExec("create table test.t (a int, b int, c int, index i(a) include (b, c))")
+	infoSchema := s.Mock.InfoSchema()
+	tblInfo, err := infoSchema.TableInfoByName(ast.NewCIStr("test"), ast.NewCIStr("t"))
+	require.NoError(t, err)
+	recorder := ingestrec.New()
+	idxID := tblInfo.Indices[0].ID
+	require.NoError(t, recorder.TryAddJob(
+		fakeJobWithName("test", "t", tblInfo.ID, idxID, "i", "a", json.RawMessage(fmt.Sprintf("[%d, false, [], false]", idxID))), false))
+	for range 2 {
+		require.NoError(t, recorder.UpdateIndexInfo(ctx, infoSchema))
+		count := 0
+		require.NoError(t, recorder.Iterate(func(_, _ int64, info *ingestrec.IngestIndexInfo) error {
+			count++
+			require.Equal(t, "INCLUDE (%n,%n)", info.IncludeClause)
+			require.Equal(t, []any{"b", "c"}, info.IncludeArgs)
+			return nil
+		}))
+		require.Equal(t, 1, count)
+	}
+}

@@ -213,6 +213,8 @@ func rollingbackAddColumn(jobCtx *jobContext, job *model.Job) (ver int64, err er
 	originalState := columnInfo.State
 	columnInfo.State = model.StateDeleteOnly
 	job.SchemaState = model.StateDeleteOnly
+	// The rollback continues as DROP COLUMN from delete only, which is after the step that does this.
+	RemoveColumnFromIncludeAllIndexes(tblInfo, columnInfo)
 
 	// rollback the AddColumn ddl. fill the DropColumn args into job.
 	args := &model.TableColumnArgs{

@@ -74,6 +74,7 @@ const (
 	indexInfoTupleIndexNotUnique
 	indexInfoTupleIndexNotPrimary
 	indexInfoTupleIndexType
+	indexInfoTupleIndexInclude
 )
 
 type indexColumn struct {
@@ -108,6 +109,9 @@ func encodeIndexInfoToLattice(ii *model.IndexInfo) Tuple {
 		Bool(!ii.Unique),
 		Bool(!ii.Primary),
 		Singleton(ii.Tp),
+		Singleton(ii.IncludeClause(func(name string) string {
+			return "`" + strings.ReplaceAll(strings.ToLower(name), "`", "``") + "`"
+		})),
 	}
 }
 func encodeImplicitPrimaryKeyToLattice(ci *model.ColumnInfo) Tuple {
@@ -116,6 +120,7 @@ func encodeImplicitPrimaryKeyToLattice(ci *model.ColumnInfo) Tuple {
 		Bool(false),
 		Bool(false),
 		Singleton(ast.IndexTypeBtree),
+		Singleton(""),
 	}
 }
 
@@ -149,6 +154,10 @@ func restoreIndexInfoFromUnwrapped(ctx *format.RestoreCtx, index []any, keyName 
 		}
 	}
 	ctx.WritePlain(")")
+	if include := index[indexInfoTupleIndexInclude].(string); include != "" {
+		ctx.WritePlain(" ")
+		ctx.WritePlain(include)
+	}
 }
 
 type columnMap map[string]Tuple

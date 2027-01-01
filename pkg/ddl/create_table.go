@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -1494,9 +1495,21 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	newColumns := referTblInfo.Cols()
 	newIndices := make([]*model.IndexInfo, 0, len(tblInfo.Indices))
 	for _, idx := range tblInfo.Indices {
-		if idx.State == model.StatePublic {
-			newIndices = append(newIndices, idx)
+		if idx.State != model.StatePublic {
+			continue
 		}
+		if idx.HasIncludeColumns() {
+			// `INCLUDE (*)` has the columns that are being added or dropped, but the new table does
+			// not. The new table has no entry yet, so none can miss an included column.
+			idx = idx.Clone()
+			idx.IncludeColumns = slices.DeleteFunc(idx.IncludeColumns, func(c *model.IndexColumn) bool {
+				return referTblInfo.Columns[c.Offset].State != model.StatePublic
+			})
+			for _, c := range idx.IncludeColumns {
+				c.AddedLater = false
+			}
+		}
+		newIndices = append(newIndices, idx)
 	}
 	tblInfo.Columns = newColumns
 	tblInfo.Indices = newIndices
@@ -1665,6 +1678,9 @@ func BuildTableInfo(
 				// all partial primary key.
 				return nil, dbterror.ErrUnsupportedAddPartialIndex.GenWithStackByArgs("create an primary key with partial index is not supported")
 			}
+			if constr.Option != nil && constr.Option.Include != nil {
+				return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("INCLUDE columns in a primary key")
+			}
 			isSingleIntPK := isSingleIntPKFromCol(constr, lastCol)
 			if ShouldBuildClusteredIndex(ctx.GetClusteredIndexDefMode(), constr.Option, isSingleIntPK) {
 				if isSingleIntPK {
@@ -1805,6 +1821,10 @@ func BuildTableInfo(
 		}
 		idxInfo.ID = AllocateIndexID(tbInfo)
 		tbInfo.Indices = append(tbInfo.Indices, idxInfo)
+	}
+
+	for _, idxInfo := range tbInfo.Indices {
+		addImplicitIncludeColumns(tbInfo, idxInfo)
 	}
 
 	err = addIndexForForeignKey(ctx, tbInfo)
