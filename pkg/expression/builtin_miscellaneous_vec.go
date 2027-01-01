@@ -669,6 +669,7 @@ func (b *builtinInetAtonSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, res
 	result.ResizeInt64(n, false)
 	i64s := result.Int64s()
 	result.MergeNulls(buf)
+	ec := errCtx(ctx)
 	for i := range n {
 		if result.IsNull(i) {
 			continue
@@ -677,6 +678,9 @@ func (b *builtinInetAtonSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, res
 		if len(ipAddr) == 0 || ipAddr[len(ipAddr)-1] == '.' {
 			// ip address should not end with '.'.
 			result.SetNull(i, true)
+			if err := ec.HandleError(errWrongValueForType.FastGenByArgs("string", ipAddr, "inet_aton")); err != nil {
+				return err
+			}
 			continue
 		}
 		// reset
@@ -689,18 +693,27 @@ func (b *builtinInetAtonSig) vecEvalInt(ctx EvalContext, input *chunk.Chunk, res
 				byteResult = byteResult*10 + digit
 				if byteResult > 255 {
 					result.SetNull(i, true)
+					if err := ec.HandleError(errWrongValueForType.FastGenByArgs("string", ipAddr, "inet_aton")); err != nil {
+						return err
+					}
 					break
 				}
 			} else if c == '.' {
 				dotCount++
 				if dotCount > 3 {
 					result.SetNull(i, true)
+					if err := ec.HandleError(errWrongValueForType.FastGenByArgs("string", ipAddr, "inet_aton")); err != nil {
+						return err
+					}
 					break
 				}
 				res = (res << 8) + byteResult
 				byteResult = 0
 			} else {
 				result.SetNull(i, true)
+				if err := ec.HandleError(errWrongValueForType.FastGenByArgs("string", ipAddr, "inet_aton")); err != nil {
+					return err
+				}
 				break // illegal char (not number or .)
 			}
 		}

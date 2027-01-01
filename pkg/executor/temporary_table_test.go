@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
@@ -181,4 +182,42 @@ func TestIssue58875(t *testing.T) {
 			require.Len(t, row[5].(string), 0)
 		}
 	}
+}
+
+func TestInetAtonInvalidInTemporaryTableFilter(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	// Temporary table filters are evaluated row by row, regular table filters
+	// are vectorized. Both must give NULL with a warning for invalid input.
+	for _, tbl := range []string{"create temporary table tmp (c varchar(20))", "create table tmp (c varchar(20))"} {
+		tk.MustExec("drop table if exists tmp")
+		tk.MustExec(tbl)
+		tk.MustExec("insert into tmp values ('11746988')")
+		tk.MustQuery("select c from tmp where inet_aton(c) is null").Check(testkit.Rows("11746988"))
+		tk.MustQuery("show warnings").CheckContain("1411")
+		tk.MustQuery("select c from tmp where inet_aton(c) >> 1").Check(testkit.Rows())
+		tk.MustQuery("select inet_aton(c) from tmp").Check(testkit.Rows("<nil>"))
+	}
+
+	// Strict DML keeps raising 1411, non-strict DML stores NULL with a warning.
+	tk.MustExec("drop table if exists tmp, t2")
+	tk.MustExec("create table t2 (a bigint)")
+	tk.MustExec("create table tmp (c varchar(20))")
+	tk.MustExec("insert into tmp values ('11746988')")
+	tk.MustExec("insert into t2 values (1)")
+	tk.MustExec("set sql_mode='STRICT_TRANS_TABLES'")
+	for _, q := range []string{
+		"insert into t2 values (inet_aton('11746988'))",
+		"insert into t2 select inet_aton(c) from tmp",
+		"update t2 set a = inet_aton('11746988')",
+	} {
+		tk.MustGetErrCode(q, errno.ErrWrongValueForType)
+	}
+	tk.MustExec("set sql_mode=''")
+	tk.MustExec("insert into t2 values (inet_aton('11746988'))")
+	tk.MustQuery("show warnings").CheckContain("1411")
+	tk.MustExec("insert into t2 select inet_aton(c) from tmp")
+	tk.MustQuery("show warnings").CheckContain("1411")
+	tk.MustQuery("select count(*), count(a) from t2").Check(testkit.Rows("3 1"))
 }

@@ -58,12 +58,17 @@ func TestInetAton(t *testing.T) {
 		f, err := fc.getFunction(ctx, datumsToConstants(tt["Input"]))
 		require.NoError(t, err)
 		d, err := evalBuiltinFunc(f, ctx, chunk.Row{})
+		require.NoError(t, err)
+		testutil.DatumEqual(t, tt["Expected"][0], d)
+		warnCnt := ctx.GetSessionVars().StmtCtx.WarningCount()
 		if tt["Expected"][0].IsNull() && !tt["Input"][0].IsNull() {
-			require.True(t, terror.ErrorEqual(err, errWrongValueForType))
+			require.Equal(t, uint16(1), warnCnt)
+			warns := ctx.GetSessionVars().StmtCtx.GetWarnings()
+			require.True(t, terror.ErrorEqual(warns[0].Err, errWrongValueForType))
 		} else {
-			require.NoError(t, err)
-			testutil.DatumEqual(t, tt["Expected"][0], d)
+			require.Zero(t, warnCnt)
 		}
+		ctx.GetSessionVars().StmtCtx.SetWarnings(nil)
 	}
 }
 
