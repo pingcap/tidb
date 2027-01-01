@@ -35,11 +35,11 @@ import (
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 	"github.com/pingcap/tidb/pkg/util/hack"
-	"golang.org/x/sync/errgroup"
 )
 
 // Mapping is one aggregate merge rule.
@@ -481,7 +481,8 @@ func (e *Exec) runMergePipeline(ctx context.Context) (*mergeRuntimeStats, error)
 		freeInputCh <- exec.NewFirstChunk(e.Children(0))
 	}
 
-	g, gctx := errgroup.WithContext(ctx)
+	// The caller's exec.Next cannot recover memory quota panics in pipeline goroutines.
+	g, gctx := util.NewErrorGroupWithRecoverWithCtx(ctx)
 	g.Go(func() error {
 		return e.runReader(gctx, inputCh, freeInputCh, stats)
 	})

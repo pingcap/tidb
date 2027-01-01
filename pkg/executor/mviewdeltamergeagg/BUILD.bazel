@@ -26,6 +26,7 @@ go_library(
         "//pkg/planner/util",
         "//pkg/table",
         "//pkg/types",
+        "//pkg/util",
         "//pkg/util/chunk",
         "//pkg/util/codec",
         "//pkg/util/collate",
@@ -34,7 +35,6 @@ go_library(
         "//pkg/util/logutil",
         "//pkg/util/redact",
         "@com_github_pingcap_errors//:errors",
-        "@org_golang_x_sync//errgroup",
         "@org_uber_go_zap//:zap",
     ],
 )
@@ -45,7 +45,7 @@ go_test(
     srcs = ["exec_test.go"],
     embed = [":mviewdeltamergeagg"],
     flaky = True,
-    shard_count = 42,
+    shard_count = 43,
     deps = [
         "//pkg/executor/internal/exec",
         "//pkg/executor/internal/util",
@@ -59,6 +59,7 @@ go_test(
         "//pkg/table/tables",
         "//pkg/types",
         "//pkg/util/chunk",
+        "//pkg/util/dbterror/exeerrors",
         "//pkg/util/execdetails",
         "//pkg/util/mock",
         "@com_github_stretchr_testify//require",
