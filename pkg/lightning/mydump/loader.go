@@ -944,6 +944,8 @@ func (l *MDLoader) GetAllFiles() map[string]FileInfo {
 	return allFiles
 }
 
+var newLimitedInterceptReader = objstore.NewLimitedInterceptReader
+
 func calculateFileBytes(ctx context.Context,
 	dataFile string,
 	compressType compressedio.CompressType,
@@ -954,13 +956,14 @@ func calculateFileBytes(ctx context.Context,
 	if err != nil {
 		return 0, 0, errors.Trace(err)
 	}
-	defer reader.Close()
 
 	decompressConfig := compressedio.DecompressConfig{ZStdDecodeConcurrency: 1}
-	compressReader, err := objstore.NewLimitedInterceptReader(reader, compressType, decompressConfig, offset)
+	compressReader, err := newLimitedInterceptReader(reader, compressType, decompressConfig, offset)
 	if err != nil {
+		_ = reader.Close()
 		return 0, 0, errors.Trace(err)
 	}
+	defer compressReader.Close()
 
 	readBytes := func() error {
 		n, err2 := compressReader.Read(bytes)

@@ -1,0 +1,796 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package t
+
+import (
+	"context"
+	"io"
+
+	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/objstore/compressedio"
+	"github.com/pingcap/tidb/pkg/objstore/objectio"
+)
+
+// Storage is a test stub for storeapi.Storage.
+type Storage interface {
+	Open(ctx context.Context, path string) (objectio.Reader, error)
+}
+
+type readerWrapper struct {
+	io.ReadSeekCloser
+}
+
+type parquetReader struct {
+	r io.ReadSeeker
+}
+
+type fileMeta struct{ Rows int64 }
+
+func (p *parquetReader) NumRows() int64      { return 0 }
+func (p *parquetReader) MetaData() *fileMeta { return &fileMeta{} }
+func (p *parquetReader) Close() error        { return nil }
+
+func newParquetReader(r io.ReadSeeker) (*parquetReader, error) {
+	return &parquetReader{r: r}, nil
+}
+
+type holder struct {
+	r     objectio.Reader
+	other *fileMeta
+}
+
+func badDirectLeak(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "a.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	_, err = io.ReadAll(r)
+	return err
+}
+
+func badDiscarded(ctx context.Context, s Storage) error {
+	_, err := s.Open(ctx, "a.csv") // want `opened objectio\.Reader must be closed`
+	return err
+}
+
+// Reproduces the exact #70929 bug: wrapped into a local struct, passed to parquet reader,
+// neither r nor wrapper nor pr is ever closed.
+func badWrappedParquetLeak(ctx context.Context, s Storage) (int64, error) {
+	r, err := s.Open(ctx, "a.parquet") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return 0, err
+	}
+	pr, err := newParquetReader(&readerWrapper{ReadSeekCloser: r})
+	if err != nil {
+		return 0, err
+	}
+	return pr.NumRows(), nil
+}
+
+func badReturnsMetadataLeak(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "a.parquet") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	pr, err := newParquetReader(&readerWrapper{ReadSeekCloser: r})
+	if err != nil {
+		return nil, err
+	}
+	return pr.MetaData(), nil
+}
+
+func goodDeferClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "a.csv")
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	_, err = io.ReadAll(r)
+	return err
+}
+
+func goodDeferClosureClose(ctx context.Context, s Storage) (int64, error) {
+	r, err := s.Open(ctx, "a.parquet")
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_ = r.Close()
+	}()
+	pr, err := newParquetReader(&readerWrapper{ReadSeekCloser: r})
+	if err != nil {
+		return 0, err
+	}
+	return pr.NumRows(), nil
+}
+
+func mustParquetReader(r io.ReadSeeker) *parquetReader {
+	return &parquetReader{r: r}
+}
+
+func goodWrapperClosedOnly(ctx context.Context, s Storage) (int64, error) {
+	r, err := s.Open(ctx, "a.parquet")
+	if err != nil {
+		return 0, err
+	}
+	pr := mustParquetReader(&readerWrapper{ReadSeekCloser: r})
+	defer pr.Close()
+	return pr.NumRows(), nil
+}
+
+// Separate constructor-failure test where error cleanup closes r directly
+// and the success path relies on pr.Close().
+func goodWrapperClosedWithErrCleanup(ctx context.Context, s Storage) (int64, error) {
+	r, err := s.Open(ctx, "a.parquet")
+	if err != nil {
+		return 0, err
+	}
+	pr, err := newParquetReader(&readerWrapper{ReadSeekCloser: r})
+	if err != nil {
+		_ = r.Close()
+		return 0, err
+	}
+	defer pr.Close()
+	return pr.NumRows(), nil
+}
+
+func goodReturnDirect(ctx context.Context, s Storage) (objectio.Reader, error) {
+	return s.Open(ctx, "a.csv")
+}
+
+func goodReturnWrapped(ctx context.Context, s Storage) (*readerWrapper, error) {
+	r, err := s.Open(ctx, "a.parquet")
+	if err != nil {
+		return nil, err
+	}
+	return &readerWrapper{ReadSeekCloser: r}, nil
+}
+
+func goodStoreOnReceiver(ctx context.Context, h *holder, s Storage) error {
+	r, err := s.Open(ctx, "a.csv")
+	if err != nil {
+		return err
+	}
+	h.r = r
+	return nil
+}
+
+func helperCloses(r objectio.Reader) error {
+	defer r.Close()
+	_, err := io.ReadAll(r)
+	return err
+}
+
+func goodHelperCloses(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "a.csv")
+	if err != nil {
+		return err
+	}
+	return helperCloses(r)
+}
+
+func goodNolint(ctx context.Context, s Storage) error {
+	//nolint:readerclose
+	r, err := s.Open(ctx, "a.csv")
+	if err != nil {
+		return err
+	}
+	_, err = io.ReadAll(r)
+	return err
+}
+
+var pkgStorage Storage
+var _, _ = pkgStorage.Open(context.Background(), "pkg.csv") // want `opened objectio\.Reader must be closed`
+
+func badDeferAndGoOpen(ctx context.Context, s Storage) {
+	defer s.Open(ctx, "defer.csv") // want `opened objectio\.Reader must be closed`
+	go s.Open(ctx, "go.csv")       // want `opened objectio\.Reader must be closed`
+}
+
+func openTwo(ctx context.Context, s Storage) (objectio.Reader, objectio.Reader, error) {
+	r1, err := s.Open(ctx, "1.csv")
+	if err != nil {
+		return nil, nil, err
+	}
+	r2, err := s.Open(ctx, "2.csv")
+	if err != nil {
+		_ = r1.Close()
+		return nil, nil, err
+	}
+	return r1, r2, nil
+}
+
+func badTupleSecondLeaked(ctx context.Context, s Storage) error {
+	r1, r2, err := openTwo(ctx, s) // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	defer r1.Close()
+	_, err = io.ReadAll(r2)
+	return err
+}
+
+func badTupleSecondDiscarded(ctx context.Context, s Storage) error {
+	r1, _, err := openTwo(ctx, s) // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	defer r1.Close()
+	return nil
+}
+
+func goodTupleBothForwarded(ctx context.Context, s Storage) (objectio.Reader, objectio.Reader, error) {
+	return openTwo(ctx, s)
+}
+
+func goodTupleBothClosed(ctx context.Context, s Storage) error {
+	r1, r2, err := openTwo(ctx, s)
+	if err != nil {
+		return err
+	}
+	defer r1.Close()
+	defer r2.Close()
+	return nil
+}
+
+func goodMapLookupClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "m.csv")
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	defer m["x"].Close()
+	return nil
+}
+
+func goodMapCommaOkClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "m2.csv")
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	if v, ok := m["x"]; ok {
+		defer v.Close()
+	}
+	return nil
+}
+
+func badMapWrongKeyClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "m3.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	defer m["y"].Close()
+	return nil
+}
+
+func badUncalledClosure(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "c.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	f := func() { _ = r.Close() }
+	_ = f
+	return nil
+}
+
+func sampleStats(_ objectio.Reader) *fileMeta {
+	return &fileMeta{}
+}
+
+func badUnrelatedHelperReturn(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "stats.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	return sampleStats(r), nil
+}
+
+func enclose(objectio.Reader) {}
+
+func badEncloseNoOp(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "enclose.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	enclose(r)
+	return nil
+}
+
+func stash(h *holder, r objectio.Reader) {
+	h.r = r
+}
+
+func badStashLocalHolder(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "stash.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	stash(&holder{}, r)
+	return nil
+}
+
+func goodStashEscapingHolder(ctx context.Context, h *holder, s Storage) error {
+	r, err := s.Open(ctx, "stash2.csv")
+	if err != nil {
+		return err
+	}
+	stash(h, r)
+	return nil
+}
+
+func goodStashLocalReturned(ctx context.Context, s Storage) (*holder, error) {
+	r, err := s.Open(ctx, "stash3.csv")
+	if err != nil {
+		return nil, err
+	}
+	lh := &holder{}
+	stash(lh, r)
+	return lh, nil
+}
+
+func badLocalSliceLeak(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "slice.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	rs := make([]objectio.Reader, 1)
+	rs[0] = r
+	_ = rs
+	return nil
+}
+
+func goodLocalSliceReturned(ctx context.Context, s Storage) ([]objectio.Reader, error) {
+	r, err := s.Open(ctx, "slice2.csv")
+	if err != nil {
+		return nil, err
+	}
+	rs := make([]objectio.Reader, 1)
+	rs[0] = r
+	return rs, nil
+}
+
+func goodLocalSliceClosed(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "slice3.csv")
+	if err != nil {
+		return err
+	}
+	rs := make([]objectio.Reader, 1)
+	rs[0] = r
+	defer rs[0].Close()
+	return nil
+}
+
+func badMapOverwrittenKey(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "m_overwrite.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	m["x"] = other
+	defer m["x"].Close()
+	return nil
+}
+
+type customMapKey string
+
+func goodMapInterfaceKey(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "m_any.csv")
+	if err != nil {
+		return err
+	}
+	m := map[any]objectio.Reader{}
+	m[any("x")] = r
+	defer m[any("x")].Close()
+	return nil
+}
+
+func badMapDistinctInterfaceKeyTypes(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "m_any_diff.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[any]objectio.Reader{}
+	m[any(customMapKey("x"))] = r
+	defer m[any("x")].Close()
+	return nil
+}
+
+func wrapViaStash(r objectio.Reader) *holder {
+	h := &holder{}
+	stash(h, r)
+	return h
+}
+
+func goodWrapViaStash(ctx context.Context, s Storage) (*holder, error) {
+	r, err := s.Open(ctx, "wrap_stash.csv")
+	if err != nil {
+		return nil, err
+	}
+	return wrapViaStash(r), nil
+}
+
+func identityReader(r objectio.Reader) objectio.Reader {
+	return r
+}
+
+func goodIdentityAlias(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "identity.csv")
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	borrowed := identityReader(r)
+	_, err = io.ReadAll(borrowed)
+	return err
+}
+
+func badCallbackWrongField(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_wrong_field.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	cb := struct{ cleanup, noop func() }{
+		cleanup: func() { _ = r.Close() },
+		noop:    func() {},
+	}
+	defer cb.noop()
+	return nil
+}
+
+func consumeMap(_ map[string]objectio.Reader) {}
+
+func goodReassignedCapturedMap(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "map_reassigned.csv")
+	if err != nil {
+		return err
+	}
+	m := make(map[string]objectio.Reader)
+	defer func() { consumeMap(m) }()
+	m["x"] = r
+	saved := m
+	m = make(map[string]objectio.Reader)
+	m["x"] = other
+	defer saved["x"].Close()
+	return nil
+}
+
+func badMapBranchOverwrite(ctx context.Context, s Storage, other objectio.Reader, cond bool) error {
+	r, err := s.Open(ctx, "map_branch_ow.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	if cond {
+		m["x"] = other
+	}
+	defer m["x"].Close()
+	return nil
+}
+
+func wrapOther(r objectio.Reader) *fileMeta {
+	h := &holder{}
+	stash(h, r)
+	return h.other
+}
+
+func badWrapOtherField(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "wrap_other.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	return wrapOther(r), nil
+}
+
+func badDirectStashOtherField(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "stash_other.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	h := &holder{}
+	stash(h, r)
+	return h.other, nil
+}
+
+func goodWrapSameField(ctx context.Context, s Storage) (objectio.Reader, error) {
+	r, err := s.Open(ctx, "wrap_same_field.csv")
+	if err != nil {
+		return nil, err
+	}
+	h := &holder{}
+	stash(h, r)
+	return h.r, nil
+}
+
+func identityPhi(r objectio.Reader, branch int) objectio.Reader {
+	var out objectio.Reader
+	switch branch {
+	case 0:
+		out = r
+	case 1:
+		out = nil
+	default:
+		out = r
+	}
+	return out
+}
+
+func goodIdentityPhiAlias(ctx context.Context, s Storage, branch int) error {
+	r, err := s.Open(ctx, "identity_phi.csv")
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	borrowed := identityPhi(r, branch)
+	if borrowed != nil {
+		_, err = io.ReadAll(borrowed)
+	}
+	return err
+}
+
+func badCopiedHolderOtherField(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "copied_holder.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	h := holder{}
+	h.r = r
+	c := h
+	return c.other, nil
+}
+
+// Close is a free no-op function (not a receiver method) and must NOT suppress leaks.
+func Close(_ objectio.Reader) {}
+
+func badFreeCloseFunc(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "free_close.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	Close(r)
+	return nil
+}
+
+func badMapLookupBeforeStore(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "map_before_store.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": other}
+	defer m["x"].Close()
+	m["x"] = r
+	return nil
+}
+
+func badSliceWrongIndexClose(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "slice_wrong_idx.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	rs := []objectio.Reader{r, other}
+	defer rs[1].Close()
+	return nil
+}
+
+func goodSliceRightIndexClose(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "slice_right_idx.csv")
+	if err != nil {
+		return err
+	}
+	rs := []objectio.Reader{r, other}
+	defer rs[0].Close()
+	return nil
+}
+
+func badNegativeSliceOffsetTerminates(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "neg_slice_offset.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	rs := []objectio.Reader{r}
+	offset := -1
+	for len(rs) > 0 {
+		rs = rs[offset:]
+	}
+	return nil
+}
+
+func wrapSlicePhi(r objectio.Reader, b bool) []objectio.Reader {
+	rs := []objectio.Reader{r}
+	if b {
+		rs = rs[:]
+	}
+	return rs
+}
+
+func goodWrapSlicePhi(ctx context.Context, s Storage, b bool) ([]objectio.Reader, error) {
+	r, err := s.Open(ctx, "wrap_slice_phi.csv")
+	if err != nil {
+		return nil, err
+	}
+	return wrapSlicePhi(r, b), nil
+}
+
+func badCapturedClosureVarReassigned(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_captured_var_reassigned.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	f := func() { _ = r.Close() }
+	_ = func() { _ = f }
+	f = func() {}
+	defer f()
+	return nil
+}
+
+func (h *holder) Other() *fileMeta { return h.other }
+
+func wrapHolderMethodOther(r objectio.Reader) *fileMeta {
+	h := &holder{r: r, other: &fileMeta{}}
+	return h.Other()
+}
+
+func badWrapMethodOtherField(ctx context.Context, s Storage) (*fileMeta, error) {
+	r, err := s.Open(ctx, "wrap_method_other.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return nil, err
+	}
+	return wrapHolderMethodOther(r), nil
+}
+
+func eachPath(yield func(string) bool) {
+	yield("iter.csv")
+}
+
+func badRangeOverFuncLeak(ctx context.Context, s Storage) error {
+	for path := range eachPath {
+		r, err := s.Open(ctx, path) // want `opened objectio\.Reader must be closed`
+		if err != nil {
+			return err
+		}
+		_, _ = io.ReadAll(r)
+	}
+	return nil
+}
+
+func goodRangeOverFuncClose(ctx context.Context, s Storage) error {
+	for path := range eachPath {
+		r, err := s.Open(ctx, path)
+		if err != nil {
+			return err
+		}
+		_ = r.Close()
+	}
+	return nil
+}
+
+func badCompressedIONonOwningClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "non_owning.snappy") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	cr, err := compressedio.NewReader(compressedio.Snappy, compressedio.DecompressConfig{}, r)
+	if err != nil {
+		return err
+	}
+	defer cr.Close()
+	_, err = io.ReadAll(cr)
+	return err
+}
+
+func badNopCloserNonOwningClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "nop_closer.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	nc := io.NopCloser(r)
+	defer nc.Close()
+	_, err = io.ReadAll(nc)
+	return err
+}
+
+func goodLimitedInterceptReaderOwningClose(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "owning.snappy")
+	if err != nil {
+		return err
+	}
+	cr, err := objstore.NewLimitedInterceptReader(r, compressedio.Snappy, compressedio.DecompressConfig{}, 0)
+	if err != nil {
+		_ = r.Close()
+		return err
+	}
+	defer cr.Close()
+	_, err = io.ReadAll(cr)
+	return err
+}
+
+func badMapDeleteBeforeLookup(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "map_delete.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	delete(m, "x")
+	if v := m["x"]; v != nil {
+		_ = v.Close()
+	}
+	return nil
+}
+
+func badMapClearBeforeRange(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "map_clear.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": r}
+	clear(m)
+	for _, v := range m {
+		_ = v.Close()
+	}
+	return nil
+}
+
+func badSliceDrainLoopTerminates(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "slice_drain.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	rs := make([]objectio.Reader, 65536)
+	rs[65535] = r
+	for len(rs) > 0 {
+		rs = rs[1:]
+	}
+	return nil
+}
+
+func goodSliceDrainLoopCloses(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "slice_drain_close.csv")
+	if err != nil {
+		return err
+	}
+	rs := make([]objectio.Reader, 65536)
+	rs[65535] = r
+	for len(rs) > 0 {
+		if rs[0] != nil {
+			_ = rs[0].Close()
+		}
+		rs = rs[1:]
+	}
+	return nil
+}
+
+func putIntoMap(m map[string]objectio.Reader, r objectio.Reader) {
+	m["k"] = r
+}
+
+func badPutIntoLocalMapDiscarded(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "put_local_map_discard.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	putIntoMap(make(map[string]objectio.Reader), r)
+	return nil
+}
+
+func goodPutIntoLocalMapReturned(ctx context.Context, s Storage) (map[string]objectio.Reader, error) {
+	r, err := s.Open(ctx, "put_local_map_return.csv")
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]objectio.Reader)
+	putIntoMap(m, r)
+	return m, nil
+}
