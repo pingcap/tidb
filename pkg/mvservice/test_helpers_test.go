@@ -127,6 +127,8 @@ type recordingSessionContext struct {
 	restrictedAnalyzePartitionConcurrency   []int
 	restrictedRows                          map[string][]chunk.Row
 	restrictedErrs                          map[string]error
+	restrictedErrBySecondArg                map[string]error
+	restrictedCtxDeadlines                  []time.Duration
 	restrictedAffectedRows                  map[string][]uint64
 	restrictedAffectedPos                   map[string]int
 }
@@ -163,12 +165,13 @@ func (a *faultyGlobalAccessor) GetGlobalSysVar(name string) (string, error) {
 
 func newRecordingSessionContext() *recordingSessionContext {
 	return &recordingSessionContext{
-		Context:                mock.NewContext(),
-		execErrs:               make(map[string]error),
-		restrictedRows:         make(map[string][]chunk.Row),
-		restrictedErrs:         make(map[string]error),
-		restrictedAffectedRows: make(map[string][]uint64),
-		restrictedAffectedPos:  make(map[string]int),
+		Context:                  mock.NewContext(),
+		execErrs:                 make(map[string]error),
+		restrictedRows:           make(map[string][]chunk.Row),
+		restrictedErrs:           make(map[string]error),
+		restrictedErrBySecondArg: make(map[string]error),
+		restrictedAffectedRows:   make(map[string][]uint64),
+		restrictedAffectedPos:    make(map[string]int),
 	}
 }
 
@@ -192,7 +195,12 @@ func (s *recordingSessionContext) ExecuteInternal(ctx context.Context, sql strin
 	return nil, nil
 }
 
-func (s *recordingSessionContext) ExecRestrictedSQL(_ context.Context, _ []sqlexec.OptionFuncAlias, sql string, args ...any) ([]chunk.Row, []*resolve.ResultField, error) {
+func (s *recordingSessionContext) ExecRestrictedSQL(ctx context.Context, _ []sqlexec.OptionFuncAlias, sql string, args ...any) ([]chunk.Row, []*resolve.ResultField, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		s.restrictedCtxDeadlines = append(s.restrictedCtxDeadlines, time.Until(deadline))
+	} else {
+		s.restrictedCtxDeadlines = append(s.restrictedCtxDeadlines, 0)
+	}
 	s.executedRestrictedSQL = append(s.executedRestrictedSQL, sql)
 	argsCopy := make([]any, len(args))
 	copy(argsCopy, args)
@@ -228,6 +236,13 @@ func (s *recordingSessionContext) ExecRestrictedSQL(_ context.Context, _ []sqlex
 	}
 	if err, ok := s.restrictedErrs[sql]; ok {
 		return nil, nil, err
+	}
+	if len(args) > 1 {
+		if name, ok := args[1].(string); ok {
+			if err, ok := s.restrictedErrBySecondArg[name]; ok {
+				return nil, nil, err
+			}
+		}
 	}
 	if rows, ok := s.restrictedRows[sql]; ok {
 		return rows, nil, nil

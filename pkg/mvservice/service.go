@@ -1281,8 +1281,13 @@ func (t *MVService) fetchAllMVLogAccumulationAlerts() (int, error) {
 	if err != nil {
 		result = mvDurationResultFailed
 		fields := append(t.runtimeLogFields(), zap.Error(err))
-		logutil.BgLogger().Warn("fetch mvlog accumulation row counts failed", fields...)
-		return 0, err
+		if len(rowCounts) == 0 {
+			logutil.BgLogger().Warn("fetch mvlog accumulation row counts failed", fields...)
+			return 0, err
+		}
+		// Partial failure: still report alerts for the healthy MLogs
+		// instead of leaving the gauge stale until the next scan.
+		logutil.BgLogger().Warn("fetch mvlog accumulation row counts partially failed, reporting healthy mvlogs", fields...)
 	}
 	alertedCount := 0
 	for mlogID, rowCount := range rowCounts {

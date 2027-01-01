@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	meta "github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/ast"
@@ -1131,6 +1132,30 @@ func TestServerHelperLoadTiDBMVLogAccumulationRowCounts(t *testing.T) {
 	require.Equal(t, []int{1}, se.restrictedDistSQLScanConcurrency)
 	require.Equal(t, 7, se.GetSessionVars().DistSQLScanConcurrency())
 	require.Equal(t, map[int64]uint64{201: 50}, got)
+
+	t.Run("one_mlog_error_does_not_abort_healthy_mlogs", func(t *testing.T) {
+		se := newRecordingSessionContext()
+		se.restrictedRows[testSQLCountMVLogRows] = []chunk.Row{
+			chunk.MutRowFromDatums([]types.Datum{types.NewIntDatum(50)}).ToRow(),
+		}
+		se.restrictedErrBySecondArg["mlog_broken"] = errors.New("tiflash unavailable")
+		se.restrictedErrBySecondArg["mlog_dropped"] = infoschema.ErrTableNotExists.GenWithStackByArgs("test", "mlog_dropped")
+
+		tasks := map[int64]*mlogAccumulationTask{
+			201: {schemaName: "test", mlogName: "mlog1", alertRows: 50},
+			202: {schemaName: "test", mlogName: "mlog_broken", alertRows: 50},
+			203: {schemaName: "test", mlogName: "mlog_dropped", alertRows: 50},
+		}
+		got, err := (&serviceHelper{}).LoadTiDBMVLogAccumulationRowCounts(
+			context.Background(), recordingSessionPool{se: se}, tasks)
+		require.ErrorContains(t, err, "tiflash unavailable")
+		require.Equal(t, map[int64]uint64{201: 50}, got)
+		require.Len(t, se.executedRestrictedSQL, 3)
+		for _, deadline := range se.restrictedCtxDeadlines {
+			require.Positive(t, deadline)
+			require.LessOrEqual(t, deadline, mvLogAccumulationCountTimeout)
+		}
+	})
 }
 
 func TestServerHelperGetCurrentTSO(t *testing.T) {
