@@ -2919,6 +2919,13 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverBasic(t *testing.T) {
 	mvTable, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("mv"))
 	require.NoError(t, err)
 	oldMViewID := mvTable.Meta().ID
+	// The late ALTER event will refer to the old physical ID.
+	dom.DDLNotifier().Stop()
+	tk.MustExec("alter materialized view mv refresh next date_add(now(), interval 1 hour)")
+	const schedule = "select OBJECT_ID, DDL_JOB_ID, STATE from mysql.tidb_mvservice_schedule_sync_state"
+	applied := tk.MustQuery(schedule).Rows()
+	require.Len(t, applied, 1)
+	require.Equal(t, "APPLIED", applied[0][2])
 	tk.MustExec(fmt.Sprintf(
 		"insert into mysql.tidb_mview_refresh_alert (MVIEW_ID, MVIEW_SCHEMA, MVIEW_NAME, ALERT_LEVEL, LAST_SUCCESS_SNAPSHOT_TIME, UPDATE_TIME) values (%d, 'test', 'mv', 'warning', UTC_TIMESTAMP(), UTC_TIMESTAMP())",
 		oldMViewID,
@@ -2936,6 +2943,14 @@ func TestMaterializedViewRefreshCompleteOutOfPlaceCutoverBasic(t *testing.T) {
 	require.NoError(t, err)
 	newMViewID := mvTable.Meta().ID
 	require.NotEqual(t, oldMViewID, newMViewID)
+	want := testkit.Rows(fmt.Sprintf("%d %v APPLIED", newMViewID, applied[0][1]))
+	tk.MustQuery(schedule).Check(want)
+	dom.DDLNotifier().OnBecomeOwner()
+	defer dom.DDLNotifier().Stop()
+	require.Eventually(t, func() bool {
+		return len(tk.MustQuery("select 1 from mysql.tidb_ddl_notifier limit 1").Rows()) == 0
+	}, 10*time.Second, 100*time.Millisecond)
+	tk.MustQuery(schedule).Check(want)
 
 	baseTable, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, err)

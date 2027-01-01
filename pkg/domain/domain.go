@@ -1051,6 +1051,15 @@ func (do *Domain) GetKSGlobalVarAccessor(targetKS string) (variable.GlobalVarAcc
 	return mgr.GlobalVarAccessor(), nil
 }
 
+// GetKSServerInfoSyncer returns the syncer of the server info in the given keyspace.
+func (do *Domain) GetKSServerInfoSyncer(targetKS string) (*serverinfo.Syncer, error) {
+	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return mgr.ServerInfoSyncer(), nil
+}
+
 // GetKSSessPool returns the session pool for the given keyspace.
 func (do *Domain) GetKSSessPool(targetKS string) (util.DestroyableSessionPool, error) {
 	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)
@@ -1448,6 +1457,20 @@ func (do *Domain) AdvancedSysSessionPool() syssession.Pool {
 // SysProcTracker returns the system processes tracker.
 func (do *Domain) SysProcTracker() sysproctrack.Tracker {
 	return &do.sysProcesses
+}
+
+// HasSysProcess reports whether the internal process is currently tracked.
+func (do *Domain) HasSysProcess(id uint64) bool {
+	s := &do.sysProcesses
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.procMap[id]
+	return ok
+}
+
+// KillSysProcessWithContext reports whether a tracked process was signaled.
+func (do *Domain) KillSysProcessWithContext(ctx context.Context, id uint64) (bool, error) {
+	return do.sysProcesses.killSysProcess(ctx, id)
 }
 
 // DDLNotifier returns the DDL notifier.
@@ -3290,11 +3313,21 @@ func (s *SysProcesses) GetSysProcessList() map[uint64]*sessmgr.ProcessInfo {
 
 // KillSysProcess kills sys process with specified ID
 func (s *SysProcesses) KillSysProcess(id uint64) {
+	_, _ = s.killSysProcess(context.Background(), id)
+}
+
+func (s *SysProcesses) killSysProcess(ctx context.Context, id uint64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A remote KILL can expire while waiting for the process lock.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if proc, ok := s.procMap[id]; ok {
 		proc.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+		return true, nil
 	}
+	return false, nil
 }
 
 // StartMVService starts background MV maintenance and cross-server DDL notifications.

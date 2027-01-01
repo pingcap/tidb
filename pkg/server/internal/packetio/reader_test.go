@@ -22,6 +22,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pingcap/errors"
@@ -106,7 +107,219 @@ func TestPacketIOReadLoopContinuations(t *testing.T) {
 	}
 }
 
+type deadlineTrackingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (c *deadlineTrackingConn) SetReadDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, deadline)
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(deadline)
+}
+
+func (c *deadlineTrackingConn) deadlineUpdates() (int, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.deadlines), c.deadlines[len(c.deadlines)-1]
+}
+
+// A transport such as TLS can return bytes and a timeout together. Coalesce
+// direct reads so the pipe deadline can expire after a partial payload.
+type partialTimeoutConn struct{ net.Conn }
+
+func (c *partialTimeoutConn) Read(data []byte) (int, error) {
+	if len(data) > util.DefaultReaderSize {
+		return io.ReadFull(c.Conn, data)
+	}
+	return c.Conn.Read(data)
+}
+
 func TestPacketIOReadLoopDeadline(t *testing.T) {
+	pingPacket := func(p *PacketIO, compression int) []byte {
+		packet := []byte{1, 0, 0, 0, mysql.ComPing}
+		if compression == mysql.CompressionNone {
+			return packet
+		}
+		p.SetCompressionAlgorithm(compression)
+		return append([]byte{5, 0, 0, 0, 0, 0, 0}, packet...)
+	}
+
+	t.Run("peer closes before idle prefetch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			conn := util.NewBufferedReadConn(server)
+			defer conn.Close()
+			p := New(conn)
+			p.SetReadTimeout(time.Second)
+			p.StartReadLoop()
+			packet := pingPacket(p, mysql.CompressionNone)
+			go func() { _, _ = client.Write(packet) }()
+			_, err := p.ReadCommand()
+			require.NoError(t, err)
+			require.NoError(t, client.Close())
+			time.Sleep(idlePrefetchDelay)
+			synctest.Wait()
+			require.Equal(t, 0, conn.IsAlive())
+		})
+	})
+
+	t.Run("earlier timer with partial envelope data", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			conn := util.NewBufferedReadConn(&partialTimeoutConn{server})
+			defer conn.Close()
+			p := New(conn)
+			ping := pingPacket(p, mysql.CompressionZlib)
+			p.SetReadTimeout(10 * time.Millisecond)
+			p.StartReadLoop()
+			go func() { _, _ = client.Write(ping) }()
+			_, err := p.ReadCommand()
+			require.NoError(t, err)
+			time.Sleep(4 * time.Millisecond)
+
+			// Read the envelope header separately so bufio reads the payload
+			// directly. The old timer fires at 10ms, the new one at 14ms.
+			p.SetSequence(0)
+			p.SetCompressedSequence(0)
+			packet := append([]byte{0, 0, 0, 0, mysql.ComQuery}, bytes.Repeat([]byte{'x'}, conn.Size())...)
+			putUint24(packet, len(packet)-4)
+			var header [7]byte
+			putUint24(header[:], len(packet))
+			go func() {
+				_, _ = client.Write(header[:])
+				_, _ = client.Write(packet[:5])
+				select {
+				case <-time.After(7 * time.Millisecond):
+					_, _ = client.Write(packet[5:])
+				case <-conn.Done():
+				}
+			}()
+			command, err := p.ReadCommand()
+			require.NoError(t, err)
+			require.Equal(t, mysql.ComQuery, command.Type)
+			require.Equal(t, packet[5:], command.Data)
+		})
+	})
+
+	testIdleBetweenCommands := func(t *testing.T, compression int) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			transport := &deadlineTrackingConn{Conn: server}
+			observed := &observedTLSReadConn{Conn: transport}
+			conn := util.NewBufferedReadConn(observed)
+			defer conn.Close()
+			p := New(conn)
+			packet := pingPacket(p, compression)
+			p.SetReadTimeout(time.Second)
+			p.StartReadLoop()
+			synctest.Wait()
+			require.True(t, observed.reading.Load(), "startup immediately watches for disconnects")
+
+			var updates int
+			for i := range 2 {
+				p.SetSequence(0)
+				p.SetCompressedSequence(0)
+				go func() { _, _ = client.Write(packet) }()
+				cmd, err := p.ReadCommand()
+				require.NoError(t, err)
+				require.Equal(t, mysql.ComPing, cmd.Type)
+				synctest.Wait()
+				count, deadline := transport.deadlineUpdates()
+				if i == 0 {
+					updates = count
+					require.False(t, deadline.IsZero())
+				} else {
+					require.Equal(t, updates, count, "short commands share the transport timer")
+				}
+				// The second read must extend the first idle deadline.
+				time.Sleep(idlePrefetchDelay / 2)
+				synctest.Wait()
+				require.False(t, observed.reading.Load(), "no idle socket read between short commands")
+			}
+
+			time.Sleep(idlePrefetchDelay / 2)
+			synctest.Wait()
+			require.True(t, observed.reading.Load(), "idle prefetch resumes while SQL runs")
+			_, deadline := transport.deadlineUpdates()
+			require.True(t, deadline.IsZero())
+			require.NoError(t, client.Close())
+			synctest.Wait()
+			require.Equal(t, 0, conn.IsAlive())
+		})
+	}
+
+	testFragmentedHeader := func(t *testing.T, compression int) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			conn := util.NewBufferedReadConn(server)
+			defer conn.Close()
+			p := New(conn)
+			packet := pingPacket(p, compression)
+			p.SetReadTimeout(10 * time.Millisecond)
+			p.StartReadLoop()
+			synctest.Wait()
+
+			go func() { _, _ = client.Write(packet) }()
+			_, err := p.ReadCommand()
+			require.NoError(t, err)
+			synctest.Wait()
+			time.Sleep(4 * time.Millisecond)
+
+			// The second header straddles the first timer (10ms) but
+			// finishes before its own deadline (14ms).
+			p.SetSequence(0)
+			p.SetCompressedSequence(0)
+			go func() {
+				_, _ = client.Write(packet[:2])
+				time.Sleep(7 * time.Millisecond)
+				_, _ = client.Write(packet[2:])
+			}()
+			cmd, err := p.ReadCommand()
+			require.NoError(t, err)
+			require.Equal(t, mysql.ComPing, cmd.Type)
+
+			if compression != mysql.CompressionNone {
+				// The first envelope holds just the MySQL header. A buffered
+				// byte from the second envelope is not yet a payload byte.
+				// Both reads get 10ms even though the whole command takes 12ms.
+				p.SetSequence(0)
+				p.SetCompressedSequence(0)
+				go func() {
+					time.Sleep(6 * time.Millisecond)
+					_, _ = client.Write([]byte{4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1})
+					time.Sleep(6 * time.Millisecond)
+					_, _ = client.Write([]byte{0, 0, 1, 0, 0, 0, mysql.ComPing})
+				}()
+				cmd, err = p.ReadCommand()
+				require.NoError(t, err)
+				require.Equal(t, mysql.ComPing, cmd.Type)
+			}
+
+			// A smaller wait_timeout must shorten the transport deadline.
+			p.SetReadTimeout(time.Millisecond)
+			start := time.Now()
+			_, err = p.ReadCommand()
+			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+			require.Equal(t, time.Millisecond, time.Since(start))
+		})
+	}
+
+	for _, compression := range []int{mysql.CompressionNone, mysql.CompressionZlib, mysql.CompressionZstd} {
+		t.Run(fmt.Sprintf("idle read between commands/%d", compression), func(t *testing.T) {
+			testIdleBetweenCommands(t, compression)
+		})
+		t.Run(fmt.Sprintf("earlier timer during a fragmented header/%d", compression), func(t *testing.T) {
+			testFragmentedHeader(t, compression)
+		})
+	}
+
 	client, server := net.Pipe()
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
@@ -150,6 +363,53 @@ func TestPacketIOReadLoopCommandValidation(t *testing.T) {
 }
 
 func TestPacketIOReadLoopClose(t *testing.T) {
+	for _, action := range []string{"close", "abort", "abort buffered"} {
+		t.Run("inline "+action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer client.Close()
+				conn := util.NewBufferedReadConn(server)
+				defer conn.Close()
+				p := New(conn)
+				p.StartReadLoop()
+				packet := []byte{1, 0, 0, 0, mysql.ComPing}
+				if action == "abort buffered" {
+					packet = append(packet, packet...)
+				}
+				go func() { _, _ = client.Write(packet) }()
+				_, err := p.ReadCommand()
+				require.NoError(t, err)
+				if action == "abort buffered" {
+					p.SetSequence(0)
+					conn.AbortReads()
+					_, err = p.ReadCommand()
+					require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+					return
+				}
+
+				// Let the prefetcher park on its idle timer before blocking
+				// in another read. A mutex wait is not durable in synctest.
+				synctest.Wait()
+				result := make(chan error, 1)
+				go func() {
+					_, err := p.ReadPacket()
+					result <- err
+				}()
+				synctest.Wait()
+				// A blocked inline read retains ownership beyond the idle delay.
+				time.Sleep(idlePrefetchDelay)
+				if action == "abort" {
+					conn.AbortReads()
+					require.ErrorIs(t, <-result, os.ErrDeadlineExceeded)
+				} else {
+					require.NoError(t, conn.Close())
+					require.Error(t, <-result)
+					require.Equal(t, 0, conn.IsAlive())
+				}
+			})
+		})
+	}
+
 	client, server := net.Pipe()
 	defer client.Close()
 	conn := util.NewBufferedReadConn(server)
@@ -171,13 +431,40 @@ func TestPacketIOReadLoopClose(t *testing.T) {
 
 type panicReadConn struct {
 	net.Conn
+	passThrough bool
 }
 
-func (*panicReadConn) Read([]byte) (int, error) {
+func (c *panicReadConn) Read(data []byte) (int, error) {
+	if c.passThrough {
+		return c.Conn.Read(data)
+	}
 	panic("injected reader panic")
 }
 
 func TestPacketIOReadLoopPanic(t *testing.T) {
+	t.Run("inline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			transport := &panicReadConn{Conn: server, passThrough: true}
+			conn := util.NewBufferedReadConn(transport)
+			defer conn.Close()
+			p := New(conn)
+			p.StartReadLoop()
+			go func() { _, _ = client.Write([]byte{1, 0, 0, 0, mysql.ComPing}) }()
+			_, err := p.ReadCommand()
+			require.NoError(t, err)
+
+			transport.passThrough = false
+			_, err = p.ReadPacket()
+			require.ErrorIs(t, err, net.ErrClosed)
+			synctest.Wait()
+			require.Equal(t, 0, conn.IsAlive())
+			_, err = p.ReadCommand()
+			require.ErrorIs(t, err, net.ErrClosed)
+		})
+	})
+
 	for _, source := range []string{"transport", "decoder"} {
 		for _, readKind := range []string{"command", "continuation"} {
 			t.Run(source+"/"+readKind, func(t *testing.T) {

@@ -104,6 +104,51 @@ func TestNestedMaterializedViewModifyColumn(t *testing.T) {
 	}
 }
 
+func TestNestedMaterializedViewModifyColumnAggregates(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newMViewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int not null, b int not null, v int not null, index idx_ab(a, b))")
+	tk.MustExec("insert into t values (1, 1, 10), (1, 2, 20)")
+	tk.MustExec("create materialized view log on t (a, b, v)")
+	tk.MustExec("create materialized view mv1 (a, b, lo, hi, cnt) as select a, b, min(v), max(v), count(1) from t group by a, b")
+	tk.MustExec("create materialized view log on mv1 (a, b, lo, hi, cnt)")
+	tk.MustExec("create materialized view mv2 (a, mn, mx, cnt) as select a, min(lo), max(hi), count(1) from mv1 group by a")
+	tk.MustExec("create materialized view log on mv2 (a, mn, mx, cnt)")
+	tk.MustExec("create materialized view mv3 (a, n, cnt) as select a, count(mn), count(1) from mv2 where mx > 100 group by a")
+	tk.MustExec("create materialized view sibling (a, cnt) as select a, count(1) from mv1 where hi > 100 group by a")
+	tk.MustExec("alter table t modify column v bigint not null")
+	jobID, err := strconv.ParseInt(fmt.Sprint(tk.MustQuery("admin show ddl jobs 1").Rows()[0][0]), 10, 64)
+	require.NoError(t, err)
+	job, err := ddl.GetHistoryJobByID(tk.Session(), jobID)
+	require.NoError(t, err)
+	require.Equal(t, job.TableID, job.BinlogInfo.TableInfo.ID)
+	names := make([]string, 0, len(job.BinlogInfo.MultipleTableInfos))
+	for _, info := range job.BinlogInfo.MultipleTableInfos {
+		names = append(names, info.Name.L)
+		current, ok := dom.InfoSchema().TableInfoByID(info.ID)
+		require.True(t, ok)
+		require.Equal(t, current.Columns, info.Columns, info.Name.L)
+	}
+	// mv3 and sibling depend on the widened columns but their output types are unchanged.
+	require.ElementsMatch(t, []string{"t", "$mlog$t", "mv1", "$mlog$mv1", "mv2", "$mlog$mv2"}, names)
+	tk.MustQuery("select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and column_name in ('lo','hi','mn','mx') order by table_name, ordinal_position").Check(testkit.Rows(
+		"$mlog$mv1 lo bigint", "$mlog$mv1 hi bigint", "$mlog$mv2 mn bigint", "$mlog$mv2 mx bigint",
+		"mv1 lo bigint", "mv1 hi bigint", "mv2 mn bigint", "mv2 mx bigint",
+	))
+	tk.MustQuery("select * from mv2").Check(testkit.Rows("1 10 20 2"))
+	tk.MustQuery("select * from mv3").Check(testkit.Rows())
+	tk.MustQuery("select * from sibling").Check(testkit.Rows())
+	tk.MustExec("update t set v = 2147483648 where b = 1")
+	tk.MustExec("update t set v = -2147483649 where b = 2")
+	for _, name := range []string{"mv1", "mv2", "mv3", "sibling"} {
+		tk.MustExec("refresh materialized view " + name + " fast")
+	}
+	tk.MustQuery("select * from mv2").Check(testkit.Rows("1 -2147483649 2147483648 2"))
+	tk.MustQuery("select * from mv3").Check(testkit.Rows("1 1 1"))
+	tk.MustQuery("select * from sibling").Check(testkit.Rows("1 1"))
+}
+
 func TestNestedMaterializedViewModifyColumnUnreferencedOutput(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
@@ -342,7 +387,7 @@ func TestNestedMaterializedViewModifyColumnDependencyChangesAfterPrecheck(t *tes
 	release()
 	select {
 	case err := <-alterErrCh:
-		require.ErrorContains(t, err, "non-direct SELECT expressions")
+		require.ErrorContains(t, err, "materialized view result columns")
 		t.Logf("ALTER failed as expected: %v", err)
 	case <-time.After(20 * time.Second):
 		t.Fatal("ALTER did not finish after releasing its boundary")
@@ -369,7 +414,7 @@ func TestNestedMaterializedViewModifyColumnDependencyChangesAfterPrecheck(t *tes
 	}))
 }
 
-func TestNestedMaterializedViewModifyColumnRejectsDownstreamUsage(t *testing.T) {
+func TestNestedMaterializedViewModifyColumnChecksDownstreamUsage(t *testing.T) {
 	for _, mode := range []string{"preflight", "worker", "multi_worker"} {
 		for _, tc := range []struct {
 			name      string
@@ -378,8 +423,9 @@ func TestNestedMaterializedViewModifyColumnRejectsDownstreamUsage(t *testing.T) 
 			selectSQL string
 			err       string
 		}{
-			{name: "where", column: "a", columns: "(z, cnt)", selectSQL: "select x, count(1) from mv2 where x > 0 group by x", err: "WHERE clause"},
-			{name: "aggregate", column: "b", columns: "(z, total, cnt)", selectSQL: "select x, sum(y), count(1) from mv2 group by x", err: "non-direct SELECT expressions"},
+			{name: "where", column: "a", columns: "(z, cnt)", selectSQL: "select x, count(1) from mv2 where x > 0 group by x"},
+			{name: "expression", column: "b", columns: "(z, cnt)", selectSQL: "select x, count(1) from mv2 where x > 0 and length(y) = 2 group by x", err: "materialized view expression"},
+			{name: "aggregate", column: "b", columns: "(z, total, cnt)", selectSQL: "select x, sum(y), count(1) from mv2 group by x", err: "materialized view result columns"},
 		} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				store, dom := testkit.CreateMockStoreAndDomain(t)
@@ -427,7 +473,6 @@ func TestNestedMaterializedViewModifyColumnRejectsDownstreamUsage(t *testing.T) 
 						jobW = ddl.NewJobWrapperWithArgs(jobW.Job, &model.EmptyArgs{}, false)
 					}
 				}
-				// Build the worker's job before adding the incompatible downstream dependency.
 				tk.MustExec("create materialized view mv3 " + tc.columns + " as " + tc.selectSQL)
 				const typesSQL = "select table_name, column_name, column_type from information_schema.columns where table_schema = 'test' order by table_name, ordinal_position"
 				before := tk.MustQuery(typesSQL).Rows()
@@ -436,11 +481,20 @@ func TestNestedMaterializedViewModifyColumnRejectsDownstreamUsage(t *testing.T) 
 					require.NoError(t, sessiontxn.NewTxn(ctx, tk.Session()))
 					tk.Session().SetValue(sessionctx.QueryString, alterSQL)
 					err = dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(tk.Session(), jobW)
+					tk.MustExec("rollback")
 				} else {
 					err = tk.ExecToErr(alterSQL)
 				}
-				require.ErrorContains(t, err, tc.err)
-				require.Equal(t, before, tk.MustQuery(typesSQL).Rows())
+				if tc.err == "" {
+					require.NoError(t, err)
+					child, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr("mv3"))
+					require.NoError(t, err)
+					require.Equal(t, mysql.TypeLonglong, child.Meta().Columns[0].GetType())
+					tk.MustQuery("select data_type from information_schema.columns where table_schema = 'test' and table_name = 'mv3' and column_name = 'z'").Check(testkit.Rows("bigint"))
+				} else {
+					require.ErrorContains(t, err, tc.err)
+					require.Equal(t, before, tk.MustQuery(typesSQL).Rows())
+				}
 				tk.MustQuery("select * from mv2").Check(testkit.Rows("1 10 1"))
 			})
 		}

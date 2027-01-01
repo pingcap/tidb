@@ -47,6 +47,7 @@ import (
 	"github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/versioninfo"
 	"github.com/stretchr/testify/require"
@@ -541,6 +542,13 @@ func TestFailpointHandler(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNotFound, resp.StatusCode)
 	require.NoError(t, resp.Body.Close())
+	// the other test-only APIs are not registered either
+	for _, path := range []string{"/test/ddl/hook", "/test/ttl/trigger/test/t"} {
+		resp, err = ts.PostStatus(path, "application/x-www-form-urlencoded", nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusNotFound, resp.StatusCode, path)
+		require.NoError(t, resp.Body.Close())
+	}
 	ts.stopServer(t)
 
 	// enable failpoint integration and start server
@@ -708,6 +716,7 @@ func TestGetSchemaStorage(t *testing.T) {
 
 func TestTTL(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/server/enableTestAPI", "return")
 	ts.startServer(t)
 	defer ts.stopServer(t)
 

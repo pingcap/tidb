@@ -29,8 +29,13 @@ type TaskMeta struct {
 	SQL string `json:"sql"`
 	// Params are the identifiers to fill into SQL.
 	Params []string `json:"params"`
-	// TableID identifies the table the statement analyzes.
+	// DBID and TableID identify the table that the statement analyzes. A DXF service node needs DBID
+	// to read the table from the meta of the task keyspace.
+	DBID    int64 `json:"db_id"`
 	TableID int64 `json:"table_id"`
+	// ProcessID is the stats owner's process that waits for this task. The analyze jobs of a next-gen
+	// DXF service node store this ID, because KILL can reach the stats owner but not the service node.
+	ProcessID uint64 `json:"process_id"`
 }
 
 func (m *TaskMeta) args() []any {

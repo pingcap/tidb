@@ -27,11 +27,13 @@ import (
 	"github.com/pingcap/tidb/br/pkg/rtree"
 	"github.com/pingcap/tidb/br/pkg/utils"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
@@ -409,6 +411,11 @@ func TestSkipUnsupportedDDLJob(t *testing.T) {
 	tk.MustExec("ALTER TABLE tb PARTITION p0 attributes \"merge_option=deny\"")
 	tk.MustExec("CREATE TABLE ta (a int) AFFINITY = 'partition' PARTITION BY HASH(a) PARTITIONS 2")
 	tk.MustExec("ALTER TABLE ta AFFINITY_POLICY = 'fixed'")
+	t.Cleanup(serverinfo.SetAffinityTableGroupCapabilityForTest())
+	t.Cleanup(func() { vardef.EnableAffinityTableGroup.Store(false) })
+	tk.MustExec("SET GLOBAL tidb_enable_affinity_table_group = ON")
+	tk.MustExec("CREATE AFFINITY TABLE GROUP g PARTITIONS 1 MEMBER_SLOTS = 1")
+	tk.MustExec("DROP AFFINITY TABLE GROUP g")
 
 	ts, err := s.cluster.GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
 	require.NoErrorf(t, err, "Error get ts: %s", err)
@@ -438,7 +445,7 @@ func TestSkipUnsupportedDDLJob(t *testing.T) {
 	var allDDLJobs []*model.Job
 	err = json.Unmarshal(allDDLJobsBytes, &allDDLJobs)
 	require.NoError(t, err)
-	// The ATTRIBUTES and AFFINITY_POLICY jobs are skipped.
+	// The ATTRIBUTES, AFFINITY_POLICY, and AFFINITY TABLE GROUP jobs are skipped.
 	require.Len(t, allDDLJobs, 9)
 	for _, job := range allDDLJobs {
 		require.NotEqual(t, model.ActionAlterTableAffinityPolicy, job.Type)

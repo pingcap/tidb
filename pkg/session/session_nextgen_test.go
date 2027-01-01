@@ -58,6 +58,7 @@ func TestBootstrapSchemasDeploymentCheck(t *testing.T) {
 				{name: "interrupted classic bootstrap", dbID: 1, errMsg: "interrupted Classic bootstrap"},
 				{name: "interrupted classic bootstrap at scan boundary", dbID: 10, errMsg: "interrupted Classic bootstrap"},
 				{name: "bootstrapped classic", dbID: 1, version: currentBootstrapVersion},
+				{name: "bootstrapped classic at scan boundary", dbID: 10, version: currentBootstrapVersion},
 				{name: "positive bootstrap version without mysql", version: currentBootstrapVersion},
 				{name: "mixed schemas before bootstrap", dbID: metadef.SystemDatabaseID, legacyDBID: 1, errMsg: "both reserved-ID and legacy-ID mysql databases"},
 				{name: "mixed schemas after bootstrap at scan boundary", dbID: metadef.SystemDatabaseID, legacyDBID: 10, version: currentBootstrapVersion, errMsg: "both reserved-ID and legacy-ID mysql databases"},
@@ -86,20 +87,16 @@ func TestBootstrapSchemasDeploymentCheck(t *testing.T) {
 						return m.FinishBootstrap(tt.version)
 					}))
 
-					errMsg := tt.errMsg
-					if tt.dbID != metadef.SystemDatabaseID && tt.version > 0 && mode != deploymode.Starter {
-						errMsg = `the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode="starter")`
-					}
 					err = bootstrapNextGenSchemas(store)
-					if errMsg == "" {
+					if tt.errMsg == "" {
 						require.NoError(t, err)
 						if tt.dbID == metadef.SystemDatabaseID || tt.version == 0 {
 							return
 						}
 					} else {
-						require.ErrorContains(t, err, errMsg)
+						require.ErrorContains(t, err, tt.errMsg)
 					}
-					// Rejected startup and skipped Classic bootstrap must not change
+					// Rejected layouts and skipped Classic bootstrap must not change
 					// reserved schemas or advance versions.
 					require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
 						m := meta.NewMutator(txn)

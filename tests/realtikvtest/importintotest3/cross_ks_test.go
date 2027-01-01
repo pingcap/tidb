@@ -58,10 +58,16 @@ func TestOnUserKeyspace(t *testing.T) {
 	runtimes := realtikvtest.PrepareForCrossKSTest(t, "keyspace1")
 	userStore := runtimes["keyspace1"].Store
 	userTK := testkit.NewTestKit(t, userStore)
+	userTK.MustExec("set global tidb_cloud_storage_allowed_endpoints = '0.0.0.0'")
 	prepareAndUseDB("cross_ks", userTK)
 	userTK.MustExec("drop table if exists t;")
 	userTK.MustExec("create table t (a bigint, b varchar(100));")
 	ctx := context.Background()
+	// The user domain has no RPC server here. Without this, auto analyze on the
+	// SYSTEM domain would retry its stats delta flush until the check below times out.
+	serverInfoSyncer := runtimes["keyspace1"].Dom.InfoSyncer().ServerInfoSyncer()
+	serverInfoSyncer.GetLocalServerInfo().DisableRPC = true
+	require.NoError(t, serverInfoSyncer.StoreServerInfo(ctx))
 	s3Args := "access-key=minioadmin&secret-access-key=minioadmin&endpoint=http%3a%2f%2f0.0.0.0%3a9000"
 	objStore, err := objstore.NewFromURL(ctx, fmt.Sprintf("s3://next-gen-test/data?%s", s3Args))
 	require.NoError(t, err)
@@ -154,6 +160,7 @@ func TestImportIntoOnUserKeyspaceWithDifferentNewCollation(t *testing.T) {
 	}, userKeyspace)
 	userStore := runtimes[userKeyspace].Store
 	userTK := testkit.NewTestKit(t, userStore)
+	userTK.MustExec("set global tidb_cloud_storage_allowed_endpoints = '0.0.0.0'")
 	userTK.MustQuery(`select variable_value from mysql.tidb where variable_name = 'new_collation_enabled'`).
 		Check(testkit.Rows("False"))
 	require.False(t, collate.NewCollationEnabled())
@@ -644,6 +651,7 @@ func TestCancelDanglingImportJobOnUserKeyspace(t *testing.T) {
 	runtimes := realtikvtest.PrepareForCrossKSTest(t, keyspaceName)
 	userStore := runtimes[keyspaceName].Store
 	userTK := testkit.NewTestKit(t, userStore)
+	userTK.MustExec("set global tidb_cloud_storage_allowed_endpoints = '127.0.0.1'")
 	cancelTK := testkit.NewTestKit(t, userStore)
 	sysKSTK := testkit.NewTestKit(t, kvstore.GetSystemStorage())
 	prepareAndUseDB("cross_ks_cancel", userTK)

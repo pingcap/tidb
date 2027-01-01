@@ -43,7 +43,6 @@ import (
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
 	"github.com/pingcap/tidb/pkg/ingestor/ingestcli"
 	"github.com/pingcap/tidb/pkg/keyspace"
-	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
 	backendkv "github.com/pingcap/tidb/pkg/lightning/backend/kv"
@@ -719,6 +718,37 @@ func (local *Backend) getTiKVClient(ctx context.Context) (*tikvclient.KVStore, e
 		return local.tikvCli, nil
 	}
 
+	tikvCli, err := local.createDuplicateKVStore(ctx)
+	if err != nil {
+		return nil, err
+	}
+	local.tikvCli = tikvCli
+	return tikvCli, nil
+}
+
+// createDuplicateKVStore transfers its private clients to the store on success.
+// The caller-owned PD client is never part of this ownership chain.
+func (local *Backend) createDuplicateKVStore(ctx context.Context) (_ *tikvclient.KVStore, err error) {
+	var (
+		spkv         tikvclient.SafePointKV
+		pdCliForTiKV pd.Client
+		rpcCli       tikvclient.Client
+	)
+	defer func() {
+		if err == nil {
+			return
+		}
+		if rpcCli != nil {
+			_ = rpcCli.Close()
+		}
+		if pdCliForTiKV != nil {
+			pdCliForTiKV.Close()
+		}
+		if spkv != nil {
+			_ = spkv.Close()
+		}
+	}()
+
 	var tlsConfig *tls.Config
 	var rpcOpts []tikvclient.ClientOpt
 	if local.tls != nil {
@@ -729,10 +759,13 @@ func (local *Backend) getTiKVClient(ctx context.Context) (*tikvclient.KVStore, e
 
 	// Some constructors below use their own internal contexts or timeouts.
 	// Leave those as-is and pass ctx where the API accepts one.
-	spkv, err := newEtcdSafePointKV(local.pdAddrs, tlsConfig)
+	safePointKV, err := newEtcdSafePointKV(local.pdAddrs, tlsConfig)
 	if err != nil {
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
+	// A failed constructor can return a typed nil interface. Register ownership
+	// only after success so rollback never attempts to close a failed result.
+	spkv = safePointKV
 	// we have to build a separate PD client for tikv, as KVStore will manage
 	// the lifecycle of input PD client, while the PD client inside this is
 	// managed outside.
@@ -741,30 +774,22 @@ func (local *Backend) getTiKVClient(ctx context.Context) (*tikvclient.KVStore, e
 	if local.DisablePDClientRouterClient {
 		pdClientOptions = append(pdClientOptions, opt.WithEnableRouterClient(false))
 	}
-	pdCliForTiKV, err := newPDClient(ctx, apiContext, caller.Component("lightning-local-backend"), local.pdAddrs, pdSecurityOption(local.tls), pdClientOptions...)
+	privatePDCli, err := newPDClient(ctx, apiContext, caller.Component("lightning-local-backend"), local.pdAddrs, pdSecurityOption(local.tls), pdClientOptions...)
 	if err != nil {
-		_ = spkv.Close()
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
+	pdCliForTiKV = privatePDCli
 	codecPDCli, err := NewCodecPDClient(pdCliForTiKV, local.KeyspaceName)
 	if err != nil {
-		pdCliForTiKV.Close()
-		_ = spkv.Close()
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
-	rpcCli := newTiKVRPCClient(rpcOpts...)
+	// The wrapper now owns the private PD client; rollback closes it only once.
+	pdCliForTiKV = codecPDCli
+	rpcCli = newTiKVRPCClient(rpcOpts...)
 	tikvCli, err := newTiKVStore("lightning-local-backend", codecPDCli, spkv, rpcCli)
 	if err != nil {
-		if rpcCli != nil {
-			_ = rpcCli.Close()
-		}
-		if spkv != nil {
-			_ = spkv.Close()
-		}
-		codecPDCli.Close()
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
-	local.tikvCli = tikvCli
 	return tikvCli, nil
 }
 
@@ -805,141 +830,6 @@ func (local *Backend) OpenEngine(ctx context.Context, cfg *backend.EngineConfig,
 // CloseEngine closes backend engine by uuid.
 func (local *Backend) CloseEngine(ctx context.Context, cfg *backend.EngineConfig, engineUUID uuid.UUID) error {
 	return local.engineMgr.closeEngine(ctx, cfg, engineUUID)
-}
-
-// forceTableSplitRange turns on force_partition_range for importing.
-// See https://github.com/tikv/tikv/pull/18866 for detail.
-// It returns a resetter to turn off.
-func (local *Ingestor) forceTableSplitRange(ctx context.Context,
-	startKey, endKey kv.Key, stores []*metapb.Store) (resetter func()) {
-	subctx, cancel := context.WithCancel(ctx)
-	var wg util.WaitGroupWrapper
-	clients := make([]sst.ImportSSTClient, 0, len(stores))
-	storeAddrs := make([]string, 0, len(stores))
-	const ttlSecond = uint64(3600) // default 1 hour
-	addReq := &sst.AddPartitionRangeRequest{
-		Range: &sst.Range{
-			Start: startKey,
-			End:   endKey,
-		},
-		TtlSeconds: ttlSecond,
-	}
-	removeReq := &sst.RemovePartitionRangeRequest{
-		Range: &sst.Range{
-			Start: startKey,
-			End:   endKey,
-		},
-	}
-
-	for _, store := range stores {
-		if store.StatusAddress == "" || engine.IsTiFlash(store) {
-			continue
-		}
-		importCli, err := local.importClientFactory.create(subctx, store.Id)
-		if err != nil {
-			tidblogutil.Logger(subctx).Warn("create import client failed", zap.Error(err), zap.String("store", store.StatusAddress))
-			continue
-		}
-		clients = append(clients, importCli)
-		storeAddrs = append(storeAddrs, store.StatusAddress)
-	}
-
-	addTableSplitRange := func() {
-		var (
-			firstErr      error
-			mu            sync.Mutex
-			successStores = make([]string, 0, len(clients))
-			failedStores  = make([]string, 0, len(clients))
-		)
-		concurrency := int(local.WorkerConcurrency.Load())
-		if concurrency <= 0 {
-			concurrency = 1
-		}
-		eg, _ := util.NewErrorGroupWithRecoverWithCtx(subctx)
-		eg.SetLimit(concurrency)
-		for i, c := range clients {
-			client, addr := c, storeAddrs[i]
-			eg.Go(func() error {
-				failpoint.InjectCall("AddPartitionRangeForTable")
-				_, err := client.AddForcePartitionRange(subctx, addReq)
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					successStores = append(successStores, addr)
-				} else {
-					failedStores = append(failedStores, addr)
-					if firstErr == nil {
-						firstErr = err
-					}
-				}
-				return nil
-			})
-		}
-		_ = eg.Wait()
-		tidblogutil.Logger(subctx).Info("call AddForcePartitionRange",
-			zap.Strings("success stores", successStores),
-			zap.Strings("failed stores", failedStores),
-			zap.Error(firstErr),
-		)
-	}
-
-	addTableSplitRange()
-	wg.Run(func() {
-		timeout := time.Duration(ttlSecond) * time.Second / 5 // 12min
-		ticker := time.NewTicker(timeout)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-subctx.Done():
-				return
-			case <-ticker.C:
-				addTableSplitRange()
-			}
-		}
-	})
-
-	resetter = func() {
-		cancel()
-		wg.Wait()
-
-		var (
-			firstErr      error
-			mu            sync.Mutex
-			successStores = make([]string, 0, len(clients))
-			failedStores  = make([]string, 0, len(clients))
-		)
-		concurrency := int(local.WorkerConcurrency.Load())
-		if concurrency <= 0 {
-			concurrency = 1
-		}
-		eg, _ := util.NewErrorGroupWithRecoverWithCtx(ctx)
-		eg.SetLimit(concurrency)
-		for i, c := range clients {
-			client, addr := c, storeAddrs[i]
-			eg.Go(func() error {
-				failpoint.InjectCall("RemovePartitionRangeRequest")
-				_, err := client.RemoveForcePartitionRange(ctx, removeReq)
-				mu.Lock()
-				defer mu.Unlock()
-				if err == nil {
-					successStores = append(successStores, addr)
-				} else {
-					failedStores = append(failedStores, addr)
-					if firstErr == nil {
-						firstErr = err
-					}
-				}
-				return nil
-			})
-		}
-		_ = eg.Wait()
-		tidblogutil.Logger(ctx).Info("call RemoveForcePartitionRange",
-			zap.Strings("success stores", successStores),
-			zap.Strings("failed stores", failedStores),
-			zap.Error(firstErr),
-		)
-	}
-	return resetter
 }
 
 func getRegionSplitKeys(
@@ -1327,8 +1217,9 @@ func (local *Ingestor) ingestEngine(
 		if err != nil {
 			return err
 		}
-		removeTableSplitRange := local.forceTableSplitRange(ctx, startKey, endKey, stores)
-		defer removeTableSplitRange()
+		lease := startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency,
+			&sst.Range{Start: startKey, End: endKey}, stores)
+		defer lease.close(ctx)
 	}
 
 	if local.PausePDSchedulerScope == config.PausePDSchedulerScopeTable {

@@ -357,11 +357,31 @@ func SetKeyspaceConfig(ctx context.Context, keyspaceName string, config pdhttp.U
 
 // GetAllServerInfo gets all servers static information from etcd.
 func GetAllServerInfo(ctx context.Context) (map[string]*serverinfo.ServerInfo, error) {
+	failpoint.InjectCall("beforeGetAllServerInfo", ctx)
 	is, err := getGlobalInfoSyncer()
 	if err != nil {
 		return nil, err
 	}
 	return is.svrInfoSyncer.GetAllServerInfo(ctx)
+}
+
+// CheckAffinityTableGroupSupported returns ErrAffinityTableGroupUnavailable unless
+// every TiDB node advertises support for affinity table groups. Errors of reading
+// the server info are returned as they are, so that callers can retry them.
+func CheckAffinityTableGroupSupported(ctx context.Context) error {
+	servers, err := GetAllServerInfo(ctx)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if len(servers) == 0 {
+		return dbterror.ErrAffinityTableGroupUnavailable.GenWithStackByArgs("cannot determine whether all TiDB nodes support them")
+	}
+	for _, server := range servers {
+		if server == nil || !server.AffinityTableGroup {
+			return dbterror.ErrAffinityTableGroupUnavailable.GenWithStackByArgs("some TiDB nodes do not support them")
+		}
+	}
+	return nil
 }
 
 // UpdateServerLabel updates the server label for global info syncer.

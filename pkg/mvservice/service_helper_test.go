@@ -175,7 +175,7 @@ func TestRegisterMVServiceBootstrapAndDDLHandler(t *testing.T) {
 			BaseTableIDs: []int64{1},
 		},
 	})
-	require.NoError(t, gotHandler(context.Background(), nil, dropMVTableEvent))
+	require.NoError(t, gotHandler(context.Background(), newRecordingSessionContext(), dropMVTableEvent))
 	require.Equal(t, int32(6), called.Load())
 }
 
@@ -254,7 +254,7 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 			types.NewIntDatum(0),
 			types.NewIntDatum(323456789),
 		}).ToRow(),
-		// Invalid row with NULL NEXT_REFRESH_UNIX_SECONDS should be ignored.
+		// Read-only loads skip NULL schedules.
 		chunk.MutRowFromDatums([]types.Datum{
 			types.NewDatum(nil),
 			types.NewIntDatum(103),
@@ -263,7 +263,7 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	}
 	pool := recordingSessionPool{se: se}
 
-	got, err := (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool)
+	got, err := (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool, true)
 	require.NoError(t, err)
 	require.Equal(t, []string{testSQLFetchMVRefresh}, se.executedRestrictedSQL)
 	require.Len(t, got, 2)
@@ -287,6 +287,21 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	require.Equal(t, mvsUnixMilli(oracle.ExtractPhysical(223456789)), m102.lastSuccessTime)
 	require.Empty(t, m102.persistedAlertLevel)
 	require.False(t, m102.persistedAlertSnapshotMatches)
+
+	// The scheduler only needs active schedules and no persisted alert columns.
+	const scheduleSQL = `SELECT NEXT_REFRESH_UNIX_SECONDS, MVIEW_ID, LAST_SUCCESS_READ_TSO FROM mysql.tidb_mview_refresh_info WHERE NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
+	se.executedRestrictedSQL = nil
+	se.restrictedRows[scheduleSQL] = []chunk.Row{
+		chunk.MutRowFromValues(nextRefreshSec1, int64(101), uint64(123456789)).ToRow(),
+		chunk.MutRowFromValues(nil, int64(103), nil).ToRow(),
+	}
+	got, err = (&serviceHelper{}).LoadAllTiDBMVRefresh(context.Background(), pool, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{scheduleSQL}, se.executedRestrictedSQL)
+	require.Len(t, got, 1)
+	require.NotNil(t, got[101])
+	require.Equal(t, expect101, got[101].nextRefresh)
+	require.Equal(t, m101.lastSuccessReadTSO, got[101].lastSuccessReadTSO)
 }
 
 func TestServerHelperRefreshMVDeletedWhenMetaNotFound(t *testing.T) {
@@ -746,6 +761,19 @@ func TestPurgeMVLogSkipWhenAutoPurge(t *testing.T) {
 			require.Equal(t, "mv_base", se.executedRestrictedArg[0][1])
 		})
 	}
+}
+
+func TestWithLockedMVScheduleRollbackAfterCancellation(t *testing.T) {
+	se := newRecordingSessionContext()
+	se.restrictedRows[testSQLLockMVNextTime] = []chunk.Row{chunk.MutRowFromValues(int64(1)).ToRow()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, _, err := withLockedMVSchedule(ctx, se, 101, testSQLLockMVNextTime, func(chunk.Row) (time.Time, error) {
+		cancel()
+		return time.Time{}, ctx.Err()
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []string{"BEGIN PESSIMISTIC", "ROLLBACK"}, se.executedSQL)
 }
 
 func TestServerHelperTryBackoffRefreshManualCancel(t *testing.T) {
@@ -1417,10 +1445,12 @@ func TestServerHelperPurgeMVHistoryBeforeTSOTreatsNullStatusAsDeletable(t *testi
 }
 
 func TestServerHelperPurgeMVHistoryBeforeTSOReconcilesStaleRunningHistRows(t *testing.T) {
-	currentTSO := oracle.ComposeTS(int64(36*time.Hour/time.Millisecond), 0)
-	expectedCutoffTime := oracle.GetTimeFromTS(oracle.ComposeTS(int64(12*time.Hour/time.Millisecond), 0))
+	loc := time.FixedZone("UTC+8", 8*60*60)
+	currentTSO := oracle.GoTimeToTS(time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC))
+	expectedCutoffTime := time.Date(2026, time.January, 1, 8, 0, 0, 0, loc)
 
 	se := newRecordingSessionContext()
+	se.GetSessionVars().TimeZone = loc
 	se.restrictedAffectedRows[testSQLMarkStaleMVRefreshHistOrphaned] = []uint64{2}
 	se.restrictedAffectedRows[testSQLMarkStaleMVLogPurgeHistOrphaned] = []uint64{1}
 	se.restrictedAffectedRows[testSQLDeleteMVRefreshHistBeforeTSO] = []uint64{0}
