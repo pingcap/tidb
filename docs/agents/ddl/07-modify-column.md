@@ -222,7 +222,8 @@ Row rewrite (reorg/backfill) is implemented via the shared reorg engine:
 
 - Reorg driver: `pkg/ddl/modify_column.go:doReorgWorkForModifyColumn`
 - Row update worker: `pkg/ddl/column.go:updatePhysicalTableRow` (uses `typeUpdateColumnWorker` for `ActionModifyColumn`)
-- Record rewrite loop: `pkg/ddl/column.go:updateColumnWorker` (casts and writes new row values)
+- Record rewrite loop: `pkg/ddl/column.go:updateColumnWorker` (casts and writes new row values via `table.CastChangingColumnValue` without mutating the original column value)
+- For `NULL -> TIMESTAMP NOT NULL`, `ensureChangingColNullTimestamp` sets a single UTC `ChangeStateInfo.NullTimestamp` on the changing column so backfill and concurrent DML share the same replacement timestamp; if a legacy job reaches `ReorgStageModifyColumnUpdateColumn` without it, `doModifyColumnTypeWithData` persists and syncs it via `updateVersionAndTableInfo` before starting backfill.
 
 Index recreation reuses the add-index reorg path:
 
@@ -238,6 +239,10 @@ Job args (`model.ModifyColumnArgs`) persist mid-flight identifiers so the job ca
 - `ChangingColumn` / `ChangingIdxs` (full reorg)
 - `RedundantIdxs` (GC old temp indexes created by earlier modify-column jobs)
 - Finished args populate delete-range inputs: `IndexIDs`, `PartitionIDs`, etc.
+
+Changing-column metadata (`tblInfo`, `model.ChangeStateInfo`):
+
+- `NullTimestamp`: persisted UTC timestamp for `NULL -> TIMESTAMP NOT NULL` conversions, set once by `ensureChangingColNullTimestamp` (in `getChangingCol` or on resume in `StateDeleteOnly` / `StateWriteOnly` / `ReorgStageModifyColumnUpdateColumn`), shared by backfill and concurrent DML via `table.CastChangingColumnValue`, and cleared when `updateModifyingCols` publishes the changing column.
 
 Reorg checkpoint/progress:
 

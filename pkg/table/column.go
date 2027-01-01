@@ -344,6 +344,32 @@ func CastColumnValueWithStrictMode(val types.Datum, tp *types.FieldType) (casted
 	return castColumnValue(strictCtx, errctx.StrictNoWarningContext, mysql.ModeNone, val, tp, "", 0, true, false, false)
 }
 
+// CastChangingColumnValue derives a changing column without modifying the original
+// value, which must remain available to concurrent readers and rollback.
+func CastChangingColumnValue(ctx expression.BuildContext, val types.Datum, col *model.ColumnInfo) (types.Datum, error) {
+	if val.IsNull() && col.IsChanging() && col.GetType() == mysql.TypeTimestamp && mysql.HasNotNullFlag(col.GetFlag()) {
+		if col.ChangeStateInfo != nil && col.NullTimestamp != "" {
+			t, err := types.ParseTime(strictCtx, col.NullTimestamp, col.GetType(), col.GetDecimal())
+			if err != nil {
+				return types.Datum{}, err
+			}
+			// Row and index encoders expect a TIMESTAMP in the session time zone.
+			if err := t.ConvertTimeZone(time.UTC, ctx.GetEvalCtx().Location()); err != nil {
+				return types.Datum{}, err
+			}
+			val = types.NewTimeDatum(t)
+		} else {
+			// Jobs started by older versions have no persisted timestamp.
+			var err error
+			val, err = expression.GetTimeCurrentTimestamp(ctx.GetEvalCtx(), col.GetType(), col.GetDecimal())
+			if err != nil {
+				return types.Datum{}, err
+			}
+		}
+	}
+	return CastColumnValue(ctx, val, col, false, false)
+}
+
 // CastColumnValue casts a value based on column type with expression BuildContext
 func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.ColumnInfo, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
 	evalCtx := ctx.GetEvalCtx()
