@@ -69,6 +69,64 @@ drop table if exists t;
 create table t(c1 int not null, primary key(c1) invisible);
 create table t (a int, b int not null, primary key(a), unique(b) invisible);
 drop table t;
+# Replacing a primary key in one statement (WooCommerce upgrades issue these).
+# A clustered primary key is the row handle and cannot be replaced online.
+create table t (a bigint unsigned, b bigint unsigned, c bigint unsigned, primary key (a, b) clustered, key k_c(c));
+insert into t values (1, 1, 10), (1, 2, 11);
+-- error 8200
+alter table t drop primary key, add primary key (a, b, c);
+-- error 8200
+alter table t add primary key (a, b, c), drop primary key;
+-- error 8200
+alter table t drop index `primary`, add primary key (a, b, c);
+-- error 8200
+alter table t drop primary key, add d bigint unsigned not null primary key auto_increment;
+drop table t;
+create table t (a bigint unsigned not null, b bigint unsigned not null, primary key (a) clustered, key k_b(b));
+-- error 8200
+alter table t drop primary key, add primary key (a, b);
+drop table t;
+# A nonclustered primary key is replaced atomically.
+create table t (a bigint unsigned, b bigint unsigned, c bigint unsigned, primary key (a, b) nonclustered, key k_c(c));
+insert into t values (1, 1, 10), (1, 2, 11);
+alter table t drop primary key, add primary key (a, b, c);
+show create table t;
+show index from t;
+admin check table t;
+alter table t add primary key (c, b), drop index `primary`;
+show create table t;
+show columns from t;
+admin check table t;
+select * from t use index(primary) order by c;
+-- error 1062
+insert into t values (2, 1, 10);
+-- error 1062
+alter table t drop primary key, add primary key (a);
+show create table t;
+show columns from t;
+admin check table t;
+drop table t;
+# Replacing a primary key with the same columns keeps the data and the key.
+create table t (a int not null, b int not null, c int, primary key (a, b) nonclustered);
+insert into t values (1, 1, 1), (1, 2, 2);
+alter table t drop primary key, add primary key (a, b);
+show create table t;
+admin check table t;
+select * from t use index(primary) order by a, b;
+-- error 1062
+insert into t values (1, 1, 3);
+-- error 1068
+alter table t drop primary key, add primary key (a, c), add primary key (b, c);
+show create table t;
+drop table t;
+create table t (a int, b int);
+-- error 1091
+alter table t drop primary key, add primary key (a);
+drop table t;
+create table t (a int, b int, primary key (a) nonclustered) partition by hash (a) partitions 2;
+-- error 8200
+alter table t drop primary key, add primary key (a, b);
+drop table t;
 set tidb_enable_clustered_index = default;
 
 # TestAutoRandomChangeFromAutoInc
