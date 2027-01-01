@@ -343,7 +343,8 @@
         "Plan": [
           "TableReader 1.00 root  MppVersion: 3, data:ExchangeSender",
           "└─ExchangeSender 1.00 mpp[tiflash]  ExchangeType: PassThrough",
-          "  └─TableFullScan 1.00 mpp[tiflash] table:t_multi, index:ft_multi(a, b, c, d) keep order:false, stats:pseudo, ftsIndex:((foo IN test.t_multi.a OR bar IN test.t_multi.b) AND (filter(/path/to/ IN test.t_multi.c) AND (filter(first IN test.t_multi.d) OR filter(second IN test.t_multi.d))))"
+          "  └─Selection 1.00 mpp[tiflash]  like(test.t_multi.c, \"/path/to/%\", 92)",
+          "    └─TableFullScan 20.00 mpp[tiflash] table:t_multi, index:ft_multi(a, b, c, d) keep order:false, stats:pseudo, ftsIndex:((foo IN test.t_multi.a OR bar IN test.t_multi.b) AND (filter(/path/to/ IN test.t_multi.c) AND (filter(first IN test.t_multi.d) OR filter(second IN test.t_multi.d))))"
         ],
         "Warn": null
       },
@@ -364,7 +365,8 @@
           "└─TableReader 10.00 root  MppVersion: 3, data:ExchangeSender",
           "  └─ExchangeSender 10.00 mpp[tiflash]  ExchangeType: PassThrough",
           "    └─TopN 10.00 mpp[tiflash]  _FTS_SCORE:desc, offset:0, count:10",
-          "      └─TableFullScan 250.00 mpp[tiflash] table:t_multi, index:ft_multi(a, b, c, d) keep order:false, stats:pseudo, ftsIndex:top10 (foo IN test.t_multi.a AND filter(/path/to/ IN test.t_multi.c))->_FTS_SCORE"
+          "      └─Selection 250.00 mpp[tiflash]  like(test.t_multi.c, \"/path/to/%\", 92)",
+          "        └─TableFullScan 10000.00 mpp[tiflash] table:t_multi, index:ft_multi(a, b, c, d) keep order:false, stats:pseudo, ftsIndex:(foo IN test.t_multi.a AND filter(/path/to/ IN test.t_multi.c))->_FTS_SCORE"
         ],
         "Warn": null
       }

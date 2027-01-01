@@ -781,23 +781,6 @@ func (bindings ftsIndexBindings) checkExprCoveredByColumnarFTSAndRebuild(
 		_, comparisonCollation := e.CharsetAndCollation()
 		rebuilt, ok := bindings.rebuildFTSExactComparison(ctx, e.RetType, column, constant, comparisonCollation, table, index)
 		return rebuilt, ok, nil
-	case ast.Like:
-		_, collation := e.CharsetAndCollation()
-		if collate.IsCICollation(collation) {
-			return nil, false, nil
-		}
-		column, ok1 := e.GetArgs()[0].(*expression.Column)
-		pattern, ok2 := e.GetArgs()[1].(*expression.Constant)
-		escape, ok3 := e.GetArgs()[2].(*expression.Constant)
-		if !ok1 || !ok2 || !ok3 {
-			return nil, false, nil
-		}
-		field, literal, ok := matchFTSLikeIndexField(column, pattern, escape, table, index)
-		if !ok {
-			return nil, false, nil
-		}
-		rebuilt, ok := bindings.rebuildFTSIndexMatch(ctx, column, literal, literal, field)
-		return rebuilt, ok, nil
 	case ast.In:
 		args := e.GetArgs()
 		column, ok := args[0].(*expression.Column)
@@ -1148,43 +1131,6 @@ func ftsIndexContainsColumn(table *model.TableInfo, index *model.IndexInfo, colu
 	return false
 }
 
-func matchFTSLikeIndexField(
-	column *expression.Column,
-	pattern *expression.Constant,
-	escape *expression.Constant,
-	table *model.TableInfo,
-	index *model.IndexInfo,
-) (ast.FullTextIndexFieldInfo, string, bool) {
-	var ok bool
-	pattern, ok = materializeFTSConstant(pattern)
-	if !ok {
-		return ast.FullTextIndexFieldInfo{}, "", false
-	}
-	if !isStaticNonNullFTSConstant(pattern) || pattern.RetType == nil || !pattern.RetType.EvalType().IsStringKind() ||
-		!isStaticNonNullFTSConstant(escape) || escape.RetType == nil || escape.RetType.EvalType() != types.ETInt {
-		return ast.FullTextIndexFieldInfo{}, "", false
-	}
-	escapeValue, err := escape.Value.ToInt64(types.StrictContext)
-	if err != nil || escapeValue < 0 || escapeValue > 255 {
-		return ast.FullTextIndexFieldInfo{}, "", false
-	}
-	patternText := pattern.Value.GetString()
-	escapeByte := byte(escapeValue)
-
-	if literal, ok := fulltext.PathHierarchyLikeLiteral(patternText, escapeByte); ok {
-		if field, found := findFTSIndexField(table, index, column.ID, ast.FullTextParserTypePathHierarchyV1); found {
-			delimiter := ast.DefaultFullTextPathHierarchyDelimiter
-			if option := field.IndexFieldOption.PathHierarchy; option != nil && option.Delimiter != "" {
-				delimiter = option.Delimiter
-			}
-			if strings.HasSuffix(literal, delimiter) {
-				return field, literal, true
-			}
-		}
-	}
-	return ast.FullTextIndexFieldInfo{}, "", false
-}
-
 // rebuildFTSLikePrefilter builds a potentially lossy but false-negative-free
 // FTS condition for LIKE or ILIKE. It uses a complete ancestor for a
 // path-hierarchy index, or all sufficiently long mandatory literals for an
@@ -1240,6 +1186,10 @@ func (bindings ftsIndexBindings) rebuildFTSLikePrefilter(
 		}
 	}
 
+	// Only path lookups support prepared LIKE patterns.
+	if pattern.ParamMarker != nil {
+		return nil, false
+	}
 	field, found := findFTSIndexField(table, index, column.ID, ast.FullTextParserTypeNgramV1)
 	if !found {
 		return nil, false
@@ -1283,7 +1233,8 @@ func (bindings ftsIndexBindings) rebuildFTSLikePrefilter(
 // during planning. It also restricts the escape expression to the one-byte
 // range expected by TiDB's LIKE pattern compiler.
 func staticFTSLikePattern(pattern, escape *expression.Constant) (string, byte, bool) {
-	if !isStaticNonNullFTSConstant(pattern) || pattern.RetType == nil || !pattern.RetType.EvalType().IsStringKind() ||
+	pattern, ok := materializeFTSConstant(pattern)
+	if !ok || !pattern.RetType.EvalType().IsStringKind() ||
 		!isStaticNonNullFTSConstant(escape) || escape.RetType == nil || escape.RetType.EvalType() != types.ETInt {
 		return "", 0, false
 	}

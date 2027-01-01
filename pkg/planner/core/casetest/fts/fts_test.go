@@ -196,12 +196,14 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		tk.MustQuery("execute fts_path_parameter using @fts_path_value").Rows(),
 	), "\n")
 	require.Contains(t, preparedPlan, "/first/path/ IN test.t_multi.c")
+	require.Contains(t, preparedPlan, "like(test.t_multi.c,")
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
 	tk.MustExec("set @fts_path_value = '/second/path/%'")
 	preparedPlan = strings.Join(testdata.ConvertRowsToStrings(
 		tk.MustQuery("execute fts_path_parameter using @fts_path_value").Rows(),
 	), "\n")
 	require.Contains(t, preparedPlan, "/second/path/ IN test.t_multi.c")
+	require.Contains(t, preparedPlan, "like(test.t_multi.c,")
 	require.NotContains(t, preparedPlan, "/first/path/ IN test.t_multi.c")
 	tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("0"))
 	tk.MustExec("deallocate prepare fts_path_parameter")
@@ -325,6 +327,50 @@ func TestTiFlashFTSLikePrefilterExplain(t *testing.T) {
 	const mismatch = "'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE"
 	tk.MustContainErrMsg(query+"char_ngram like '%abcd%' order by fts_match_word('abcd', char_ngram) desc limit 10", mismatch)
 	tk.MustContainErrMsg(query+"path like '/path/to/prefix%' order by fts_match_word('/path/to/', path) desc limit 10", mismatch)
+
+	// Every row matches the anchor. The trailing slash is mandatory even
+	// when % matches an empty suffix. Neither LIKE nor NOT LIKE admits NULL.
+	tk.MustExec(`insert into t (id, anchor, path) values
+		(1, 'foo', '/src'), (2, 'foo', '/src/file'), (3, 'foo', 'relative'),
+		(4, 'foo', '/src/'), (5, 'foo', null)`)
+	for _, tc := range []struct {
+		predicate string
+		prefilter bool
+		ids       []string
+	}{
+		{"path like '/src/%'", true, []string{"2", "4"}},
+		{"path like '/%'", false, []string{"1", "2", "4"}},
+		{"path not like '/src/%'", false, []string{"1", "3"}},
+		{"path not like '/%'", false, []string{"3"}},
+	} {
+		sql := "select id from t where fts_match_word('foo', anchor) and " + tc.predicate
+		plan := tk.MustQuery("explain format='brief' " + sql + " order by fts_match_word('foo', anchor) desc limit 1").String()
+		require.Contains(t, plan, "like(test.t.path,", tc.predicate)
+		require.NotContains(t, plan, "ftsIndex:top1", tc.predicate)
+		if tc.prefilter {
+			require.Contains(t, plan, "filter(/src/ IN test.t.path)", tc.predicate)
+		} else {
+			// Complementing the /src term would discard the parent before rechecking.
+			require.NotContains(t, plan, " IN test.t.path", tc.predicate)
+		}
+		tk.MustQuery(sql + " order by id").Check(testkit.Rows(tc.ids...))
+		tk.MustContainErrMsg("explain select id from t where fts_match_word('foo', anchor) or "+tc.predicate,
+			"matching current TiFlash full-text index path")
+	}
+
+	// An ordinary OR can be rechecked as a whole, including its NULL branch.
+	tk.MustQuery(`select id from t where fts_match_word('foo', anchor)
+		and (path like '/src/%' or path is null) order by id`).Check(testkit.Rows("2", "4", "5"))
+
+	// The FTS branch keeps the parent (1) and LIKE finds the file (2).
+	// Both branches find /src/ (4), which UNION must return just once.
+	const union = `select id from t where fts_match_word('foo', anchor) and path in ('/src', '/src/')
+		union select /*+ read_from_storage(tikv[t]) */ id from t where path like '/src/%' order by id`
+	plan := tk.MustQuery("explain format='brief' " + union).String()
+	require.Contains(t, plan, "ftsIndex:foo IN test.t.anchor")
+	require.Contains(t, plan, "cop[tikv]")
+	require.Contains(t, plan, "like(test.t.path,")
+	tk.MustQuery(union).Check(testkit.Rows("1", "2", "4"))
 }
 
 func TestTiFlashFTSOrderByWithMultipleCoveredConditions(t *testing.T) {
