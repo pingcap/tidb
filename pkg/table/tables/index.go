@@ -797,10 +797,24 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		}
 		return originHandle, nil, err
 	}
-	tempVal, err := tablecodec.DecodeTempIndexValue(tempRawVal)
-	if err != nil {
-		return nil, tempRawVal, err
+	dupHandle, err = resolveTempIndexOwner(ctx, tempKey, txn, readerTempKeyVer, tempRawVal)
+	return dupHandle, tempRawVal, err
+}
+
+func resolveTempIndexOwner(ctx context.Context, tempKey kv.Key, txn kv.Transaction,
+	readerTempKeyVer byte, tempRawVal []byte) (kv.Handle, error) {
+	// Decode into contiguous storage to avoid a heap allocation per operation.
+	tempVal := make([]tablecodec.TempIndexValueElem, 0, 8)
+	for len(tempRawVal) > 0 {
+		var elem tablecodec.TempIndexValueElem
+		var err error
+		tempRawVal, err = elem.DecodeOne(tempRawVal)
+		if err != nil {
+			return nil, err
+		}
+		tempVal = append(tempVal, elem)
 	}
+<<<<<<< HEAD
 	curElem := tempVal.Current()
 	if curElem.Delete {
 		originKey := tempKey.Clone()
@@ -819,19 +833,119 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		}
 		// The inequality means multiple modifications happened in the same key.
 		// We use the handle in origin index value to check if the row exists.
+=======
+	curElem := &tempVal[len(tempVal)-1]
+	normalKeyIsCurrent := curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
+		(curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge)
+	if curElem.Delete || normalKeyIsCurrent {
+		originHandle, err := fetchOriginDuplicatedHandle(ctx, tempKey, txn)
+		if err != nil {
+			return nil, err
+		}
+		if !curElem.Delete {
+			// Temporary INSERTs can survive merge, while Inapplicable writers change only the normal key.
+			return originHandle, nil
+		}
+		if originHandle == nil {
+			return findPendingTempIndexInsert(tempVal, originHandle, readerTempKeyVer)
+		}
+		if originHandle.Equal(curElem.Handle) {
+			if normalKeyIsCurrent {
+				// Merge-state deletes remove the normal key. A double-writing
+				// reader can also trust pre-reorg deletes because a rollback from
+				// Running never advances to ReadyToMerge or Merging.
+				return originHandle, nil
+			}
+			// Running deletes, including rollback d markers, can leave a stale normal key.
+			return findPendingTempIndexInsert(tempVal, originHandle, readerTempKeyVer)
+		}
+		// A newer delete for another handle does not supersede this owner's history.
+		// Its row may still exist after moving to a different indexed value.
+		for i := len(tempVal) - 2; i >= 0; i-- {
+			elem := &tempVal[i]
+			if !elem.Delete {
+				elem.Handle, err = tablecodec.DecodeHandleInIndexValue(elem.Value)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if !originHandle.Equal(elem.Handle) {
+				continue
+			}
+			if elem.Delete && elem.KeyVer != tablecodec.TempIndexKeyTypeMerge &&
+				(elem.KeyVer != tablecodec.TempIndexKeyTypeDelete || readerTempKeyVer != tablecodec.TempIndexKeyTypeMerge) {
+				return findPendingTempIndexInsert(tempVal, originHandle, readerTempKeyVer)
+			}
+			break
+		}
+		// A different-handle delete can also leave a stale normal key for a missing row.
+>>>>>>> aad66c6b015 (table: fix missed duplicates after a delete during fast ADD UNIQUE INDEX (#75742))
 		tableID := tablecodec.DecodeTableID(tempKey)
 		recPrefix := tablecodec.GenTableRecordPrefix(tableID)
 		rowKey := tablecodec.EncodeRecordKey(recPrefix, originHandle)
 		rowVal, err := getKeyInTxn(ctx, txn, rowKey)
-		if err != nil || rowVal == nil {
-			return nil, tempRawVal, err
+		if err != nil {
+			return nil, err
+		}
+		if rowVal == nil {
+			return findPendingTempIndexInsert(tempVal, originHandle, readerTempKeyVer)
 		}
 		// The row exists. This is the duplicated key.
-		return originHandle, tempRawVal, nil
+		return originHandle, nil
 	}
 	// The value in temp index is not the delete marker.
-	h, err := tablecodec.DecodeHandleInIndexValue(curElem.Value)
-	return h, tempRawVal, err
+	return tablecodec.DecodeHandleInIndexValue(curElem.Value)
+}
+
+// Before merge, a delete can hide another handle's pending insert when the
+// normal key is absent or stale. Older merge workers can leave the same
+// history after a normal-only writer has already freed the key.
+func findPendingTempIndexInsert(history []tablecodec.TempIndexValueElem, staleOwner kv.Handle, readerTempKeyVer byte) (kv.Handle, error) {
+	if len(history) == 1 ||
+		(readerTempKeyVer != tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer != tablecodec.TempIndexKeyTypeBackfill) {
+		return nil, nil
+	}
+
+	var overwritten *kv.HandleMap
+	for i := len(history) - 1; i >= 0; i-- {
+		elem := &history[i]
+		if elem.Handle == nil {
+			var err error
+			elem.Handle, err = tablecodec.DecodeHandleInIndexValue(elem.Value)
+			if err != nil {
+				return nil, err
+			}
+		}
+		// Double writes supersede earlier puts just like deletes.
+		if elem.Delete || elem.KeyVer == tablecodec.TempIndexKeyTypeMerge {
+			if overwritten != nil {
+				overwritten.Set(elem.Handle, struct{}{})
+			}
+			continue
+		}
+		if staleOwner != nil && staleOwner.Equal(elem.Handle) {
+			continue
+		}
+		// For a single put followed by deletes, compare handles directly.
+		if i == 0 && overwritten == nil {
+			for _, later := range history[1:] {
+				if later.Handle.Equal(elem.Handle) {
+					return nil, nil
+				}
+			}
+			return elem.Handle, nil
+		}
+		if overwritten == nil {
+			overwritten = kv.NewHandleMap()
+			for _, later := range history[i+1:] {
+				overwritten.Set(later.Handle, struct{}{})
+			}
+		}
+		if _, ok := overwritten.Get(elem.Handle); !ok {
+			return elem.Handle, nil
+		}
+	}
+	return nil, nil
 }
 
 // getKeyInTxn gets the value of the key in the transaction, and ignore the ErrNotExist error.
