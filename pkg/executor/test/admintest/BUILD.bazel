@@ -9,7 +9,7 @@ go_test(
         "show_ddl_jobs_test.go",
     ],
     flaky = True,
-    shard_count = 34,
+    shard_count = 35,
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",
