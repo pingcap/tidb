@@ -792,6 +792,10 @@ func (iw *innerWorker) constructDatumLookupKey(task *lookUpJoinTask, chkIdx, row
 			if terror.ErrorEqual(err, types.ErrOverflow) || terror.ErrorEqual(err, types.ErrWarnDataOutOfRange) {
 				return nil, nil, nil
 			}
+			// A value that doesn't fit into the inner BIT column can't match any row.
+			if terror.ErrorEqual(err, types.ErrDataTooLong) && innerColType.GetType() == mysql.TypeBit {
+				return nil, nil, nil
+			}
 			return nil, nil, err
 		}
 		cmp, err := outerValue.Compare(sc.TypeCtx(), &innerValue, iw.HashCollators[i])
