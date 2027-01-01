@@ -24,7 +24,6 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/expression"
-	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cardinality"
@@ -36,10 +35,12 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	utilhint "github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
+	sliceutil "github.com/pingcap/tidb/pkg/util/slice"
 )
 
 // LogicalJoin is the logical join plan.
@@ -1974,10 +1975,100 @@ func (p *LogicalJoin) outerJoinPropConst(predicates []expression.Expression, vai
 	return predicates
 }
 
+// ExposeOuterHandle passes the outer row handle through projections.
+// It can restore pruned scan columns, refresh index coverage, and extend
+// projections in place. Callers that need the original output must preserve
+// its schema and names before exposing the handle.
+// It returns nil if it cannot preserve row identity across repeated index lookups.
+func ExposeOuterHandle(p base.LogicalPlan) []*expression.Column {
+	if !canJoinBeforeDedup(p) {
+		return nil
+	}
+	return exposeOuterHandle(p)
+}
+
+func exposeOuterHandle(p base.LogicalPlan) []*expression.Column {
+	switch x := p.(type) {
+	case *DataSource:
+		return x.exposeIntegerHandle()
+	case *LogicalSelection, *LogicalUnionScan:
+		return exposeOuterHandle(p.Children()[0])
+	case *LogicalProjection:
+		keys := exposeOuterHandle(x.Children()[0])
+		return x.projectHandleColumns(keys)
+	}
+	return nil
+}
+
+// Joining before grouping can repeat evaluations on either side. Limit this fallback
+// to immutable single-table reads so reordering cannot introduce a cross join.
+func canJoinBeforeDedup(p base.LogicalPlan) bool {
+	switch x := p.(type) {
+	case *DataSource:
+		return x.Table.Type().IsNormalTable() && x.SampleInfo == nil && sliceutil.AllOf(x.AllConds, expression.IsImmutableFunc)
+	case *LogicalProjection:
+		return !x.Proj4Expand && sliceutil.AllOf(x.Exprs, expression.IsImmutableFunc) && canJoinBeforeDedup(x.Children()[0])
+	case *LogicalSelection:
+		return sliceutil.AllOf(x.Conditions, expression.IsImmutableFunc) && canJoinBeforeDedup(x.Children()[0])
+	case *LogicalUnionScan:
+		return sliceutil.AllOf(x.Conditions, expression.IsImmutableFunc) && canJoinBeforeDedup(x.Children()[0])
+	}
+	return false
+}
+
+// CanDeduplicateJoinKey reports whether grouping the right operand of eq
+// preserves its join equality semantics. Finer groups can duplicate outer
+// rows, while coarser groups can discard the only matching representative.
+func CanDeduplicateJoinKey(eq *expression.ScalarFunction, inner base.LogicalPlan) bool {
+	evalCtx := inner.SCtx().GetExprCtx().GetEvalCtx()
+	args := eq.GetArgs()
+	key := args[1]
+	tp := key.GetType(evalCtx)
+	// ENUM/SET labels can compare differently from their stored ordinals.
+	// BIT and YEAR lookups also require the probe to fit the column's domain.
+	leftTp := args[0].GetType(evalCtx)
+	for _, arg := range args {
+		switch arg.GetType(evalCtx).GetType() {
+		case mysql.TypeEnum, mysql.TypeSet:
+			return false
+		case mysql.TypeBit, mysql.TypeYear:
+			if leftTp.GetType() != tp.GetType() || leftTp.GetFlen() != tp.GetFlen() {
+				return false
+			}
+		}
+	}
+	// Equal JSON numbers or vector elements with opposite signed zeros can have distinct group keys.
+	et := tp.EvalType()
+	if et == types.ETJson || et.IsVectorKind() {
+		return false
+	}
+	// Until #72931 is fixed, only deduplicate DECIMALs read directly
+	// from storage, where all values of the column have the same scale.
+	if et == types.ETDecimal {
+		source := inner
+		// A SELECT projection preserves the unique ID of a plain column reference.
+		if proj, ok := source.(*LogicalProjection); ok {
+			source = proj.Children()[0]
+		}
+		ds, isDataSource := source.(*DataSource)
+		keyCol, isCol := key.(*expression.Column)
+		if !isDataSource || !isCol || keyCol.VirtualExpr != nil || !ds.Schema().Contains(keyCol) {
+			return false
+		}
+	}
+	if et == types.ETString {
+		_, cmpColl := eq.CharsetAndCollation()
+		// Some collators compare malformed strings equal despite different sort keys.
+		if !collate.CompatibleCollate(tp.GetCollate(), cmpColl) || (collate.NewCollationEnabled() && !collate.IsBinCollation(cmpColl)) {
+			return false
+		}
+	}
+	return true
+}
+
 // SemiJoinRewrite rewrites semi join to inner join with aggregation.
-// Note: This rewriter is only used for exists subquery.
-// And it also requires the hint `SEMI_JOIN_REWRITE` or variable tidb_opt_enable_sem_join_rewrite
-// to be set.
+// It applies to semi joins from EXISTS or IN when SEMI_JOIN_REWRITE() or
+// tidb_opt_enable_semi_join_rewrite is enabled.
 // For example:
 //
 //	select * from t where exists (select /*+ SEMI_JOIN_REWRITE() */ * from s where s.a = t.a);
@@ -1995,7 +2086,8 @@ func (p *LogicalJoin) SemiJoinRewrite() (base.LogicalPlan, error) {
 		return p.Self(), nil
 	}
 	// Get by hint or session variable.
-	if (p.PreferJoinType&utilhint.PreferRewriteSemiJoin) == 0 && !p.SCtx().GetSessionVars().EnableSemiJoinRewrite {
+	preferRewrite := p.PreferJoinType&utilhint.PreferRewriteSemiJoin != 0
+	if !preferRewrite && !p.SCtx().GetSessionVars().EnableSemiJoinRewrite {
 		return p.Self(), nil
 	}
 	// The preferRewriteSemiJoin flag only be used here. We should reset it in order to not affect other parts.
@@ -2006,47 +2098,46 @@ func (p *LogicalJoin) SemiJoinRewrite() (base.LogicalPlan, error) {
 		return p.Self(), nil
 	}
 
-	// If we have jumped the above if condition. We can make sure that the current join is a non-correlated one.
-
-	// If there's left condition or other condition, we cannot rewrite
 	if len(p.LeftConditions) > 0 || len(p.OtherConditions) > 0 {
 		p.SCtx().GetSessionVars().StmtCtx.SetHintWarning("SEMI_JOIN_REWRITE() is inapplicable for SemiJoin with left conditions or other conditions.")
 		return p.Self(), nil
 	}
 
-	innerChild := p.Children()[1]
+	outer, innerSource := p.Children()[0], p.Children()[1]
+	// Check DECIMAL column provenance before adding the right-side filter.
+	canGroupInner := sliceutil.AllOf(p.EqualConditions, func(eq *expression.ScalarFunction) bool {
+		return CanDeduplicateJoinKey(eq, innerSource)
+	})
 
-	// If there's right conditions:
-	//   - If it's semi join, then right condition should be pushed.
-	//   - If it's outer semi join, then it still should be pushed since the outer join should not remain any cond of the inner side.
-	// But the aggregation we added may block the predicate push down since we've not maintained the functional dependency to pass the equiv class to guide the push down.
-	// So we create a selection before we build the aggregation.
+	innerChild := innerSource
 	if len(p.RightConditions) > 0 {
-		sel := LogicalSelection{Conditions: make([]expression.Expression, len(p.RightConditions))}.Init(p.SCtx(), innerChild.QueryBlockOffset())
-		copy(sel.Conditions, p.RightConditions)
-		sel.SetChildren(innerChild)
+		sel := LogicalSelection{Conditions: slices.Clone(p.RightConditions)}.Init(p.SCtx(), innerSource.QueryBlockOffset())
+		sel.SetChildren(innerSource)
 		innerChild = sel
 	}
 
-	subAgg := LogicalAggregation{
-		AggFuncs:     make([]*aggregation.AggFuncDesc, 0, len(p.EqualConditions)),
-		GroupByItems: make([]expression.Expression, 0, len(p.EqualConditions)),
-	}.Init(p.SCtx(), p.Children()[1].QueryBlockOffset())
-
-	aggOutputCols := make([]*expression.Column, 0, len(p.EqualConditions))
-	for i := range p.EqualConditions {
-		innerCol := p.EqualConditions[i].GetArgs()[1].(*expression.Column)
-		firstRow, err := aggregation.NewAggFuncDesc(p.SCtx().GetExprCtx(), ast.AggFuncFirstRow, []expression.Expression{innerCol}, false)
+	var outerHandle []*expression.Column
+	if canGroupInner {
+		innerKeys := p.ExtractJoinKeys(1)
+		subAgg, err := BuildDistinctForSchema(innerChild, innerKeys, nil, innerKeys.Columns)
 		if err != nil {
 			return nil, err
 		}
-		subAgg.AggFuncs = append(subAgg.AggFuncs, firstRow)
-		subAgg.GroupByItems = append(subAgg.GroupByItems, innerCol)
-		aggOutputCols = append(aggOutputCols, innerCol)
+		subAgg.BuildSelfKeyInfo(subAgg.Schema())
+		innerChild = subAgg
+	} else {
+		// Joining before deduplication can repeat evaluation of the right-side filter.
+		if canJoinBeforeDedup(innerChild) {
+			outerHandle = ExposeOuterHandle(outer)
+		}
+		if outerHandle == nil {
+			// Predicate pushdown can retry with the session variable enabled.
+			if preferRewrite {
+				p.SCtx().GetSessionVars().StmtCtx.SetHintWarning("SEMI_JOIN_REWRITE() is inapplicable because neither inner keys nor an outer handle can safely deduplicate matches.")
+			}
+			return p.Self(), nil
+		}
 	}
-	subAgg.SetChildren(innerChild)
-	subAgg.SetSchema(expression.NewSchema(aggOutputCols...))
-	subAgg.BuildSelfKeyInfo(subAgg.Schema())
 	innerJoin := LogicalJoin{
 		JoinType:                base.InnerJoin,
 		HintInfo:                p.HintInfo,
@@ -2056,14 +2147,17 @@ func (p *LogicalJoin) SemiJoinRewrite() (base.LogicalPlan, error) {
 		InternalPreferJoinOrder: p.InternalPreferJoinOrder,
 		EqualConditions:         make([]*expression.ScalarFunction, 0, len(p.EqualConditions)),
 	}.Init(p.SCtx(), p.QueryBlockOffset())
-	innerJoin.SetChildren(p.Children()[0], subAgg)
-	innerJoin.SetSchema(expression.MergeSchema(p.Children()[0].Schema().Clone(), subAgg.Schema().Clone()))
+	innerJoin.SetChildren(outer, innerChild)
+	innerJoin.MergeSchema()
 	innerJoin.AttachOnConds(expression.ScalarFuncs2Exprs(p.EqualConditions))
+	if !canGroupInner {
+		return BuildDistinctForSchema(innerJoin, p.Schema(), p.OutputNames(), outerHandle)
+	}
 	proj := LogicalProjection{
-		Exprs: expression.Column2Exprs(p.Children()[0].Schema().Columns),
+		Exprs: expression.Column2Exprs(outer.Schema().Columns),
 	}.Init(p.SCtx(), p.QueryBlockOffset())
 	proj.SetChildren(innerJoin)
-	proj.SetSchema(p.Children()[0].Schema().Clone())
+	proj.SetSchema(outer.Schema().Clone())
 	return proj, nil
 }
 
