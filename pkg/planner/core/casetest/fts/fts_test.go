@@ -89,7 +89,14 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	dom := domain.GetDomain(tk.Session())
 	testkit.SetTiFlashReplica(t, dom, "test", "t1")
 	t.Run("score request matches the pruned scan schema", func(t *testing.T) {
+		tk.MustExec(`create table t_virtual(
+			id int primary key, aux text, first_name text, last_name text,
+			name_len int as (char_length(aux)) virtual,
+			fulltext key (first_name, last_name)
+		)`)
+		testkit.SetTiFlashReplica(t, dom, "test", "t_virtual")
 		const match = "fts_match_word('starter', title)"
+		const matchName = "fts_match_word('smith', first_name, last_name)"
 		for _, tc := range []struct {
 			sql  string
 			want tipb.FTSQueryType
@@ -98,6 +105,10 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{"select * from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id, name_len, " + matchName + " from t_virtual where " + matchName, tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id, name_len from t_virtual where " + matchName + " order by " + matchName + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id, aux, name_len, " + matchName + " from t_virtual where " + matchName, tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id, name_len from t_virtual where " + matchName, tipb.FTSQueryType_FTSQueryTypeNoScore},
 		} {
 			tk.MustQuery("explain " + tc.sql)
 			explain, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
@@ -115,8 +126,15 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			require.NotNil(t, query)
 			require.Equal(t, tc.want, query.QueryType, tc.sql)
 			require.NotEmpty(t, scan.Columns)
-			hasScore := scan.Columns[len(scan.Columns)-1].ID == model.VirtualColFTSScoreID
-			require.Equal(t, tc.want == tipb.FTSQueryType_FTSQueryTypeWithScore, hasScore, tc.sql)
+			if scan.Table.Name.L == "t_virtual" {
+				require.NotNil(t, model.FindColumnInfo(scan.Columns, "aux"), tc.sql)
+			}
+			require.Len(t, scan.Schema().Columns, len(scan.Columns), tc.sql)
+			for i, col := range scan.Columns {
+				require.Equal(t, col.ID, scan.Schema().Columns[i].ID, tc.sql)
+				wantScore := tc.want == tipb.FTSQueryType_FTSQueryTypeWithScore && i == len(scan.Columns)-1
+				require.Equal(t, wantScore, col.ID == model.VirtualColFTSScoreID, tc.sql)
+			}
 		}
 	})
 	tk.MustExec(`create table t_multi(
