@@ -407,7 +407,7 @@ func (p *PhysicalIndexScan) SetIncludeCols(ds *logicalop.DataSource, path *util.
 	evalCtx := ds.SCtx().GetExprCtx().GetEvalCtx()
 	usedCols := expression.ExtractColumnsFromExpressions(indexFilters, nil)
 	for _, col := range path.IncludeCols {
-		if slices.ContainsFunc(usedCols, func(c *expression.Column) bool { return c.EqualByExprAndID(evalCtx, col) }) {
+		if slices.ContainsFunc(usedCols, func(c *expression.Column) bool { return c.EqualByExprIgnoreNullability(evalCtx, col) }) {
 			p.IncludeCols = append(p.IncludeCols, col)
 		}
 	}

@@ -2299,7 +2299,12 @@ func (w *tableWorker) compareData(ctx context.Context, task *lookupTableTask, ta
 
 	// Prepare collator for compare.
 	collators := make([]collate.Collator, 0, len(w.idxColTps))
-	for _, tp := range w.idxColTps {
+	for i, tp := range w.idxColTps {
+		if i < len(checkCols) && w.idxLookup.index.IsIncludeColumn(checkCols[i]) {
+			// The original value is stored, so 'A' and 'a' are different in any collation.
+			collators = append(collators, collate.GetBinaryCollator())
+			continue
+		}
 		collators = append(collators, collate.GetCollator(tp.GetCollate()))
 	}
 

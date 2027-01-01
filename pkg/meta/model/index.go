@@ -319,6 +319,11 @@ func (index *IndexInfo) EntryColumnCount() int {
 	return len(index.Columns) + len(index.IncludeColumns)
 }
 
+// IsIncludeColumn returns whether col, which is from CheckColumns or EntryColumns, is an included column.
+func (index *IndexInfo) IsIncludeColumn(col *IndexColumn) bool {
+	return slices.Contains(index.IncludeColumns, col)
+}
+
 // CheckColumns returns the columns to compare when an index is checked against its table: the key
 // columns followed by the included columns. A prefix key column that is also an included column is
 // listed once, without the prefix length, because its complete value is stored. The included columns

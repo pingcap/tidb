@@ -331,14 +331,27 @@ func (col *Column) EqualColumn(expr Expression) bool {
 	return false
 }
 
-// EqualByExprAndID extends Equal by comparing virtual expression
+// EqualByExprAndID extends Equal by comparing virtual expression.
+// INSERT IGNORE can store a zero value instead of NULL in a NOT NULL column, so a nullable column and a
+// NOT NULL column with the same expression can have different values.
 func (col *Column) EqualByExprAndID(ctx EvalContext, expr Expression) bool {
-	if newCol, ok := expr.(*Column); ok {
-		expr, isOk := col.VirtualExpr.(*ScalarFunction)
-		isVirExprMatched := isOk && expr.Equal(ctx, newCol.VirtualExpr) && col.RetType.Equal(newCol.RetType)
-		return (newCol.UniqueID == col.UniqueID) || isVirExprMatched
+	newCol, ok := expr.(*Column)
+	return ok && (newCol.UniqueID == col.UniqueID || (col.sameNullability(newCol) && col.EqualByExprIgnoreNullability(ctx, newCol)))
+}
+
+// EqualByExprIgnoreNullability is EqualByExprAndID without comparing the NOT NULL flags. Use it only to find
+// the column to read after the planner has decided that it can be used: the flag of a column above an outer
+// join can differ from the one of the table.
+func (col *Column) EqualByExprIgnoreNullability(ctx EvalContext, other *Column) bool {
+	if other.UniqueID == col.UniqueID {
+		return true
 	}
-	return false
+	expr, ok := col.VirtualExpr.(*ScalarFunction)
+	return ok && expr.Equal(ctx, other.VirtualExpr) && col.RetType.Equal(other.RetType)
+}
+
+func (col *Column) sameNullability(other *Column) bool {
+	return mysql.HasNotNullFlag(col.RetType.GetFlag()) == mysql.HasNotNullFlag(other.RetType.GetFlag())
 }
 
 // VecEvalInt evaluates this expression in a vectorized manner.
@@ -743,11 +756,22 @@ func (col *Column) resolveIndicesByVirtualExpr(ctx EvalContext, schema *Schema) 
 		col.Index = idx
 		return true
 	}
-	fallbackIdx := -1
+	fallbackIdx, fallbackRank := -1, -1
 	for i, c := range schema.Columns {
-		// A prefix column of an index only has a part of the value, so prefer a complete one.
-		if (fallbackIdx == -1 || (schema.Columns[fallbackIdx].IsPrefix && !c.IsPrefix)) && c.EqualByExprAndID(ctx, col) {
-			fallbackIdx = i
+		if !c.EqualByExprIgnoreNullability(ctx, col) {
+			continue
+		}
+		// A prefix column of an index only has a part of the value, so prefer a complete one. Then
+		// prefer the same nullability, see EqualByExprAndID.
+		rank := 0
+		if !c.IsPrefix {
+			rank += 2
+		}
+		if c.sameNullability(col) {
+			rank++
+		}
+		if rank > fallbackRank {
+			fallbackIdx, fallbackRank = i, rank
 		}
 	}
 	if fallbackIdx != -1 {
