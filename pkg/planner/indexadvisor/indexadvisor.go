@@ -324,31 +324,35 @@ func round(v float64, n int) float64 {
 	return math.Round(v*math.Pow(10, float64(n))) / math.Pow(10, float64(n))
 }
 
+// maxIndexNameLen is the maximum number of characters in an index name.
+const maxIndexNameLen = 64
+
 func gracefulIndexName(opt Optimizer, schema, tableName string, cols []string) string {
-	indexName := fmt.Sprintf("idx_%v", strings.Join(cols, "_"))
-	if len(indexName) > 64 {
-		indexName = indexName[:64]
-	}
+	indexName := truncateIndexName(fmt.Sprintf("idx_%v", strings.Join(cols, "_")), "")
 	if ok, _ := opt.IndexNameExist(schema, tableName, strings.ToLower(indexName)); !ok {
 		return indexName
 	}
-	indexName = fmt.Sprintf("idx_%v", cols[0])
-	if len(indexName) > 64 {
-		indexName = indexName[:64]
-	}
+	indexName = truncateIndexName(fmt.Sprintf("idx_%v", cols[0]), "")
 	if ok, _ := opt.IndexNameExist(schema, tableName, strings.ToLower(indexName)); !ok {
 		return indexName
 	}
 	for i := range 30 {
-		indexName = fmt.Sprintf("idx_%v_%v", cols[0], i)
-		if len(indexName) > 64 {
-			indexName = indexName[:64]
-		}
+		indexName = truncateIndexName(fmt.Sprintf("idx_%v", cols[0]), fmt.Sprintf("_%v", i))
 		if ok, _ := opt.IndexNameExist(schema, tableName, strings.ToLower(indexName)); !ok {
 			return indexName
 		}
 	}
 	return indexName
+}
+
+// truncateIndexName appends suffix to name. If the result exceeds maxIndexNameLen characters,
+// name is cut on a character boundary so that the suffix is always kept.
+func truncateIndexName(name, suffix string) string {
+	maxNameLen := maxIndexNameLen - len(suffix)
+	if runes := []rune(name); len(runes) > maxNameLen {
+		name = string(runes[:maxNameLen])
+	}
+	return name + suffix
 }
 
 func saveRecommendations(sctx sessionctx.Context, results []*Recommendation) {
