@@ -823,7 +823,9 @@ func derivePathStatsAndTryHeuristics(ds *logicalop.DataSource) error {
 		// Try some heuristic rules to select access path.
 		// Explicit locking reads defer engine filtering until physical planning.
 		// A TiFlash path must not prune the TiKV point lookup before then.
-		if path.StoreType == kv.TiFlash && ds.IsForUpdateRead && ds.SCtx().GetSessionVars().TxnCtx.IsExplicit {
+		// A columnar index path only serves queries that can use its index, which
+		// is not known yet, so it must not prune the other paths either.
+		if path.StoreType == kv.TiFlash && (path.Index != nil || ds.IsForUpdateRead && ds.SCtx().GetSessionVars().TxnCtx.IsExplicit) {
 			continue
 		}
 		if len(path.Ranges) == 0 {

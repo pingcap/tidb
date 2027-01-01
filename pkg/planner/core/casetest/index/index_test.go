@@ -1196,3 +1196,31 @@ func TestSingleScanUnderJoin(t *testing.T) {
 		}
 	})
 }
+
+func TestColumnarIndexHintWithClusteredPrimaryKey(t *testing.T) {
+	testkit.RunTestUnderCascadesAndDomainWithSchemaLease(t, 600*time.Millisecond, []mockstore.MockTiKVStoreOption{mockstore.WithMockTiFlash(2)}, func(t *testing.T, testKit *testkit.TestKit, dom *domain.Domain, cascades, caller string) {
+		testKit.MustExec("use test")
+
+		tiflash := infosync.NewMockTiFlash()
+		infosync.SetMockTiFlash(tiflash)
+		defer func() {
+			tiflash.Lock()
+			tiflash.StatusServer.Close()
+			tiflash.Unlock()
+		}()
+
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess", `return(1)`)
+
+		testKit.MustExec("create table t (a int, b int, c vector(3), primary key (a, b) clustered);")
+		testKit.MustExec("alter table t set tiflash replica 1;")
+		testKit.MustExec("alter table t add vector index vecIdx((vec_cosine_distance(c))) USING HNSW;")
+		testkit.SetTiFlashReplica(t, dom, "test", "t")
+		testKit.MustExec("insert into t values (1, 10, '[1,0,0]'), (1, 20, '[0,1,0]'), (2, 30, '[0,0,1]')")
+
+		for _, hint := range []string{"use index(primary, vecIdx)", "use index(vecIdx, primary)", "force index(vecIdx, primary)"} {
+			testKit.MustQuery("select b from t " + hint + " where a = 1 and b = 10").Check(testkit.Rows("10"))
+			testKit.MustQuery("select b from t " + hint + " where a = 1 and b in (10, 20) order by b").Check(testkit.Rows("10", "20"))
+			testKit.MustQuery("select b from t " + hint + " where (a = 1 and b = 10) or (a = 2 and b = 30) order by b").Check(testkit.Rows("10", "30"))
+		}
+	})
+}
