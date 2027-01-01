@@ -86,6 +86,31 @@ c1
 2
 3
 4
+with recursive cte1(c1) as (select 1 union all select 1 union all select c1 + 1 from cte1 where c1 < 2 union select c1 + 10 from cte1 where c1 < 2) select * from cte1 order by c1;
+c1
+1
+2
+11
+with recursive cte1(c1) as (select 1 union all select c1 + 1 from cte1 where c1 < 1 union select 1 from cte1) select * from cte1 order by c1;
+c1
+1
+with recursive cte1(c1) as (select 1 union all select c1 + 1 from cte1 where c1 < 2 union select c1 + 1 from cte1 where c1 < 2 union all select c1 + 10 from cte1 where c1 < 2) select * from cte1 order by c1;
+c1
+1
+2
+11
+with recursive cte1(c1) as (select 1 union select c1 + 1 from cte1 where c1 < 2 union select 1 from cte1) select * from cte1 order by c1;
+c1
+1
+2
+with recursive cte1(c1) as (select 1 union all select 1 union all select c1 + 1 from cte1 where c1 < 2 union all select c1 + 10 from cte1 where c1 < 2) select * from cte1 order by c1;
+c1
+1
+1
+2
+2
+11
+11
 set @@cte_max_recursion_depth = -1;
 with recursive cte1(c1) as (select 1 union select c1 + 1 c1 from cte1 where c1 < 100) select * from cte1;
 Error 3636 (HY000): Recursive query aborted after 1 iterations. Try increasing @@cte_max_recursion_depth to a larger value

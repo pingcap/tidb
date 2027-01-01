@@ -21,6 +21,12 @@ drop table if exists t1;
 create table t1(c1 int);
 insert into t1 values(1), (1), (1), (2), (2), (2);
 with recursive cte1(c1) as (select c1 from t1 union select c1 + 1 c1 from cte1 where c1 < 4) select * from cte1 order by c1;
+## UNION [DISTINCT] overrides any UNION ALL to its left, no matter which recursive part it is in front of. See issue #75633.
+with recursive cte1(c1) as (select 1 union all select 1 union all select c1 + 1 from cte1 where c1 < 2 union select c1 + 10 from cte1 where c1 < 2) select * from cte1 order by c1;
+with recursive cte1(c1) as (select 1 union all select c1 + 1 from cte1 where c1 < 1 union select 1 from cte1) select * from cte1 order by c1;
+with recursive cte1(c1) as (select 1 union all select c1 + 1 from cte1 where c1 < 2 union select c1 + 1 from cte1 where c1 < 2 union all select c1 + 10 from cte1 where c1 < 2) select * from cte1 order by c1;
+with recursive cte1(c1) as (select 1 union select c1 + 1 from cte1 where c1 < 2 union select 1 from cte1) select * from cte1 order by c1;
+with recursive cte1(c1) as (select 1 union all select 1 union all select c1 + 1 from cte1 where c1 < 2 union all select c1 + 10 from cte1 where c1 < 2) select * from cte1 order by c1;
 
 # TestCTEMaxRecursionDepth
 set @@cte_max_recursion_depth = -1;

@@ -8355,7 +8355,7 @@ func (b *PlanBuilder) buildRecursiveCTE(ctx context.Context, cte ast.ResultSetNo
 
 		// 2. Build plans for each part of SetOprStmt.
 		recursive := make([]base.LogicalPlan, 0)
-		tmpAfterSetOptsForRecur := []*ast.SetOprType{nil}
+		tmpAfterSetOptsForRecur := make([]*ast.SetOprType, 0)
 
 		expectSeed := true
 		for i := 0; i < len(x.SelectList.Selects); i++ {
@@ -8448,6 +8448,8 @@ func (b *PlanBuilder) buildRecursiveCTE(ctx context.Context, cte ast.ResultSetNo
 					if *afterOpr != ast.Union && *afterOpr != ast.UnionAll {
 						return plannererrors.ErrNotSupportedYet.GenWithStackByArgs(fmt.Sprintf("%s between recursive part's selects, hint: The operator between recursive part's selects must bu UNION[DISTINCT] or UNION ALL", afterOpr.String()))
 					}
+					// UNION [DISTINCT] overrides any UNION ALL to its left, so the whole CTE is distinct.
+					cInfo.isDistinct = cInfo.isDistinct || *afterOpr == ast.Union
 				}
 				if !cInfo.useRecursive {
 					return plannererrors.ErrCTERecursiveRequiresNonRecursiveFirst.GenWithStackByArgs(cInfo.def.Name.String())
