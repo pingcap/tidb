@@ -80,7 +80,7 @@ with the job in one transaction, before any external group creation. Retries
 and cancellation reload these IDs from the committed job arguments.
 
 Rolling back the DDL transaction does not undo changes a step has made in PD.
-Affinity groups follow two rules:
+Affinity groups of tables and partitions follow two rules:
 
 - Groups that the new metadata replaces stay until the job commits as done.
   `ALTER TABLE ... AFFINITY` deletes the old groups in the done-job branch of
@@ -96,18 +96,14 @@ Affinity groups follow two rules:
   `affinity.GetGroupsByPrefix` (older PD ignores the prefix and returns all
   groups), filter locally by keyspace and `AllDroppedTableIDs`, and keep
   `mysql.gc_delete_range` rows pending on transient PD errors so later GC
-  passes retry and delete every retired group. During a rolling upgrade,
-  `transitOneJobStep` falls back to post-commit deletion (scoped strictly to
-  the table and partition IDs retired by that job) only when the server
-  topology shows a serving TiDB server without `gc_affinity_groups`. An
-  unknown topology (a lookup error or no complete eligible server set) keeps
-  the groups for GC so `RECOVER` and `FLASHBACK` retain the groups and their
-  PD balance policies; if an older GC leader consumes `mysql.gc_delete_range`
-  rows first (for example after handover to an older DDL owner, an unknown
-  topology, or a timed-out fallback cleanup), any unused retired groups left
-  behind in PD (as well as active groups missing in PD) are later reconciled by
-  the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
-  Groups that this reconciler creates use the default balance policy.
+  passes retry and delete every retired group. Keeping retired groups until GC
+  allows `RECOVER` and `FLASHBACK` within the GC window to retain both the
+  groups and their PD balance policies. During a rolling upgrade, if an older
+  GC leader consumes `mysql.gc_delete_range` rows without deleting retired PD
+  affinity groups, any unused retired groups left behind in PD (as well as
+  active groups missing in PD) are later reconciled by the DDL owner's
+  background affinity reconciler (`pkg/ddl/affinity_reconcile.go`). Groups that
+  this reconciler creates use the default balance policy.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It
@@ -133,6 +129,32 @@ Affinity groups follow two rules:
   context. If deletion fails or times out, the worker logs the failure and
   continues cancellation; any leftover orphan groups in PD are later reclaimed
   by the DDL owner's background affinity reconciler (`pkg/ddl/affinity_reconcile.go`).
+
+The affinity groups of an affinity table group (`pkg/ddl/affinity_table_group.go`)
+belong to no table, so the reconciler and GC do not touch them. The jobs clean up
+themselves:
+
+- `CREATE AFFINITY TABLE GROUP` reserves its physical IDs when the job is
+  submitted. The owner creates the PD groups in one step, reads them back, and
+  then publishes the metadata. `skip_exist_check` only compares IDs, so the owner
+  compares the key ranges from the region label rules. Cancellation, the error
+  count limit, a range conflict, or a request that PD rejects moves the job to
+  `JobStateRollingback`, because a cancelled job never runs again. The rollback
+  step deletes only groups whose ID and range both match. It retries transient PD
+  errors without a limit and keeps the error that started the rollback as the
+  job result.
+- Creating a member table (`CREATE TABLE ... AFFINITY TABLE GROUP = g`) takes a
+  member slot in the transaction that submits the job. The slot determines the
+  partition IDs, while the table ID is an ordinary global ID. Slots are never
+  returned, even if the job is cancelled. Such a job is submitted alone, so it is
+  not merged by fast create table, and `BatchCreateTableWithInfo` rejects member
+  tables. It depends on the group in shared mode, and the
+  owner checks the group and the partition IDs again. A member has no PD groups of
+  its own, so the table affinity paths above, including the reconciler, skip it.
+- `DROP AFFINITY TABLE GROUP` fails while the group has member tables. It can be
+  cancelled while the group is public. Its second step runs in the delete-only state: it deletes the PD groups by ID,
+  checks that they are gone, and removes the metadata. Errors in this state are
+  retried until the job finishes.
 
 ## Schema version + diff and cluster-wide synchronization
 

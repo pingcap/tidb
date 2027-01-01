@@ -1280,6 +1280,11 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			if mysql.HasNotNullFlag(col.GetFlag()) {
 				buf.WriteString(" NOT NULL")
 			}
+			// MySQL prints SRID here, after NOT NULL and before DEFAULT, as /*!80003 SRID n */.
+			// TiDB leaves out the version comment, which only hides SRID from MySQL before 8.0.3.
+			if col.HasSRID {
+				fmt.Fprintf(buf, " SRID %d", col.SRID)
+			}
 			// default values are not shown for generated columns in MySQL
 			if !mysql.HasNoDefaultValueFlag(col.GetFlag()) && !col.IsGenerated() {
 				defaultValue := col.GetDefaultValue()
@@ -1592,6 +1597,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 
 	if tableInfo.PlacementPolicyRef != nil {
 		fmt.Fprintf(buf, " /*T![placement] PLACEMENT POLICY=%s */", stringutil.Escape(tableInfo.PlacementPolicyRef.Name.String(), sqlMode))
+	} else if tableInfo.IsAffinityTableGroupMember() {
+		// A member table must not inherit the placement policy of the database when replayed.
+		buf.WriteString(" /*T![placement] PLACEMENT POLICY=DEFAULT */")
 	}
 
 	if tableInfo.TableCacheStatusType == model.TableCacheStatusEnable {
@@ -1655,7 +1663,9 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		}
 	}
 
-	if tableInfo.Affinity != nil {
+	if tableInfo.IsAffinityTableGroupMember() {
+		fmt.Fprintf(buf, " /*T![%s] AFFINITY TABLE GROUP=%s */", tidb.FeatureIDAffinityTableGroup, stringutil.Escape(tableInfo.Affinity.GroupName, sqlMode))
+	} else if tableInfo.Affinity != nil {
 		fmt.Fprintf(buf, " /*T![%s] AFFINITY='%s' */", tidb.FeatureIDAffinity, tableInfo.Affinity.Level)
 	}
 

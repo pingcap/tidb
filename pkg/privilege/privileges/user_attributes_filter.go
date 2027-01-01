@@ -45,8 +45,8 @@ func (f *userAttrFilter) Visible(user, host string) bool {
 	case attrVisAll:
 		return true
 	case attrVisSelf, attrVisNonSystem:
-		record := f.priv.matchUser(user, host)
-		if record != nil && record.match(f.viewerUser, f.viewerHost) {
+		record := f.priv.matchExactUser(user, host)
+		if record != nil && record.exactMatch(f.viewerUser, f.viewerHost) {
 			return true
 		}
 		if f.mode == attrVisSelf {
@@ -75,12 +75,12 @@ func NewUserAttrFilter(
 	priv := userPriv.Handle.Get()
 
 	// If the viewer has SELECT or UPDATE privileges on the "user" table, return a filter that allows all rows.
-	if priv.RequestVerification(activeRoles, viewerUser, viewerHost, mysql.SystemDB, "user", "", mysql.SelectPriv) ||
-		priv.RequestVerification(activeRoles, viewerUser, viewerHost, mysql.SystemDB, "user", "", mysql.UpdatePriv) {
+	if priv.requestVerification(activeRoles, viewerUser, viewerHost, mysql.SystemDB, "user", "", mysql.SelectPriv) ||
+		priv.requestVerification(activeRoles, viewerUser, viewerHost, mysql.SystemDB, "user", "", mysql.UpdatePriv) {
 		return &userAttrFilter{priv: priv, mode: attrVisAll}
 	}
 
-	if priv.RequestVerification(activeRoles, viewerUser, viewerHost, "", "", "", mysql.CreateUserPriv) {
+	if priv.requestVerification(activeRoles, viewerUser, viewerHost, "", "", "", mysql.CreateUserPriv) {
 		// If the viewer has CREATE_USER and SYSTEM_USER privileges, return a filter that allows all rows.
 		if priv.RequestDynamicVerification(activeRoles, viewerUser, viewerHost, "SYSTEM_USER", false) {
 			return &userAttrFilter{priv: priv, mode: attrVisAll}

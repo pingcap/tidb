@@ -78,13 +78,11 @@ func (b *PBPlanBuilder) pbToPhysicalPlan(e *tipb.Executor, subPlan base.Physical
 		p, err = b.pbToAgg(e, subPlan.Schema(), false)
 	case tipb.ExecType_TypeStreamAgg:
 		p, err = b.pbToAgg(e, subPlan.Schema(), true)
-	case tipb.ExecType_TypeKill:
-		p, err = b.pbToKill(e)
 	case tipb.ExecType_TypeBroadcastQuery:
 		p, err = b.pbToBroadcastQuery(e)
 	default:
 		// TODO: Support other types.
-		err = errors.Errorf("this exec type %v doesn't support yet", e.GetTp())
+		return nil, errors.Errorf("this exec type %v doesn't support yet", e.GetTp())
 	}
 	if subPlan != nil {
 		// p may nil if the executor is not supported, for example, Projection.
@@ -297,15 +295,6 @@ func (b *PBPlanBuilder) convertColumnInfo(tblInfo *model.TableInfo, pbColumns []
 	}
 	b.tps = tps
 	return columns, nil
-}
-
-func (*PBPlanBuilder) pbToKill(e *tipb.Executor) (base.PhysicalPlan, error) {
-	node := &ast.KillStmt{
-		ConnectionID: e.Kill.ConnID,
-		Query:        e.Kill.Query,
-	}
-	simple := &Simple{Statement: node, IsFromRemote: true, ResolveCtx: resolve.NewContext()}
-	return &PhysicalPlanWrapper{Inner: simple}, nil
 }
 
 func (b *PBPlanBuilder) pbToBroadcastQuery(e *tipb.Executor) (base.PhysicalPlan, error) {

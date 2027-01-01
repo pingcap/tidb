@@ -47,6 +47,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/costusage"
 	"github.com/pingcap/tidb/pkg/planner/util/fixcontrol"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
 	"github.com/pingcap/tidb/pkg/types"
 	tidbutil "github.com/pingcap/tidb/pkg/util"
@@ -824,6 +825,7 @@ type candidatePath struct {
 	// Length equals len(path.PartialIndexPaths). Only set for IndexMerge paths.
 	partialPathMatchResults      []indexMergePathMatch
 	indexJoinCols                int     // how many index columns are used in access conditions in this IndexJoin.
+	indexJoinRangeCount          int     // number of constructed lookup ranges per outer row, zero for ordinary access paths.
 	countAfterAccess4IndexJoin   float64 // adjusted CountAfterAccess used only by index join candidate comparison.
 	countAfterAccess4IndexJoinOK bool    // whether countAfterAccess4IndexJoin is stable enough for skyline pruning.
 	isFullRange                  bool    // cached result of whether this path covers the full scan range.
@@ -948,6 +950,7 @@ func compareCandidates(sctx base.PlanContext, statsTbl *statistics.Table, prop *
 	// riskResult: comparison result of risk factor (1=LHS better, -1=RHS better, 0=equal)
 	riskResult, _ := compareRiskRatio(lhs, rhs)
 	// eqOrInResult: comparison result of equal/IN predicate coverage (1=LHS better, -1=RHS better, 0=equal)
+	sctx.GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRangeMaxCount)
 	eqOrInResult := compareEqOrIn(lhs, rhs, sctx.GetSessionVars().RangeMaxCount)
 
 	// predicateResult is separated out. An index may "win" because it has a better
@@ -1077,6 +1080,15 @@ func hasStatsForEstimation(c *candidatePath, statsTbl *statistics.Table) bool {
 	return found == len(c.accessCondsColMap)
 }
 
+func (c *candidatePath) exceedsRangeMaxCount(maxCount int64) bool {
+	count := len(c.path.Ranges)
+	if c.indexJoinRangeCount > 0 {
+		// The DataSource ranges do not include access conditions supplied by the outer row.
+		count = c.indexJoinRangeCount
+	}
+	return maxCount > 0 && int64(count) > maxCount
+}
+
 // isBroadIndexLookup returns true if c is a non-covering index that may read so much of the table that a
 // table lookup per row can cost more than scanning the table. That is the case if either:
 //   - its own estimate reads at least cost.SelectionFactor (the default selectivity) of tableRows. The estimate
@@ -1089,7 +1101,7 @@ func isBroadIndexLookup(c *candidatePath, tableRows float64, rangeMaxCount int64
 	if c.path.IsTablePath() || c.path.IsSingleScan {
 		return false
 	}
-	if rangeMaxCount > 0 && int64(len(c.path.Ranges)) > rangeMaxCount {
+	if c.exceedsRangeMaxCount(rangeMaxCount) {
 		return true
 	}
 	return c.path.CountAfterAccess > 0 && c.path.CountAfterAccess >= tableRows*cost.SelectionFactor
@@ -1140,13 +1152,13 @@ func compareEqOrIn(lhs, rhs *candidatePath, rangeMaxCount int64) (predCompare in
 	if lhs.eqOrInCount > rhs.eqOrInCount {
 		// More equality/IN predicates can produce many seeks. Do not give that path an
 		// advantage on predicate count alone; leave the other skyline dimensions intact.
-		if rangeMaxCount > 0 && int64(len(lhs.path.Ranges)) > rangeMaxCount {
+		if lhs.exceedsRangeMaxCount(rangeMaxCount) {
 			return 0
 		}
 		return 1
 	}
 	if lhs.eqOrInCount < rhs.eqOrInCount {
-		if rangeMaxCount > 0 && int64(len(rhs.path.Ranges)) > rangeMaxCount {
+		if rhs.exceedsRangeMaxCount(rangeMaxCount) {
 			return 0
 		}
 		return -1
@@ -1792,7 +1804,7 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 			// if matchIdxes greater than 1, we should sort this match alternative path by its CountAfterAccess.
 			alternatives := oneORBranch
 			slices.SortStableFunc(matchIdxes, func(a, b int) int {
-				res := cmpAlternatives(ds.SCtx().GetSessionVars())(alternatives[a], alternatives[b])
+				res := cmpAlternatives(ds)(alternatives[a], alternatives[b])
 				if res != 0 {
 					return res
 				}
@@ -2151,6 +2163,7 @@ func appendPrunedRangeCandidates(ds *logicalop.DataSource, prop *property.Physic
 		// [Batch]PointGet, so shortening them normally adds scan work for no benefit.
 		// Above a positive RangeMaxCount, still consider shorter prefixes in case
 		// probing many missing keys costs more than scanning a prefix.
+		ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptRangeMaxCount)
 		threshold := ds.SCtx().GetSessionVars().RangeMaxCount
 		if path.Index.Unique && rangesCoverAllIndexColumns(path) && (threshold == 0 || int64(len(path.Ranges)) <= threshold) {
 			continue
@@ -2217,10 +2230,11 @@ func indexHasAnalyzedStats(ds *logicalop.DataSource, path *util.AccessPath) bool
 	return idx != nil && idx.IsAnalyzed()
 }
 
-func getIndexCandidateForIndexJoin(sctx planctx.PlanContext, path *util.AccessPath, indexJoinCols int, countAfterAccess4IndexJoin float64, countAfterAccess4IndexJoinOK bool) *candidatePath {
+func getIndexCandidateForIndexJoin(sctx planctx.PlanContext, path *util.AccessPath, indexJoinCols, indexJoinRangeCount int, countAfterAccess4IndexJoin float64, countAfterAccess4IndexJoinOK bool) *candidatePath {
 	candidate := &candidatePath{
 		path:                         path,
 		indexJoinCols:                indexJoinCols,
+		indexJoinRangeCount:          indexJoinRangeCount,
 		countAfterAccess4IndexJoin:   countAfterAccess4IndexJoin,
 		countAfterAccess4IndexJoinOK: countAfterAccess4IndexJoinOK,
 	}
@@ -2586,6 +2600,7 @@ func accessesExtraCommitTSColumn(ds *logicalop.DataSource) bool {
 // See #46177 for more information.
 func exploreEnforcedPlan(ds *logicalop.DataSource) bool {
 	// default value is true which is different than original implementation.
+	ds.SCtx().GetSessionVars().RecordRelevantOptFix(fixcontrol.Fix46177, "ON")
 	return fixcontrol.GetBoolWithDefault(ds.SCtx().GetSessionVars().GetOptimizerFixControlMap(), fixcontrol.Fix46177, true)
 }
 
@@ -3604,8 +3619,13 @@ func addPushedDownSelection4PhysicalIndexScan(is *physicalop.PhysicalIndexScan, 
 func splitIndexFilterConditions(ds *logicalop.DataSource, conditions []expression.Expression, indexColumns []*expression.Column,
 	idxColLens []int) (indexConds, tableConds []expression.Expression) {
 	var indexConditions, tableConditions []expression.Expression
+	// tidb_opt_prefix_index_single_scan only matters when the index has a prefix column.
+	hasPrefixLen := slices.ContainsFunc(idxColLens, func(l int) bool { return l != types.UnspecifiedLength })
 	for _, cond := range conditions {
 		var covered bool
+		if hasPrefixLen {
+			ds.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptPrefixIndexSingleScan)
+		}
 		if ds.SCtx().GetSessionVars().OptPrefixIndexSingleScan {
 			covered = ds.IsIndexCoveringCondition(cond, indexColumns, idxColLens)
 		} else {

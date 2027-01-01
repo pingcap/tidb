@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -30,19 +31,25 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/metrics"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/server/internal/packetio"
 	"github.com/pingcap/tidb/pkg/server/internal/testutil"
 	"github.com/pingcap/tidb/pkg/server/internal/util"
+	"github.com/pingcap/tidb/pkg/session/sessionapi"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
+	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/pingcap/tidb/pkg/util/arena"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	uatomic "go.uber.org/atomic"
 )
@@ -64,6 +71,80 @@ func (*testStandbyController) PrepareForActivation(StandbyReadyServer) error { r
 func (*testStandbyController) OnServerCreated(*Server) {}
 
 func (*testStandbyController) OnServerShutdown(StandbyShutdownServer) {}
+
+func TestRemoteKillDoesNotInterruptReplacementSession(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	original := &TiDBContext{Session: testkit.NewTestKit(t, store).Session()}
+	replacement := &TiDBContext{Session: testkit.NewTestKit(t, store).Session()}
+	original.authenticatedUser = auth.UserIdentity{AuthUsername: "app", AuthHostname: "%"}
+	conn := &clientConn{connectionID: 1}
+	conn.SetCtx(original)
+	server := &Server{clients: map[uint64]*clientConn{conn.connectionID: conn}}
+	require.Error(t, server.KillRemote(t.Context(), conn.connectionID, true, nil))
+
+	err := server.KillRemote(t.Context(), conn.connectionID, false, func(account *auth.UserIdentity) error {
+		require.Equal(t, "%", account.AuthHostname)
+		conn.SetCtx(replacement)
+		return nil
+	})
+	require.ErrorContains(t, err, "target session changed")
+	require.NotEqual(t, int32(connStatusWaitShutdown), conn.getStatus())
+	require.NoError(t, original.GetSessionVars().SQLKiller.HandleSignal())
+	require.NoError(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+
+	require.ErrorContains(t, server.KillRemote(t.Context(), conn.connectionID, true, func(*auth.UserIdentity) error {
+		t.Fatal("authorization ran before login completed")
+		return nil
+	}), "no authenticated session")
+	replacement.authenticatedUser = auth.UserIdentity{AuthUsername: "app", AuthHostname: "localhost"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.ErrorIs(t, server.KillRemote(ctx, conn.connectionID, true, func(*auth.UserIdentity) error {
+		cancel()
+		return nil
+	}), context.Canceled)
+	require.NoError(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+
+	require.NoError(t, server.KillRemote(t.Context(), conn.connectionID, true, func(account *auth.UserIdentity) error {
+		require.Equal(t, "localhost", account.AuthHostname)
+		return nil
+	}))
+	require.NoError(t, original.GetSessionVars().SQLKiller.HandleSignal())
+	require.Error(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+}
+
+func TestRemoteKillInternalProcess(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	server := CreateMockServer(t, store)
+	defer server.Close()
+	proc := testkit.NewTestKit(t, store).Session()
+	const id = 123
+	deny := func(account *auth.UserIdentity) error {
+		require.Nil(t, account)
+		return context.Canceled
+	}
+	kills := metrics.ServerEventCounter.WithLabelValues(metrics.EventKill)
+	before := promtestutil.ToFloat64(kills)
+	require.NoError(t, server.KillRemote(t.Context(), id, true, deny))
+	tracker := server.dom.SysProcTracker()
+	require.NoError(t, tracker.Track(id, proc))
+	defer tracker.UnTrack(id)
+	require.ErrorIs(t, server.KillRemote(t.Context(), id, true, deny), context.Canceled)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.ErrorIs(t, server.KillRemote(ctx, id, true, func(*auth.UserIdentity) error {
+		cancel()
+		return nil
+	}), context.Canceled)
+	require.NoError(t, proc.GetSessionVars().SQLKiller.HandleSignal())
+	require.Equal(t, before, promtestutil.ToFloat64(kills))
+	require.NoError(t, server.KillRemote(t.Context(), id, true, func(account *auth.UserIdentity) error {
+		require.Nil(t, account)
+		return nil
+	}))
+	require.Error(t, proc.GetSessionVars().SQLKiller.HandleSignal())
+	require.Equal(t, before+1, promtestutil.ToFloat64(kills))
+}
 
 func TestIssue46197(t *testing.T) {
 	ctx := context.Background()
@@ -116,6 +197,55 @@ func TestIssue46197(t *testing.T) {
 	// clean up
 	path := testdata.ConvertRowsToStrings(tk.MustQuery("select @@tidb_last_plan_replayer_token").Rows())
 	require.NoError(t, storage.DeleteFile(ctx, filepath.Join(replayer.GetPlanReplayerDirName(), path[0])))
+}
+
+type processListSession struct {
+	sessionapi.Session
+	info *sessmgr.ProcessInfo
+	show func() *sessmgr.ProcessInfo
+}
+
+func (s *processListSession) ShowProcess() *sessmgr.ProcessInfo {
+	return s.show()
+}
+
+func (s *processListSession) ProcessInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool) {
+	if s.info == nil {
+		return 0, nil, false
+	}
+	return s.info.ID, s.info.StmtCtx, true
+}
+
+func TestGetUserProcessList(t *testing.T) {
+	cc := &clientConn{
+		connectionID: 1,
+		attrs:        map[string]string{"name": "client"},
+		tlsConnState: &tls.ConnectionState{Version: tls.VersionTLS12},
+	}
+	server := &Server{clients: map[uint64]*clientConn{1: cc}}
+	info := &sessmgr.ProcessInfo{ID: 1, StmtCtx: stmtctx.NewStmtCtx()}
+	info.StmtCtx.SetPlan(&core.DDL{Statement: &ast.FlashBackToTimestampStmt{}})
+	se := &processListSession{info: info, show: func() *sessmgr.ProcessInfo {
+		// Publishing a plan can require compression. Connection registration
+		// and removal must still be able to take the write lock.
+		require.True(t, server.rwlock.TryLock())
+		server.rwlock.Unlock()
+		return info
+	}}
+	cc.SetCtx(&TiDBContext{Session: se})
+	require.Same(t, info, server.ShowProcessList()[info.ID])
+
+	se.show = func() *sessmgr.ProcessInfo {
+		t.Fatal("metadata scans must not publish or compress the plan")
+		return nil
+	}
+	require.Equal(t, cc.attrs, server.GetConAttrs(nil)[info.ID])
+	require.Contains(t, server.GetStatusVars(), info.ID)
+	server.KillNonFlashbackClusterConn()
+	require.NotEqual(t, int32(connStatusWaitShutdown), cc.getStatus())
+	se.info = nil
+	require.Empty(t, server.GetConAttrs(nil))
+	require.Empty(t, server.GetStatusVars())
 }
 
 func TestGetConAttrs(t *testing.T) {
@@ -196,6 +326,9 @@ func TestGetConAttrs(t *testing.T) {
 	queryConn := newConn(102, "gw-kill-query")
 	server.KillWithNormalCloseMsg(queryConn.connectionID, true, false, false, normalCloseMsg)
 	require.Empty(t, server.GetNormalClosedConn(keyspaceName, "gw-kill-query"))
+
+	server.KillNonFlashbackClusterConn()
+	require.Equal(t, int32(connStatusWaitShutdown), queryConn.getStatus())
 }
 
 type eofObservedConn struct {
@@ -457,4 +590,39 @@ func TestStartShutdownMarksUnhealthyBeforeStarterCallback(t *testing.T) {
 	default:
 		require.Fail(t, "starter shutdown callback was not called")
 	}
+}
+
+func TestNewConnAuthSalt(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	cfg := util.NewTestConfig()
+	cfg.Port, cfg.Status.StatusPort = 0, 0
+	cfg.Status.ReportStatus = false
+	svr, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	svr.SetDomain(dom)
+	t.Cleanup(svr.Close)
+
+	const numConns = 256
+	seen := make(map[string]struct{}, numConns)
+	var byteCounts [256]int
+	for range numConns {
+		serverConn, peerConn := net.Pipe()
+		cc := svr.newConn(serverConn)
+		require.Len(t, cc.salt, authSaltLength)
+		for _, b := range cc.salt {
+			// The salt must be 7-bit and contain neither NUL nor '$', matching MySQL.
+			require.NotZero(t, b)
+			require.NotEqual(t, byte('$'), b)
+			require.Less(t, b, byte(0x80))
+			byteCounts[b]++
+		}
+		seen[string(cc.salt)] = struct{}{}
+		require.NoError(t, cc.Close())
+		require.NoError(t, peerConn.Close())
+	}
+	require.Len(t, seen, numConns, "auth salts must not repeat")
+	// Bytes are drawn uniformly from crypto/rand and masked to 7 bits, so 127
+	// must show up in 256*20 bytes (miss probability ~(127/128)^5120 ≈ 4e-18).
+	// The previous fastrand-based salt could only produce values 1..126.
+	require.NotZero(t, byteCounts[0x7f])
 }

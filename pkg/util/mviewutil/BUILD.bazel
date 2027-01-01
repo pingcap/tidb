@@ -15,6 +15,7 @@ go_library(
         "//pkg/parser/ast",
         "//pkg/parser/mysql",
         "//pkg/util/dbterror",
+        "//pkg/util/generatedexpr",
         "//pkg/util/sqlexec",
         "@com_github_pingcap_errors//:errors",
     ],

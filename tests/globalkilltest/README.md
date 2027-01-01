@@ -85,7 +85,9 @@ cd tests/globalkilltest
 
 * TiDB is built by [Makefile](https://github.com/pingcap/tidb/blob/master/tests/globalkilltest/Makefile), to hack some timeout variables, as the default value of these variables are too long _(several hours)_ for automated testing.
 
-* Execute `SELECT SLEEP(x)` as payload, and kill the query before `x` expired. If the query had no error and elapsed less than `x`, the test is PASSED.
+* The KILL QUERY tests wait for the statement to appear in the target's process list before issuing KILL. Both cases verify that the target keeps the same connection ID.
+  * An accepted KILL interrupts `SELECT SLEEP(30)`. The target returns 1 if SLEEP handles the interruption, or error 1317 if execution is interrupted earlier. The issuer receives no warnings.
+  * For a rejected KILL, the target waits for a named lock held by the test. The test checks the rejection warning, releases the lock, and verifies that the target acquires and releases it successfully.
 
 
 ## Usage
@@ -99,6 +101,19 @@ cd tests/globalkilltest
 make
 ./run-tests.sh
 ```
+
+### Rolling upgrade
+
+During a rolling upgrade, nodes using incompatible Global Kill protocols reject cross-version KILL in both directions. Check `SHOW WARNINGS` on the issuing connection. An older issuer reports `legacy KILL is unsupported across versions`. A newer issuer reports `unsupported request type`. Connect directly to the target instance to issue KILL until both instances use the new protocol.
+
+Use a v8.5.6 binary to cover the older response handling path. After preparing PD and TiKV as above, run the following commands from the repository root. The target fails if the old binary is missing.
+
+```sh
+make -f tests/globalkilltest/Makefile server
+make -f tests/globalkilltest/Makefile test-rolling-upgrade LEGACY_TIDB="$HOME/.tiup/components/tidb/v8.5.6/tidb-server"
+```
+
+The test checks the rejection warnings and target survival for both KILL QUERY and KILL CONNECTION in both directions. It checks the old server log for recovered panics, replaces the old instance, then verifies query cancellation in both directions.
 
 ### Manual Test
 

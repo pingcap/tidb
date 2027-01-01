@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/planner/core"
@@ -63,6 +64,9 @@ func NewTiDBDriver(store kv.Storage) *TiDBDriver {
 type TiDBContext struct {
 	sessionapi.Session
 	stmts map[int]*TiDBStatement
+	// Published once under clientConn.ctx or before SetCtx. A successful
+	// CHANGE USER or RESET CONNECTION always installs a fresh TiDBContext.
+	authenticatedUser auth.UserIdentity
 }
 
 // TiDBStatement implements PreparedStatement.
@@ -365,13 +369,21 @@ func (tc *TiDBContext) ExecuteStmt(ctx context.Context, stmt ast.StmtNode) (resu
 	return resultset.New(rs, nil), nil
 }
 
-// Close implements QueryCtx Close method.
-func (tc *TiDBContext) Close() error {
-	// close PreparedStatement associated with this connection
+func (tc *TiDBContext) closeStatements() {
 	for _, v := range tc.stmts {
 		terror.Call(v.Close)
 	}
+}
 
+// CloseForReset releases statements and session state without closing the connection's memory pool.
+func (tc *TiDBContext) CloseForReset() {
+	tc.closeStatements()
+	tc.Session.CloseForReset()
+}
+
+// Close implements QueryCtx Close method.
+func (tc *TiDBContext) Close() error {
+	tc.closeStatements()
 	tc.Session.Close()
 	return nil
 }

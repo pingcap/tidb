@@ -17,6 +17,7 @@ package globalsort
 import (
 	"bytes"
 	"context"
+	"math/rand"
 	"slices"
 	"strconv"
 	"testing"
@@ -34,7 +35,6 @@ import (
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/rand"
 )
 
 func changePropDist(t *testing.T, sizeDist, keysDist uint64) {
@@ -51,11 +51,11 @@ func changePropDist(t *testing.T, sizeDist, keysDist uint64) {
 func TestGlobalSortLocalBasic(t *testing.T) {
 	// 1. write data step
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
-	memSizeLimit := (rand.Intn(10) + 1) * 400
+	memSizeLimit := (rng.Intn(10) + 1) * 400
 	lastStepDatas := make([]string, 0, 10)
 	lastStepStats := make([]string, 0, 10)
 	var startKey, endKey dbkv.Key
@@ -84,7 +84,7 @@ func TestGlobalSortLocalBasic(t *testing.T) {
 		Build(memStore, "/test", "0")
 
 	writer := simplesst.NewEngineWriter(w)
-	kvCnt := rand.Intn(10) + 10000
+	kvCnt := rng.Intn(10) + 10000
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
 		kvs[i] = common.KvPair{
@@ -108,11 +108,11 @@ func TestGlobalSortLocalWithMerge(t *testing.T) {
 	changePropDist(t, 100, 2)
 	// 1. write data step
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
-	memSizeLimit := (rand.Intn(10) + 1) * 400
+	memSizeLimit := (rng.Intn(10) + 1) * 400
 
 	w := simplesst.NewWriterBuilder().
 		SetMemorySizeLimit(uint64(memSizeLimit)).
@@ -120,7 +120,7 @@ func TestGlobalSortLocalWithMerge(t *testing.T) {
 		Build(memStore, "/test", "0")
 
 	writer := simplesst.NewEngineWriter(w)
-	kvCnt := rand.Intn(10) + 10000
+	kvCnt := rng.Intn(10) + 10000
 	kvSize := 0
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
@@ -167,7 +167,7 @@ func TestGlobalSortLocalWithMerge(t *testing.T) {
 		startKey = BytesMin(startKey, s.Min.Clone())
 		endKey = BytesMax(endKey, s.Max.Clone().Next())
 	}
-	mergeMemSize := (rand.Intn(10) + 1) * 100
+	mergeMemSize := (rng.Intn(10) + 1) * 100
 	// use random mergeMemSize to test different memLimit of writer.
 	// reproduce one bug, see https://github.com/pingcap/tidb/issues/49590
 	bufSizeBak := simplesst.DefaultReadBufferSize
@@ -211,13 +211,13 @@ func TestGlobalSortLocalWithMerge(t *testing.T) {
 func TestGlobalSortLocalWithMergeV2(t *testing.T) {
 	// 1. write data step
 	seed := time.Now().Unix()
-	rand.Seed(uint64(seed))
+	rng := rand.New(rand.NewSource(seed))
 	t.Logf("seed: %d", seed)
 	ctx := context.Background()
 	memStore := objstore.NewMemStorage()
-	memSizeLimit := (rand.Intn(10) + 1) * 400
+	memSizeLimit := (rng.Intn(10) + 1) * 400
 	multiStats := make([]simplesst.MultipleFilesStat, 0, 100)
-	randomSize := (rand.Intn(500) + 1) * 1000
+	randomSize := (rng.Intn(500) + 1) * 1000
 
 	failpoint.Enable("github.com/pingcap/tidb/pkg/ingestor/globalsort/mockRangesGroupSize",
 		"return("+strconv.Itoa(randomSize)+")")
@@ -246,7 +246,7 @@ func TestGlobalSortLocalWithMergeV2(t *testing.T) {
 		Build(memStore, "/test", "0")
 
 	writer := simplesst.NewEngineWriter(w)
-	kvCnt := rand.Intn(10) + 10000
+	kvCnt := rng.Intn(10) + 10000
 	kvs := make([]common.KvPair, kvCnt)
 	for i := range kvCnt {
 		kvs[i] = common.KvPair{

@@ -556,6 +556,19 @@ func TestIndexAdvisorRunFor(t *testing.T) {
 		tk.MustQueryToErr(fmt.Sprintf(`recommend index return result for '%s'`, sql))
 	}
 	tk.MustQueryToErr(`recommend index return result for 'select a from t1' with timeout='xxx'`)
+	for _, action := range []string{"run", "return result"} {
+		t.Run(action, func(t *testing.T) {
+			prefix := "recommend index " + action + " for "
+			for _, sql := range []string{
+				"select * from t1 where a = ?",
+				"select * from t1 where a = 1; select * from t2 where b = ?",
+			} {
+				err := tk.QueryToErr(prefix + "'" + sql + "'")
+				require.ErrorContains(t, err, "parameter markers")
+			}
+			tk.MustQuery(prefix + `"select '?' from t1 where a = 1"`)
+		})
+	}
 }
 
 func TestIndexAdvisorStorage(t *testing.T) {
