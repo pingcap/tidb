@@ -358,7 +358,8 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 		if err = w.removeRecoverGCDeleteRange(jobCtx, recoverInfo.DropJobID); err != nil {
 			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
-		ver, err = w.recoverTable(jobCtx, metaMut, job, recoverInfo)
+		var degraded recoveredDegradedMemberTables
+		ver, err = w.recoverTable(jobCtx, metaMut, job, recoverInfo, &degraded)
 		if err != nil {
 			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
@@ -383,6 +384,9 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 		tblInfo.State = model.StatePublic
 		tblInfo.UpdateTS = metaMut.StartTS
+		if warn := degraded.warning(); warn != nil {
+			job.Warning = warn
+		}
 		// Finish this job.
 		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
 	default:
@@ -411,8 +415,12 @@ func (w *worker) recoverTable(
 	t *meta.Mutator,
 	job *model.Job,
 	recoverInfo *model.RecoverTableInfo,
+	degraded *recoveredDegradedMemberTables,
 ) (ver int64, err error) {
 	ctx := jobCtx.stepCtx
+	if err := resolveRecoveredAffinityTableGroupMember(t, job, recoverInfo.TableInfo, degraded); err != nil {
+		return ver, err
+	}
 	if err := w.restoreMaskingPoliciesForRecoveredTable(jobCtx, recoverInfo); err != nil {
 		return ver, err
 	}

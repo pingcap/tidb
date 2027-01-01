@@ -946,10 +946,18 @@ func (e *executor) DropSchema(ctx sessionctx.Context, stmt *ast.DropDatabaseStmt
 }
 
 func (e *executor) RecoverSchema(ctx sessionctx.Context, recoverSchemaInfo *model.RecoverSchemaInfo) error {
-	involvedSchemas := []model.InvolvingSchemaInfo{{
-		Database: recoverSchemaInfo.DBInfo.Name.L,
-		Table:    model.InvolvingAll,
-	}}
+	involvedSchemas := []model.InvolvingSchemaInfo{
+		{
+			Database: recoverSchemaInfo.DBInfo.Name.L,
+			Table:    model.InvolvingAll,
+		},
+		// Tables can be loaded on execute, so share-depend on all affinity table
+		// groups to serialize against concurrent DROP AFFINITY TABLE GROUP jobs.
+		{
+			AffinityTableGroup: model.InvolvingAll,
+			Mode:               model.SharedInvolving,
+		},
+	}
 	if recoverSchemaInfo.OldSchemaName.L != recoverSchemaInfo.DBInfo.Name.L {
 		involvedSchemas = append(involvedSchemas, model.InvolvingSchemaInfo{
 			Database: recoverSchemaInfo.OldSchemaName.L,
@@ -1661,6 +1669,21 @@ func (e *executor) RecoverTable(ctx sessionctx.Context, recoverTableInfo *model.
 			{Database: schema.Name.L, Table: recoverTableInfo.OldTableName},
 			{Database: schema.Name.L, Table: tbInfo.Name.L},
 		}
+	}
+	if tbInfo.IsAffinityTableGroupMember() {
+		if len(involvedSchemas) == 0 {
+			involvedSchemas = []model.InvolvingSchemaInfo{
+				{Database: schema.Name.L, Table: tbInfo.Name.L},
+			}
+		}
+		groupName := strings.ToLower(tbInfo.Affinity.GroupName)
+		if groupName == "" {
+			groupName = model.InvolvingAll
+		}
+		involvedSchemas = append(involvedSchemas, model.InvolvingSchemaInfo{
+			AffinityTableGroup: groupName,
+			Mode:               model.SharedInvolving,
+		})
 	}
 
 	tbInfo.State = model.StateNone
@@ -8685,7 +8708,10 @@ func (e *executor) DoDDLJobWrapper(ctx sessionctx.Context, jobW *JobWrapper) (re
 					}
 				}
 			}
-			if historyJob.Warning != nil && (historyJob.Type == model.ActionAlterMaterializedViewRefresh || historyJob.Type == model.ActionAlterMaterializedViewLogPurge) {
+			if historyJob.Warning != nil && (historyJob.Type == model.ActionAlterMaterializedViewRefresh ||
+				historyJob.Type == model.ActionAlterMaterializedViewLogPurge ||
+				historyJob.Type == model.ActionRecoverTable ||
+				historyJob.Type == model.ActionRecoverSchema) {
 				sessVars.StmtCtx.AppendWarning(historyJob.Warning)
 			}
 			appendMultiChangeWarningsToOwnerCtx(ctx, historyJob)

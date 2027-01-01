@@ -239,6 +239,53 @@ func TestSchemaPolicyAndResourceGroup(t *testing.T) {
 	require.True(t, j.checkRunnable(0, group0))
 }
 
+func TestAffinityTableGroupInvolvingAll(t *testing.T) {
+	j := newRunningJobs()
+	allShared := []model.InvolvingSchemaInfo{{AffinityTableGroup: model.InvolvingAll, Mode: model.SharedInvolving}}
+	g0Shared := []model.InvolvingSchemaInfo{{AffinityTableGroup: "g0", Mode: model.SharedInvolving}}
+	g0Exclusive := []model.InvolvingSchemaInfo{{AffinityTableGroup: "g0", Mode: model.ExclusiveInvolving}}
+	g1Exclusive := []model.InvolvingSchemaInfo{{AffinityTableGroup: "g1", Mode: model.ExclusiveInvolving}}
+	plainTable := []model.InvolvingSchemaInfo{{Database: "db1", Table: "t1"}}
+
+	// Shared wildcard conflicts with exclusive named groups in both directions,
+	// while allowing other shared group requests and unrelated table DDL.
+	require.True(t, j.checkRunnable(1, allShared))
+	j.addRunning(1, allShared)
+	checkInvariants(t, j)
+	require.False(t, j.checkRunnable(2, g0Exclusive))
+	require.False(t, j.checkRunnable(2, g1Exclusive))
+	require.True(t, j.checkRunnable(2, g0Shared))
+	require.True(t, j.checkRunnable(2, allShared))
+	require.True(t, j.checkRunnable(2, plainTable))
+
+	j.addRunning(2, g0Shared)
+	checkInvariants(t, j)
+	j.removeRunning(1, allShared)
+	j.removeRunning(2, g0Shared)
+	checkInvariants(t, j)
+	require.Empty(t, j.shared.affinityTableGroups)
+
+	// Exclusive named group blocks shared wildcard, while unrelated table DDL runs.
+	require.True(t, j.checkRunnable(3, g0Exclusive))
+	j.addRunning(3, g0Exclusive)
+	checkInvariants(t, j)
+	require.False(t, j.checkRunnable(4, allShared))
+	require.True(t, j.checkRunnable(4, g1Exclusive))
+	require.True(t, j.checkRunnable(4, plainTable))
+
+	// Pending wildcard blocks subsequent named requests in the same scan pass.
+	j.addPending(allShared)
+	require.False(t, j.checkRunnable(5, g1Exclusive))
+	require.True(t, j.checkRunnable(5, plainTable))
+	j.resetAllPending()
+	require.True(t, j.checkRunnable(5, g1Exclusive))
+
+	j.removeRunning(3, g0Exclusive)
+	checkInvariants(t, j)
+	require.Empty(t, j.exclusive.affinityTableGroups)
+	require.True(t, j.checkRunnable(4, allShared))
+}
+
 func TestExclusiveShared(t *testing.T) {
 	j := newRunningJobs()
 

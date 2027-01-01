@@ -1196,10 +1196,12 @@ const (
 )
 
 const (
-	// InvolvingAll means all schemas/tables are affected. It's used in
-	// InvolvingSchemaInfo.Database/Tables fields. When both the Database and Tables
-	// are InvolvingAll it also means all placement policies and resource groups are
-	// affected. Currently the only case is FLASHBACK CLUSTER.
+	// InvolvingAll means all schemas/tables or all affinity table groups are
+	// affected. In InvolvingSchemaInfo.Database/Table, setting both to
+	// InvolvingAll also covers all placement policies and resource groups
+	// (currently FLASHBACK CLUSTER). In InvolvingSchemaInfo.AffinityTableGroup,
+	// InvolvingAll matches any affinity table group (for example RecoverSchema
+	// when tables are loaded on execute).
 	InvolvingAll = "*"
 	// InvolvingNone means no schema/table is affected.
 	InvolvingNone = ""

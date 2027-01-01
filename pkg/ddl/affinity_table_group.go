@@ -34,6 +34,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/metabuild"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
@@ -645,20 +646,132 @@ func checkAffinityTableGroupMemberInOwner(jobCtx *jobContext, job *model.Job, tb
 	if err != nil {
 		return errors.Trace(err)
 	}
-	var defs []model.PartitionDefinition
-	if pi := tbInfo.GetPartitionInfo(); pi != nil {
-		defs = pi.Definitions
-	}
-	valid := int64(len(defs)) == group.Partitions
-	for i := range defs {
-		start, _ := group.OrdinalRange(int64(i))
-		slot := defs[i].ID - start
-		valid = valid && slot >= 0 && slot < nextSlot && slot == defs[0].ID-group.StartID
-	}
-	if !valid {
+	if !checkAffinityTableGroupMemberPartitionIDs(group, nextSlot, tbInfo, true) {
 		job.State = model.JobStateCancelled
 		return dbterror.ErrInvalidDDLJob.GenWithStack(
 			"Invalid DDL job: the partition IDs are not those of an allocated slot of affinity table group %d", group.ID)
+	}
+	return nil
+}
+
+// checkAffinityTableGroupMemberPartitionIDs checks that every partition ID of
+// tbInfo falls in the reserved range of its ordinal and uses an allocated slot.
+// When sameSlot is true (CREATE TABLE), all partitions must share one slot;
+// when false (RECOVER / FLASHBACK), each partition may use any allocated slot.
+func checkAffinityTableGroupMemberPartitionIDs(
+	group *model.AffinityTableGroupInfo,
+	nextSlot int64,
+	tbInfo *model.TableInfo,
+	sameSlot bool,
+) bool {
+	pi := tbInfo.GetPartitionInfo()
+	if pi == nil || int64(len(pi.Definitions)) != group.Partitions {
+		return false
+	}
+	var expectedSlot int64
+	for i, def := range pi.Definitions {
+		start, _ := group.OrdinalRange(int64(i))
+		slot := def.ID - start
+		if slot < 0 || slot >= nextSlot {
+			return false
+		}
+		if sameSlot {
+			if i == 0 {
+				expectedSlot = slot
+			} else if slot != expectedSlot {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// recoveredDegradedMemberTables summarizes member tables that were recovered as
+// regular partitioned tables because their affinity table group was dropped or
+// is being dropped. Sample size is capped so job.Warning stays bounded even for
+// large schemas recovered via LoadTablesOnExecute.
+type recoveredDegradedMemberTables struct {
+	total      int
+	firstTable string
+	firstGroup string
+	sample     []string
+}
+
+func (r *recoveredDegradedMemberTables) add(tableName, groupName string) {
+	r.total++
+	if r.total == 1 {
+		r.firstTable = tableName
+		r.firstGroup = groupName
+	}
+	if len(r.sample) < maxReportedAffinityGroupIDs {
+		r.sample = append(r.sample, tableName)
+	}
+}
+
+func (r *recoveredDegradedMemberTables) warning() *terror.Error {
+	if r.total == 0 {
+		return nil
+	}
+	if r.total == 1 {
+		return toTError(errors.NewNoStackErrorf(
+			"affinity table group '%s' no longer exists; recovered table '%s' as a regular partitioned table",
+			r.firstGroup, r.firstTable))
+	}
+	tables := strings.Join(r.sample, ", ")
+	if r.total > len(r.sample) {
+		tables = fmt.Sprintf("%s and %d more", tables, r.total-len(r.sample))
+	}
+	return toTError(errors.NewNoStackErrorf(
+		"recovered %d tables (%s) as regular partitioned tables because their affinity table groups no longer exist",
+		r.total, tables))
+}
+
+// resolveRecoveredAffinityTableGroupMember validates a recovered member table
+// against its historical GroupID. If the group is still public, the table
+// stays a member and keeps its physical partition IDs without consuming a new
+// slot. If the group is missing or delete-only, the table is recovered as a
+// regular HASH-partitioned table with its physical partition IDs preserved.
+func resolveRecoveredAffinityTableGroupMember(
+	t *meta.Mutator,
+	job *model.Job,
+	tbInfo *model.TableInfo,
+	degraded *recoveredDegradedMemberTables,
+) error {
+	if !tbInfo.IsAffinityTableGroupMember() {
+		return nil
+	}
+	var group *model.AffinityTableGroupInfo
+	if tbInfo.Affinity.GroupID > 0 {
+		var err error
+		group, err = t.GetAffinityTableGroup(tbInfo.Affinity.GroupID)
+		if err != nil {
+			return errors.Trace(err)
+		}
+	}
+	if group == nil || group.State != model.StatePublic {
+		groupName := tbInfo.Affinity.GroupName
+		if group != nil {
+			groupName = group.Name.O
+		}
+		tbInfo.Affinity = nil
+		if degraded != nil {
+			degraded.add(tbInfo.Name.O, groupName)
+		}
+		return nil
+	}
+	nextSlot, err := t.GetAffinityTableGroupNextSlot(group.ID)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if !checkAffinityTableGroupMemberPartitionIDs(group, nextSlot, tbInfo, false) {
+		job.State = model.JobStateCancelled
+		return dbterror.ErrInvalidDDLJob.GenWithStack(
+			"Invalid DDL job: the partition IDs are not allocated slots of affinity table group %d", group.ID)
+	}
+	if tbInfo.Affinity.GroupName != group.Name.O {
+		aff := *tbInfo.Affinity
+		aff.GroupName = group.Name.O
+		tbInfo.Affinity = &aff
 	}
 	return nil
 }
