@@ -64,12 +64,12 @@ var (
 type delRangeManager interface {
 	// addDelRangeJob add a DDL job into gc_delete_range table.
 	addDelRangeJob(ctx context.Context, job *model.Job) error
-	// removeFromGCDeleteRange removes the deleting table job from gc_delete_range table by jobID and tableID.
+	// removeFromGCDeleteRange removes the deleting table job from gc_delete_range table by jobID and physical table IDs.
 	// It's use for recover the table that was mistakenly deleted.
-	removeFromGCDeleteRange(ctx context.Context, jobID int64) error
+	removeFromGCDeleteRange(ctx context.Context, jobID int64, physicalTableIDs []int64) error
 	// removeFromGCDeleteRangeWithSession removes the deleting table job from gc_delete_range
 	// using the caller's session so it participates in the caller's transaction.
-	removeFromGCDeleteRangeWithSession(ctx context.Context, sctx sessionctx.Context, jobID int64) error
+	removeFromGCDeleteRangeWithSession(ctx context.Context, sctx sessionctx.Context, jobID int64, physicalTableIDs []int64) error
 	start()
 	clear()
 }
@@ -156,18 +156,18 @@ func insertJobIntoDeleteRangeTableMultiSchema(ctx context.Context, wrapper DelRa
 }
 
 // removeFromGCDeleteRange implements delRangeManager interface.
-func (dr *delRange) removeFromGCDeleteRange(ctx context.Context, jobID int64) error {
+func (dr *delRange) removeFromGCDeleteRange(ctx context.Context, jobID int64, physicalTableIDs []int64) error {
 	sctx, err := dr.sessPool.Get()
 	if err != nil {
 		return errors.Trace(err)
 	}
 	defer dr.sessPool.Put(sctx)
-	return dr.removeFromGCDeleteRangeWithSession(ctx, sctx, jobID)
+	return dr.removeFromGCDeleteRangeWithSession(ctx, sctx, jobID, physicalTableIDs)
 }
 
 // removeFromGCDeleteRangeWithSession implements delRangeManager interface.
-func (*delRange) removeFromGCDeleteRangeWithSession(ctx context.Context, sctx sessionctx.Context, jobID int64) error {
-	return errors.Trace(util.RemoveMultiFromGCDeleteRange(ctx, sctx, jobID))
+func (*delRange) removeFromGCDeleteRangeWithSession(ctx context.Context, sctx sessionctx.Context, jobID int64, physicalTableIDs []int64) error {
+	return errors.Trace(util.RemoveRecoverFromGCDeleteRange(ctx, sctx, jobID, physicalTableIDs))
 }
 
 // start implements delRangeManager interface.

@@ -543,6 +543,9 @@ func (e *DDLExec) getRecoverTableByJobID(s *ast.RecoverTableStmt, dom *domain.Do
 	if job.Type != model.ActionDropTable && job.Type != model.ActionTruncateTable {
 		return nil, nil, errors.Errorf("Job %v type is %v, not dropped/truncated table", job.ID, job.Type)
 	}
+	if !job.IsSynced() && !job.IsDone() {
+		return nil, nil, errors.Errorf("Job %v state is %v, not completed", job.ID, job.State)
+	}
 
 	snapshotTS := ddl.GetRecoverSnapshotTS(job)
 	// Check GC safe point for getting snapshot infoSchema.
@@ -631,6 +634,9 @@ func (e *DDLExec) getRecoverTableByTableName(tableName *ast.TableName, forFlashb
 	var jobInfo *model.Job
 	var tableInfo *model.TableInfo
 	handleJobAndTableInfo := func(job *model.Job, tblInfo *model.TableInfo) (bool, error) {
+		if !job.IsSynced() && !job.IsDone() {
+			return false, nil
+		}
 		if tblInfo.Name.L != tableName.Name.L {
 			return false, nil
 		}
@@ -786,7 +792,7 @@ func (e *DDLExec) getRecoverDBByName(schemaName ast.CIStr) (recoverSchemaInfo *m
 	dom := domain.GetDomain(e.Ctx())
 	fn := func(jobs []*model.Job) (bool, error) {
 		for _, job := range jobs {
-			if job.Type != model.ActionDropSchema {
+			if (!job.IsSynced() && !job.IsDone()) || job.Type != model.ActionDropSchema {
 				continue
 			}
 

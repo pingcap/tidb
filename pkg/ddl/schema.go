@@ -607,6 +607,28 @@ func (w *worker) onDropSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ 
 	return ver, errors.Trace(err)
 }
 
+func checkRecoverSchemaNotExists(t *meta.Mutator, recoverSchemaInfo *model.RecoverSchemaInfo) error {
+	schemas, err := t.ListDatabases()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	oldName := recoverSchemaInfo.OldSchemaName.O
+	if oldName == "" {
+		oldName = recoverSchemaInfo.DBInfo.Name.O
+	}
+	for _, db := range schemas {
+		if db.ID == recoverSchemaInfo.DBInfo.ID {
+			return infoschema.ErrDatabaseExists.GenWithStack("Schema '%-.192s' already been recover to '%-.192s', can't be recover repeatedly", oldName, db.Name.O)
+		}
+	}
+	for _, db := range schemas {
+		if db.Name.L == recoverSchemaInfo.DBInfo.Name.L {
+			return infoschema.ErrDatabaseExists.GenWithStackByArgs(recoverSchemaInfo.DBInfo.Name.O)
+		}
+	}
+	return nil
+}
+
 func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	args, err := model.GetRecoverArgs(job)
 	if err != nil {
@@ -621,6 +643,12 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 	gcEnable, err := checkGCEnable(w)
 	if err != nil {
 		job.State = model.JobStateCancelled
+		return ver, errors.Trace(err)
+	}
+	if err = checkRecoverSchemaNotExists(jobCtx.metaMut, recoverSchemaInfo); err != nil {
+		if infoschema.ErrDatabaseExists.Equal(err) {
+			job.State = model.JobStateCancelled
+		}
 		return ver, errors.Trace(err)
 	}
 	switch schemaInfo.State {
@@ -708,10 +736,25 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 		if err = cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, nil); err != nil {
 			return ver, err
 		}
+		targetIDs := make(map[int64]struct{}, len(recoverTbls))
+		for _, recoverInfo := range recoverTbls {
+			for _, id := range collectTableAndPartitionIDs(recoverInfo.TableInfo) {
+				targetIDs[id] = struct{}{}
+			}
+		}
+		if err = checkTableAndPartitionIDsNotExist(jobCtx.stepCtx, jobCtx.metaMut, targetIDs); err != nil {
+			if infoschema.ErrTableExists.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
+			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
+		}
 		dbInfo := schemaInfo.Clone()
 		dbInfo.State = model.StatePublic
 		err = jobCtx.metaMut.CreateDatabase(dbInfo)
 		if err != nil {
+			if meta.ErrDBExists.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
 			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
 		// check GC safe point
@@ -722,6 +765,9 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 		}
 
 		if err = w.removeRecoverSchemaGCDeleteRange(jobCtx, recoverSchemaInfo.DropJobID, recoverTbls); err != nil {
+			if dbterror.ErrInvalidDDLJob.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
 			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
 
@@ -772,21 +818,31 @@ func (w *worker) removeRecoverSchemaGCDeleteRange(
 	recoverTbls []*model.RecoverTableInfo,
 ) error {
 	if schemaDropJobID != 0 {
-		return w.removeRecoverGCDeleteRange(jobCtx, schemaDropJobID)
+		var physicalIDs []int64
+		for _, recoverInfo := range recoverTbls {
+			physicalIDs = append(physicalIDs, collectTableAndPartitionIDs(recoverInfo.TableInfo)...)
+		}
+		return w.removeRecoverGCDeleteRange(jobCtx, schemaDropJobID, physicalIDs)
 	}
 	if len(recoverTbls) == 0 {
 		return nil
 	}
-	seenDropJobIDs := make(map[int64]struct{}, 1)
+	dropJobOrder := make([]int64, 0, 1)
+	idsByDropJob := make(map[int64][]int64, 1)
 	for _, recoverInfo := range recoverTbls {
 		if recoverInfo.DropJobID == 0 {
 			continue
 		}
-		if _, ok := seenDropJobIDs[recoverInfo.DropJobID]; ok {
-			continue
+		if _, ok := idsByDropJob[recoverInfo.DropJobID]; !ok {
+			dropJobOrder = append(dropJobOrder, recoverInfo.DropJobID)
 		}
-		seenDropJobIDs[recoverInfo.DropJobID] = struct{}{}
-		if err := w.removeRecoverGCDeleteRange(jobCtx, recoverInfo.DropJobID); err != nil {
+		idsByDropJob[recoverInfo.DropJobID] = append(
+			idsByDropJob[recoverInfo.DropJobID],
+			collectTableAndPartitionIDs(recoverInfo.TableInfo)...,
+		)
+	}
+	for _, dropJobID := range dropJobOrder {
+		if err := w.removeRecoverGCDeleteRange(jobCtx, dropJobID, idsByDropJob[dropJobID]); err != nil {
 			return err
 		}
 	}

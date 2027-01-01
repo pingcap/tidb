@@ -583,6 +583,7 @@ func TestRecoverTableByJobID(t *testing.T) {
 	// if GC enable is not exists in mysql.tidb
 	tk.MustExec(fmt.Sprintf("recover table by job %d", jobID))
 	tk.MustExec("DROP TABLE t_recover")
+	jobID = getDDLJobID("test_recover", "drop table")
 
 	err = gcutil.EnableGC(tk.Session())
 	require.NoError(t, err)

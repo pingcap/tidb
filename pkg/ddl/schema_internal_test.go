@@ -351,11 +351,13 @@ func (s *keyspacedPDStoreForTest) GetCodec() tikv.Codec {
 
 type recordingDelRangeManagerForTest struct {
 	mockDelRange
-	jobIDs []int64
+	jobIDs      []int64
+	physicalIDs [][]int64
 }
 
-func (m *recordingDelRangeManagerForTest) removeFromGCDeleteRangeWithSession(_ context.Context, _ sessionctx.Context, jobID int64) error {
+func (m *recordingDelRangeManagerForTest) removeFromGCDeleteRangeWithSession(_ context.Context, _ sessionctx.Context, jobID int64, physicalTableIDs []int64) error {
 	m.jobIDs = append(m.jobIDs, jobID)
+	m.physicalIDs = append(m.physicalIDs, append([]int64(nil), physicalTableIDs...))
 	return nil
 }
 
@@ -754,11 +756,14 @@ func TestRecoverSchemaRemovesGCDeleteRangeOnce(t *testing.T) {
 	}
 	require.NoError(t, w.removeRecoverSchemaGCDeleteRange(jobCtx, 777, recoverTbls))
 	require.Equal(t, []int64{777}, delMgr.jobIDs)
+	require.Equal(t, [][]int64{{1, 2, 3}}, delMgr.physicalIDs)
 
 	// Legacy fallback when schema DropJobID is 0 still deletes shared DropJobID only once.
 	delMgr.jobIDs = nil
+	delMgr.physicalIDs = nil
 	require.NoError(t, w.removeRecoverSchemaGCDeleteRange(jobCtx, 0, recoverTbls))
 	require.Equal(t, []int64{777}, delMgr.jobIDs)
+	require.Equal(t, [][]int64{{1, 2, 3}}, delMgr.physicalIDs)
 }
 
 func TestCreateExistingReadOnlySchemaWithMixedVersions(t *testing.T) {

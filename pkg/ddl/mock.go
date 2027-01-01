@@ -49,12 +49,12 @@ func (*mockDelRange) addDelRangeJob(_ context.Context, _ *model.Job) error {
 }
 
 // removeFromGCDeleteRange implements delRangeManager interface.
-func (*mockDelRange) removeFromGCDeleteRange(_ context.Context, _ int64) error {
+func (*mockDelRange) removeFromGCDeleteRange(_ context.Context, _ int64, _ []int64) error {
 	return nil
 }
 
 // removeFromGCDeleteRangeWithSession implements delRangeManager interface.
-func (*mockDelRange) removeFromGCDeleteRangeWithSession(_ context.Context, _ sessionctx.Context, _ int64) error {
+func (*mockDelRange) removeFromGCDeleteRangeWithSession(_ context.Context, _ sessionctx.Context, _ int64, _ []int64) error {
 	return nil
 }
 
