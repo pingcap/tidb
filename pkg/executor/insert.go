@@ -549,7 +549,7 @@ func (e *InsertExec) doDupRowUpdate(
 		handle, oldRow, newData,
 		0, generated, e.evalBuffer4Dup, errorHandler,
 		assignFlag, e.Table,
-		true, e.memTracker, e.fkChecks, e.fkCascades, dupKeyMode, e.ignoreErr)
+		true, e.memTracker, e.fkChecks, e.fkCascades, dupKeyMode, e.ignoreErr, false)
 
 	if ignored {
 		return nil
