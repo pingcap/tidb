@@ -390,6 +390,12 @@ func TestTiFlashFTSIndexTopN(t *testing.T) {
 	testkit.SetTiFlashReplica(t, dom, "test", "t1")
 
 	runFTSExplainCases(t, tk, "TestTiFlashFTSIndexTopN")
+
+	// Trimming the auxiliary title column must preserve the scan's score width.
+	tk.MustQuery(`explain select id, fts_match_word('hello', title) as score from t1
+		where fts_match_word('hello', title) order by fts_match_word('hello', title) desc limit 3`)
+	explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+	require.Equal(t, logicalop.NewFTSScoreFieldType().GetType(), explain.TargetPlan.Schema().Columns[1].RetType.GetType())
 }
 
 func TestTiFlashFTSIndexJoin(t *testing.T) {
@@ -419,6 +425,16 @@ func TestTiFlashFTSIndexJoin(t *testing.T) {
 	testkit.SetTiFlashReplica(t, dom, "test", "file_chunks")
 
 	runFTSExplainCases(t, tk, "TestTiFlashFTSIndexJoin")
+
+	// Sort chooses its comparator from the key expression's type.
+	tk.MustQuery(`explain select f.file_id, s.score from files f join
+		(select file_id, fts_match_word('hello', body) as score from file_chunks
+		 where fts_match_word('hello', body)) s on f.file_id = s.file_id order by s.score`)
+	explain := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
+	sortPlan, ok := explain.TargetPlan.(*physicalop.PhysicalSort)
+	require.True(t, ok, "expected a root Sort, got %T", explain.TargetPlan)
+	keyType := sortPlan.ByItems[0].Expr.GetType(tk.Session().GetExprCtx().GetEvalCtx())
+	require.Equal(t, logicalop.NewFTSScoreFieldType().GetType(), keyType.GetType())
 }
 
 // TestTiFlashFTSPredicateContracts checks that index coverage changes execution,
