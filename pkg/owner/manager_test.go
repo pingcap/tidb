@@ -149,6 +149,29 @@ func TestSingle(t *testing.T) {
 		require.EqualValues(t, 3, counter.Load())
 	})
 
+	t.Run("refreshed session keeps campaign ttl", func(t *testing.T) {
+		ownerMgr := owner.NewOwnerManager(context.Background(), client, "ddl", "1", "/owner/key")
+		defer ownerMgr.Close()
+		var counter atomic.Int32
+		var refreshedTTL atomic.Int64
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/owner/beforeElectionCampaign",
+			func(se *concurrency.Session) {
+				switch counter.Add(1) {
+				case 1:
+					require.NoError(t, se.Close())
+				case 2:
+					resp, err := client.TimeToLive(context.Background(), se.Lease())
+					require.NoError(t, err)
+					refreshedTTL.Store(resp.GrantedTTL)
+				}
+			},
+		)
+		require.NoError(t, ownerMgr.CampaignOwner(5))
+		isOwner := checkOwner(ownerMgr, true)
+		require.True(t, isOwner)
+		require.EqualValues(t, 5, refreshedTTL.Load())
+	})
+
 	ownerMgr := owner.NewOwnerManager(context.Background(), client, "ddl", "1", "/owner/key")
 	lis := &listener{}
 	ownerMgr.SetListener(lis)
