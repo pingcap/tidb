@@ -1819,28 +1819,22 @@ func TestFinishAndUpdateOwnerAtSameTime(t *testing.T) {
 	require.NoError(t, err)
 	tk.MustQuery("select count(*) from mysql.tidb_ttl_task").Check(testkit.Rows("1"))
 
-	continueFinish := make(chan struct{})
-	doneFinish := make(chan struct{})
-	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-before-remove-task-in-finish", func() {
-		<-continueFinish
-	})
-
-	go func() {
-		defer close(doneFinish)
-		require.NoError(t, ttlworker.WithSessionForTest(dom.AdvancedSysSessionPool(), func(se session.Session) error {
-			require.NoError(t, job.Finish(se, se.Now(), &ttlworker.TTLSummary{}))
-			return nil
-		}))
-	}()
-
-	_, err = m.TaskManager().LockScanTask(se, &cache.TTLTask{
-		ScanID:  0,
-		JobID:   job.ID(),
-		TableID: testTable.Meta().ID,
-	}, now)
-	require.NoError(t, err)
-	close(continueFinish)
-	<-doneFinish
+	// Commit and reread the owner in a separate session while the finish transaction is open.
+	var ownerID string
+	updateOwner := func() {
+		task, err := m.TaskManager().LockScanTask(se, &cache.TTLTask{
+			ScanID:  0,
+			JobID:   job.ID(),
+			TableID: testTable.Meta().ID,
+		}, now)
+		require.NoError(t, err)
+		ownerID = task.OwnerID
+	}
+	require.NoError(t, ttlworker.WithSessionForTest(dom.AdvancedSysSessionPool(), func(finishSe session.Session) error {
+		hookedSe := ttlworker.FinishSession{Session: finishSe, BeforeRemoveTask: updateOwner}
+		return job.Finish(hookedSe, finishSe.Now(), &ttlworker.TTLSummary{})
+	}))
+	require.Equal(t, m.ID(), ownerID)
 
 	tk.MustQuery("select count(*) from mysql.tidb_ttl_task").Check(testkit.Rows("0"))
 }

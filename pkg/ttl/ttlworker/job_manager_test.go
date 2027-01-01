@@ -377,6 +377,19 @@ func (j *ttlJob) Finish(se session.Session, now time.Time, summary *TTLSummary) 
 	return j.finish(se, now, summary)
 }
 
+// FinishSession runs a callback inside the finish transaction just before it deletes the tasks.
+type FinishSession struct {
+	session.Session
+	BeforeRemoveTask func()
+}
+
+func (s FinishSession) ExecuteSQL(ctx context.Context, sql string, args ...any) ([]chunk.Row, error) {
+	if sql == removeTaskForJobTemplate {
+		s.BeforeRemoveTask()
+	}
+	return s.Session.ExecuteSQL(ctx, sql, args...)
+}
+
 func (j *ttlJob) ID() string {
 	return j.id
 }
