@@ -48,6 +48,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPendingSchemaDiffVersions(t *testing.T) {
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	txn, err := store.Begin()
+	require.NoError(t, err)
+	require.NoError(t, meta.NewMutator(txn).SetSchemaDiff(&model.SchemaDiff{Version: 1}))
+	require.NoError(t, txn.Commit(context.Background()))
+
+	txn, err = store.Begin()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, txn.Rollback()) })
+	m := meta.NewMutator(txn)
+	check := func(want ...int64) {
+		t.Helper()
+		got, err := meta.PendingSchemaDiffVersions(txn)
+		require.NoError(t, err)
+		require.ElementsMatch(t, want, got)
+	}
+	check()
+	require.NoError(t, m.SetSchemaDiff(&model.SchemaDiff{Version: 2}))
+	check(2)
+	cp := txn.GetMemDBCheckpoint()
+	require.NoError(t, m.SetSchemaDiff(&model.SchemaDiff{Version: 12345}))
+	check(2, 12345)
+	txn.RollbackMemDBToCheckpoint(cp)
+	check(2)
+	require.NoError(t, txn.Delete(m.EncodeSchemaDiffKey(2)))
+	check()
+}
+
 func TestPlacementPolicy(t *testing.T) {
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)

@@ -2374,6 +2374,26 @@ func (*Mutator) schemaDiffKey(schemaVersion int64) []byte {
 	return fmt.Appendf(nil, "%s:%d", mSchemaDiffPrefix, schemaVersion)
 }
 
+// PendingSchemaDiffVersions returns the schema diffs still buffered for commit.
+// Read only the live write buffer so rolled-back writes and persisted diffs are excluded.
+func PendingSchemaDiffVersions(txn kv.Transaction) ([]int64, error) {
+	buf := structure.NewStructure(txn.GetMemBuffer(), nil, mMetaPrefix)
+	prefix := kv.Key(mSchemaDiffPrefix + ":")
+	var versions []int64
+	err := buf.Iterate(prefix, prefix.PrefixNext(), func(key, value []byte) error {
+		if len(value) == 0 {
+			return nil // Tombstone.
+		}
+		version, err := strconv.ParseInt(string(key[len(prefix):]), 10, 64)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		versions = append(versions, version)
+		return nil
+	})
+	return versions, err
+}
+
 // GetSchemaDiff gets the modification information on a given schema version.
 func (m *Mutator) GetSchemaDiff(schemaVersion int64) (*model.SchemaDiff, error) {
 	diffKey := m.schemaDiffKey(schemaVersion)

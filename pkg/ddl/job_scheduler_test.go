@@ -23,8 +23,11 @@ import (
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/ddl/mock"
+	"github.com/pingcap/tidb/pkg/ddl/schemaver"
 	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
+	"github.com/pingcap/tidb/pkg/ddl/systable"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/owner"
 	"github.com/pingcap/tidb/pkg/util"
 	utilmock "github.com/pingcap/tidb/pkg/util/mock"
@@ -39,6 +42,21 @@ func reduceIntervals(t testing.TB) {
 	t.Cleanup(func() {
 		schedulerLoopRetryInterval = loopRetryIntBak
 	})
+}
+
+func TestJobSchedulerCleanJobEtcdKeys(t *testing.T) {
+	// JobState values are contiguous. String returns "none" for unknown states.
+	for state := model.JobStateNone; state == model.JobStateNone || state.String() != "none"; state++ {
+		switch state {
+		case model.JobStateSynced, model.JobStateRollbackDone, model.JobStateCancelled:
+			require.True(t, shouldCleanJobEtcdKeys(state), state.String())
+		case model.JobStateNone, model.JobStateRunning, model.JobStateRollingback, model.JobStateDone,
+			model.JobStateCancelling, model.JobStateQueueing, model.JobStatePaused, model.JobStatePausing:
+			require.False(t, shouldCleanJobEtcdKeys(state), state.String())
+		default:
+			t.Fatalf("classify job state %d (%s) for etcd cleanup", state, state)
+		}
+	}
 }
 
 func TestMustReloadSchemas(t *testing.T) {
@@ -270,4 +288,26 @@ func TestUnSyncedJobTracker(t *testing.T) {
 	require.True(t, jt.isUnSynced(1))
 	jt.removeUnSynced(1)
 	require.False(t, jt.isUnSynced(1))
+}
+
+// CleanMDLForTest runs owner cleanup against the supplied stores.
+func CleanMDLForTest(pool util.SessionPool, cli *clientv3.Client, job *model.Job, ver int64) error {
+	s := jobScheduler{schCtx: context.Background(), sessPool: sess.NewSessionPool(pool), ddlCtx: &ddlCtx{etcdCli: cli}}
+	return s.cleanMDLInfo(job, ver)
+}
+
+// RecoverMDLForTest isolates the successor from the domain's acknowledgement loop.
+func RecoverMDLForTest(ctx context.Context, pool util.SessionPool, job *model.Job) error {
+	sp := sess.NewSessionPool(pool)
+	s := jobScheduler{schCtx: ctx, sessPool: sp, sysTblMgr: systable.NewManager(sp)}
+	version, err := s.sysTblMgr.GetMDLVer(ctx, job.ID)
+	if err != nil {
+		return err
+	}
+	syncer := schemaver.NewMemSyncer()
+	if err := syncer.Init(ctx); err != nil {
+		return err
+	}
+	defer syncer.Close()
+	return s.recoverMDLVersion(&jobContext{schemaVerSyncer: syncer}, job, version)
 }

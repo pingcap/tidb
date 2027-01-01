@@ -460,10 +460,6 @@ func shouldCheckAssumedServer(job *model.Job) bool {
 // So here we get the latest schema version to make sure all servers' schema version
 // update to the latest schema version in a cluster.
 func waitVersionSyncedWithoutMDL(ctx context.Context, jobCtx *jobContext, job *model.Job) error {
-	if !job.IsRunning() && !job.IsRollingback() && !job.IsDone() && !job.IsRollbackDone() {
-		return nil
-	}
-
 	ver, err := jobCtx.store.CurrentVersion(kv.GlobalTxnScope)
 	failpoint.Inject("mockGetCurrentVersionFailed", func(val failpoint.Value) {
 		if val.(bool) {
