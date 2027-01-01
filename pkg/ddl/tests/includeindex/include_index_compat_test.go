@@ -109,8 +109,13 @@ func TestIncludeIndexExchangePartition(t *testing.T) {
 	tk.MustExec("create table n3 (id int primary key, a int, c int default 7, index i(a))")
 	tk.MustGetErrCode("alter table pt exchange partition p0 with table n3", 1736)
 
+	// The rows of pt without c would become NULL.
+	tk.MustExec("create table n5 (id int primary key, a int, c int default 7, index i(a) include (*))")
+	tk.MustGetErrCode("alter table pt exchange partition p0 with table n5", 1731)
+
 	// Only the entries of one of the tables can miss c.
-	tk.MustExec("create table n4 (id int primary key, a int, c int default 7, index i(a) include (*))")
+	tk.MustExec("create table n4 like nt")
+	require.False(t, getTable(t, tk, "n4").Meta().Indices[0].IncludeColumns[1].AddedLater)
 	tk.MustExec("insert into n4 values (3, 1, 8)")
 	tk.MustExec("alter table pt exchange partition p0 with table n4")
 	info := getTable(t, tk, "n4").Meta()
@@ -424,18 +429,26 @@ func TestIncludeAllWithoutOtherColumns(t *testing.T) {
 	}
 }
 
-func TestExchangePartitionWithOtherOriginDefault(t *testing.T) {
+func TestExchangePartitionWithAddedColumn(t *testing.T) {
 	tk, _ := newKit(t)
 	cols := "id int primary key, a int, v vector(1), index i(a) include (*)"
-	tk.MustExec("create table pt (" + cols + ") partition by range (id) (partition p0 values less than (100))")
-	tk.MustExec("create table nt (" + cols + ")")
-	tk.MustExec("insert into nt values (1, 1, '[1]'), (2, 1, '[1]')")
-	tk.MustExec("alter table pt add column c int default 9")
-	tk.MustExec("alter table nt add column c int default 7")
-	// INCLUDE (*) does not store v. The update writes c into the row, so it must write it into the entry.
-	tk.MustExec("update nt set v = '[2]' where id = 1")
+	prepare := func(ptDefault, ntDefault int) {
+		tk.MustExec("drop table if exists pt, nt")
+		tk.MustExec("create table pt (" + cols + ") partition by range (id) (partition p0 values less than (100))")
+		tk.MustExec("create table nt (" + cols + ")")
+		tk.MustExec("insert into nt values (1, 1, '[1]'), (2, 1, '[1]')")
+		tk.MustExec(fmt.Sprintf("alter table pt add column c int default %d", ptDefault))
+		tk.MustExec(fmt.Sprintf("alter table nt add column c int default %d", ntDefault))
+		// INCLUDE (*) does not store v. The update writes c into the row, but not into the entry.
+		tk.MustExec("update nt set v = '[2]' where id = 1")
+	}
+	prepare(9, 7)
+	tk.MustGetErrCode("alter table pt exchange partition p0 with table nt", 1731)
+	requireIndexOnly(tk, t, "nt", "i", "id, a, c", "a = 1")
+	prepare(7, 7)
 	tk.MustExec("alter table pt exchange partition p0 with table nt")
 	requireIndexOnly(tk, t, "pt", "i", "id, a, c", "a = 1")
+	tk.MustQuery("select id, c from pt use index(i) where a = 1 order by id").Check(testkit.Rows("1 7", "2 7"))
 	tk.MustExec("admin check table pt")
 }
 
@@ -605,6 +618,48 @@ func TestIncludeColumnWithExpressionOfPrefixKey(t *testing.T) {
 		}
 	}
 	tk.MustQuery("select g3 from t use index(i) where c = 1 order by id").Check(testkit.Rows("ABCD", "A"))
+
+	// The column of the prefix itself, also with an ordinary index.
+	tk.MustExec("alter table t add index o(c, g1(1), g2)")
+	for _, idx := range []string{"i", "o"} {
+		tk.MustQuery("select g1 from t use index(" + idx + ") where c = 1 order by id").Check(testkit.Rows("ABCD", "A"))
+		for _, cond := range []string{"g1 = 'ABCD'", "concat(g1, '') = 'ABCD'"} {
+			tk.MustQuery("select id from t use index(" + idx + ") where c = 1 and " + cond).Check(testkit.Rows("1"))
+		}
+	}
+}
+
+func TestExchangePartitionOriginDefaultOfIncludeColumn(t *testing.T) {
+	tk, _ := newKit(t)
+	prepare := func(ptCol, ntCol, include string) {
+		tk.MustExec("drop table if exists pt, nt")
+		tk.MustExec("create table pt (id int primary key, a int) partition by range (id) (partition p0 values less than (100))")
+		tk.MustExec("create table nt (id int primary key, a int)")
+		tk.MustExec("insert into nt values (1, 1)")
+		tk.MustExec("alter table pt add column c " + ptCol)
+		tk.MustExec("alter table nt add column c " + ntCol)
+		tk.MustExec("alter table pt add index i(a) include (" + include + ")")
+		tk.MustExec("alter table nt add index i(a) include (" + include + ")")
+	}
+	const exchange = "alter table pt exchange partition p0 with table nt"
+	for _, include := range []string{"c", "*"} {
+		// The row of nt has no value of c, but its index entry has the default value of nt.
+		for _, cols := range [][2]string{{"int default 9", "int default 7"}, {"int", "int default 7"}, {"int default 9", "int"}} {
+			prepare(cols[0], cols[1], include)
+			tk.MustGetErrCode(exchange, 1731)
+		}
+		prepare("int default 7", "int default 7", include)
+		// Only the default value of new rows is different.
+		tk.MustExec("alter table nt alter column c set default 8")
+		tk.MustExec(exchange)
+		tk.MustExec("admin check table pt")
+		tk.MustQuery("select a, c from pt use index(i) where a = 1").Check(testkit.Rows("1 7"))
+		tk.MustQuery("select a, c from pt use index() where a = 1").Check(testkit.Rows("1 7"))
+	}
+	// A virtual column is never read from the default value.
+	prepare("int as (a + 1) virtual not null", "int as (a + 1) virtual not null", "c")
+	tk.MustExec(exchange)
+	tk.MustExec("admin check table pt")
 }
 
 func TestAddIncludeIndexWithNewColumn(t *testing.T) {

@@ -567,10 +567,7 @@ func isIndexUntouched(idxInfo *model.IndexInfo, touched []bool) bool {
 		}
 	}
 	for _, ic := range idxInfo.IncludeColumns {
-		// The update writes the origin default value of an added column into the row. The entry must
-		// get it at the same time: if only one of them had it, they would differ after EXCHANGE
-		// PARTITION with a table that has another origin default value.
-		if touched[ic.Offset] || ic.AddedLater {
+		if touched[ic.Offset] {
 			return false
 		}
 	}

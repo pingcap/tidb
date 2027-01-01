@@ -3712,6 +3712,15 @@ func checkExchangePartitionTableDefCompatible(source *model.TableInfo, target *m
 			}) {
 			return errors.Trace(dbterror.ErrTablesDifferentMetadata)
 		}
+		for i, sourceIdxCol := range sourceIdx.IncludeColumns {
+			sourceCol, targetCol := source.Columns[sourceIdxCol.Offset], target.Columns[compatIdx.IncludeColumns[i].Offset]
+			// A row can lack an added column while its index entry has the origin default value, or
+			// the other way round. Both must mean the same value in the other table.
+			if !sourceCol.IsVirtualGenerated() && sourceCol.GetOriginDefaultValue() != targetCol.GetOriginDefaultValue() {
+				return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(
+					fmt.Sprintf("default value of existing rows for included column: %s", sourceCol.Name))
+			}
+		}
 		if sourceIdx.ID != compatIdx.ID {
 			return dbterror.ErrPartitionExchangeDifferentOption.GenWithStackByArgs(fmt.Sprintf("index: %s", sourceIdx.Name))
 		}

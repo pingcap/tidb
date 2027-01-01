@@ -157,11 +157,11 @@ Virtual generated columns are not appended, because their value is not a constan
 | Index reorganization (the row stays, the index key changes, such as a new collation) | rebuild the index | metadata only: the entry has the same bytes as the row |
 | Full reorganization (the row is rewritten) | rebuild the index | rebuild the index |
 
-**Partitioned tables.** Local and global indexes are supported. `REORGANIZE PARTITION` and similar statements rebuild the indexes as before. `EXCHANGE PARTITION` requires that both tables include the same columns. `AddedLater` is set in both tables if it was set in one of them, because entries can now come from either table.
+**Partitioned tables.** Local and global indexes are supported. `REORGANIZE PARTITION` and similar statements rebuild the indexes as before. `EXCHANGE PARTITION` requires that both tables include the same columns, and that `ADD COLUMN` gave these columns the same default value for existing rows. Otherwise a row that lacks the column would change its value with the table, while an index entry that was built later has the old value. `CREATE TABLE ... LIKE` creates a table that meets this condition. `AddedLater` is set in both tables if it was set in one of them, because entries can now come from either table.
 
 ### DML
 
-An entry has to be rewritten if a key column or an included column changes. An update that changes neither leaves the index untouched, as before. The exception is an index with an `AddedLater` column: every update of the row rewrites the entry. The update writes the origin default value of the added column into the row, and the entry must get it at the same time. Otherwise the two would differ after `EXCHANGE PARTITION` with a table that has another origin default value. If only an included column changes, the key stays the same, and the entry is overwritten in place.
+An entry has to be rewritten if a key column or an included column changes. An update that changes neither leaves the index untouched, as before. If only an included column changes, the key stays the same, and the entry is overwritten in place.
 
 To delete an entry, TiDB only needs the key columns and the handle. `DELETE` therefore does not read more columns than before.
 
