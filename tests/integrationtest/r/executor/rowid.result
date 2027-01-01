@@ -119,4 +119,24 @@ a	((1 << (64-5-1)) - 1) & _tidb_rowid
 5	0
 6	8
 7	9
+set session transaction isolation level read committed;
+set session tidb_partition_prune_mode = 'dynamic';
+set @@tidb_opt_write_row_id = true;
+drop table if exists dst, src;
+create table dst (a int);
+create table src (a int);
+insert into src values (11);
+insert into dst (_tidb_rowid, a) select 7, a from src;
+insert into dst (_tidb_rowid, a)
+select 8, a + 1 from src
+union all
+select 9, a + 2 from src;
+select a, _tidb_rowid from dst order by _tidb_rowid;
+a	_tidb_rowid
+11	7
+12	8
+13	9
+drop table dst, src;
 set @@tidb_opt_write_row_id = default;
+set session transaction isolation level repeatable read;
+set session tidb_partition_prune_mode = 'static';

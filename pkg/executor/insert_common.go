@@ -635,8 +635,13 @@ func (e *InsertValues) doBatchInsert(ctx context.Context) error {
 // The input values from these two statements are datums instead of
 // expressions which are used in `insert into set x=y`.
 func (e *InsertValues) getRow(ctx context.Context, vals []types.Datum) ([]types.Datum, error) {
-	row := make([]types.Datum, len(e.Table.Cols()))
-	hasValue := make([]bool, len(e.Table.Cols()))
+	rowLen := len(e.Table.Cols())
+	if e.hasExtraHandle {
+		// fillRow appends the hidden handle after the regular table columns.
+		rowLen++
+	}
+	row := make([]types.Datum, rowLen)
+	hasValue := make([]bool, rowLen)
 	sc := e.Ctx().GetSessionVars().StmtCtx
 	warnCnt := int(sc.WarningCount())
 
