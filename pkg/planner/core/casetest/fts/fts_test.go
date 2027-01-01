@@ -142,6 +142,19 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		require.NotContains(t, plan, " IN test.t_multi.d", predicate)
 		require.NotContains(t, plan, "ftsIndex:top10", predicate)
 	}
+	t.Run("nullable NOT IN", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		const query = "explain format='brief' select id from t_multi where "
+		const match = "fts_match_word('apple', a)"
+		const notIn = "d not in ('tenant', 'other')"
+		plan := tk.MustQuery(query + match + " and " + notIn + " order by " + match + " desc limit 1").String()
+		require.Contains(t, plan, "not(in(test.t_multi.d")
+		require.NotContains(t, plan, "ftsIndex:top1")
+
+		// A global IS NOT NULL check would discard NULL rows that match the other branch.
+		tk.MustContainErrMsg(query+"fts_match_word('berry', b with parser ngram) or "+notIn,
+			"matching current TiFlash full-text index path")
+	})
 	tk.MustExec("create table t2(id int primary key, title text, fulltext key (title))")
 	testkit.SetTiFlashReplica(t, dom, "test", "t2")
 	tk.MustExec("create table t_common(a int, b int, title text, primary key(a,b) clustered, fulltext key (title))")
@@ -361,6 +374,20 @@ func TestTiFlashFTSOrderByWithMultipleCoveredConditions(t *testing.T) {
 	testkit.SetTiFlashReplica(t, domain.GetDomain(tk.Session()), "test", "t")
 
 	runFTSExplainCases(t, tk, "TestTiFlashFTSOrderByWithMultipleCoveredConditions")
+
+	// Every row matches the anchor. The ordinary OR must keep the NULL row
+	// that matches filter_a and reject the other NULL row.
+	tk.MustExec(`insert into t (id, anchor, filter_a, filter_b) values
+		(1, 'foo', 'other', null), (2, 'foo', 'keep', null),
+		(3, 'foo', 'other', 'allowed'), (4, 'foo', 'other', 'tenant')`)
+	const query = `select id from t where fts_match_word('foo', anchor)
+		and (filter_a = 'keep' or filter_b not in ('tenant', 'other'))`
+	plan := tk.MustQuery("explain format='brief' " + query + " order by fts_match_word('foo', anchor) desc limit 1").String()
+	require.Contains(t, plan, "foo IN test.t.anchor")
+	require.Contains(t, plan, "or(eq(test.t.filter_a")
+	require.Contains(t, plan, "not(in(test.t.filter_b")
+	require.NotContains(t, plan, "ftsIndex:top1")
+	tk.MustQuery(query + " order by id").Check(testkit.Rows("2", "3"))
 }
 
 func TestTiFlashFTSIndexTopN(t *testing.T) {
@@ -567,6 +594,46 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 				require.Contains(t, plan, "Selection")
 			}
 		}
+	})
+	t.Run("NULL in NOT IN list on a non-null column", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		// k2 is NOT NULL, so only a NULL list item can make this comparison UNKNOWN.
+		tk.MustExec("insert into t_common (k1, k2, body) values (1, 3, 'foo')")
+		const query = `select k2 from t_common force index(ft_cover)
+			where fts_match_word('foo', body) and `
+		const literal = query + "k2 not in (1, null)"
+		plan := tk.MustQuery("explain format='brief' " + literal).String()
+		require.Contains(t, plan, "not(in(test.t_common.k2")
+		require.NotContains(t, plan, " IN test.t_common.k2")
+		tk.MustQuery(literal).Check(testkit.Rows())
+
+		const parameterized = query + "k2 not in (1, ?)"
+		const explain = "explain format='brief' " + parameterized
+		require.Contains(t, tk.MustQuery(explain, 2).String(), "2 IN test.t_common.k2")
+		require.Contains(t, tk.MustQuery(explain, nil).String(), "not(in(test.t_common.k2")
+		tk.MustExec(`prepare fts_not_in from "` + parameterized + `"`)
+		tk.MustExec("set @fts_value = 2")
+		tk.MustQuery("execute fts_not_in using @fts_value").Check(testkit.Rows("3"))
+		tk.MustExec("set @fts_value = null")
+		tk.MustQuery("execute fts_not_in using @fts_value").Check(testkit.Rows())
+		tk.MustExec("deallocate prepare fts_not_in")
+	})
+	t.Run("mixed FTS OR rebinds NOT IN after a NULL parameter", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		tk.MustExec(`prepare fts_or from "explain format='brief' select k2 from t_common force index(ft_cover)
+			where fts_match_word('foo', body) or k2 not in (1, ?)"`)
+		const execute = "execute fts_or using @fts_value"
+		tk.MustExec("set @fts_value = 2")
+		require.Contains(t, tk.MustQuery(execute).String(), "2 IN test.t_common.k2")
+
+		// A mixed OR needs a single index path covering both branches.
+		tk.MustExec("set @fts_value = null")
+		tk.MustMatchErrMsg(execute, `1221.*matching current TiFlash full-text index path`)
+		tk.MustExec("set @fts_value = 3")
+		plan := tk.MustQuery(execute).String()
+		require.Contains(t, plan, "3 IN test.t_common.k2")
+		require.NotContains(t, plan, "2 IN test.t_common.k2")
+		tk.MustExec("deallocate prepare fts_or")
 	})
 }
 
