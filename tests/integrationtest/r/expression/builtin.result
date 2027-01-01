@@ -1413,7 +1413,7 @@ ifnull(b, 1/0)
 0.0000
 select COALESCE(1, b, b/0) from t;
 COALESCE(1, b, b/0)
-1
+1.0000
 select 0 and b/0 from t;
 0 and b/0
 0
@@ -1428,7 +1428,7 @@ select 0 and 1/0;
 0
 select COALESCE(1, 1/0);
 COALESCE(1, 1/0)
-1
+1.0000
 select interval(1,0,1,2,1/0);
 interval(1,0,1,2,1/0)
 2
@@ -3576,3 +3576,39 @@ select mask_date(cast('2012-01-02' as date), 'Y-13-01');
 Error 1210 (HY000): Incorrect arguments to mask_date
 select mask_date('2012-01-02', '2020-01-01');
 Error 1210 (HY000): Incorrect arguments to mask_date
+drop table if exists t;
+create table t (id int primary key, i int, u bigint unsigned, d2 decimal(10,2), d6 decimal(20,6), big decimal(65,0), sm decimal(40,30));
+insert into t values (1, 1, 2, 2.25, 1.5, 99999999999999999999999999999999999999999999999999999999999999999, 1.5), (2, null, null, null, null, null, null);
+select id, coalesce(1.25, d6), coalesce(d6, 3.14159), coalesce(d2, d6), coalesce(d6, d2), coalesce(null, 1.5, d6) from t order by id;
+id	coalesce(1.25, d6)	coalesce(d6, 3.14159)	coalesce(d2, d6)	coalesce(d6, d2)	coalesce(null, 1.5, d6)
+1	1.250000	1.500000	2.250000	1.500000	1.500000
+2	1.250000	3.141590	NULL	NULL	1.500000
+select id, coalesce(i, 0.5), coalesce(i, d2), coalesce(d2, i), coalesce(u, d6), coalesce(d2, 0), coalesce(null, i, 0.5) from t order by id;
+id	coalesce(i, 0.5)	coalesce(i, d2)	coalesce(d2, i)	coalesce(u, d6)	coalesce(d2, 0)	coalesce(null, i, 0.5)
+1	1.0	1.00	2.25	2.000000	2.25	1.0
+2	0.5	NULL	NULL	NULL	0.00	0.5
+select id, coalesce(d2, d6) + 1, concat(coalesce(d2, d6), 'x'), cast(coalesce(i, d2) as char), coalesce(d2, d6) = 2.25 from t order by id;
+id	coalesce(d2, d6) + 1	concat(coalesce(d2, d6), 'x')	cast(coalesce(i, d2) as char)	coalesce(d2, d6) = 2.25
+1	3.250000	2.250000x	1.00	1
+2	NULL	NULL	NULL	NULL
+select coalesce(d2, d6) as x, count(*) from t group by x order by x;
+x	count(*)
+NULL	1
+2.250000	1
+select id, ifnull(d2, d6), coalesce(d2, d6), ifnull(i, 0.5), coalesce(i, 0.5) from t order by id;
+id	ifnull(d2, d6)	coalesce(d2, d6)	ifnull(i, 0.5)	coalesce(i, 0.5)
+1	2.250000	2.250000	1.0	1.0
+2	NULL	NULL	0.5	0.5
+select coalesce(1, 2.50), coalesce(1.5, 2), coalesce(2.5, 0.125), coalesce(null, 7, 0.5);
+coalesce(1, 2.50)	coalesce(1.5, 2)	coalesce(2.5, 0.125)	coalesce(null, 7, 0.5)
+1.00	1.5	2.500	7.0
+select id, coalesce(big, sm), coalesce(sm, big) from t order by id;
+id	coalesce(big, sm)	coalesce(sm, big)
+1	99999999999999999999999999999999999999999999999999999999999999999	1.500000000000000000000000000000
+2	NULL	NULL
+explain format='plan_tree' select coalesce(d2, d6), coalesce(i, d2), coalesce(d2, 1.5), coalesce(i, u), coalesce(big, sm) from t;
+id	task	access object	operator info
+Projection	root		coalesce(cast(expression__builtin.t.d2, decimal(20,6) BINARY), expression__builtin.t.d6)->Column, coalesce(cast(expression__builtin.t.i, decimal(13,2) BINARY), expression__builtin.t.d2)->Column, coalesce(expression__builtin.t.d2, 1.50)->Column, coalesce(cast(expression__builtin.t.i, decimal(10,0) BINARY), cast(expression__builtin.t.u, decimal(20,0) UNSIGNED BINARY))->Column, coalesce(expression__builtin.t.big, expression__builtin.t.sm)->Column
+└─TableReader	root		data:TableFullScan
+  └─TableFullScan	cop[tikv]	table:t	keep order:false, stats:pseudo
+drop table t;

@@ -195,7 +195,11 @@ func TestCoalesce(t *testing.T) {
 		{[]any{nil, 1.1}, 1.1, false, false},
 		{[]any{1, 1.1}, float64(1), false, false},
 		{[]any{nil, types.NewDecFromFloatForTest(123.456)}, types.NewDecFromFloatForTest(123.456), false, false},
-		{[]any{1, types.NewDecFromFloatForTest(123.456)}, types.NewDecFromInt(1), false, false},
+		// The result has the largest scale of the arguments.
+		{[]any{1, types.NewDecFromFloatForTest(123.456)}, "1.000", false, false},
+		{[]any{types.NewDecFromFloatForTest(1.5), types.NewDecFromFloatForTest(123.456)}, "1.500", false, false},
+		{[]any{nil, types.NewDecFromFloatForTest(1.5), types.NewDecFromFloatForTest(123.456)}, "1.500", false, false},
+		{[]any{types.NewDecFromFloatForTest(123.456), types.NewDecFromFloatForTest(1.5)}, "123.456", false, false},
 		{[]any{nil, duration}, duration, false, false},
 		{[]any{nil, durationWithFsp}, durationWithFsp, false, false},
 		{[]any{durationWithFsp, duration}, durationWithFsp, false, false},
@@ -223,6 +227,8 @@ func TestCoalesce(t *testing.T) {
 			} else {
 				if f.GetType(ctx).EvalType() == types.ETDuration {
 					require.Equal(t, test.expected.(types.Duration).String(), d.GetValue().(types.Duration).String())
+				} else if expected, ok := test.expected.(string); ok {
+					require.Equal(t, expected, d.GetMysqlDecimal().String())
 				} else {
 					require.Equal(t, test.expected, d.GetValue())
 				}
