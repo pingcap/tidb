@@ -110,6 +110,12 @@ func TestColumn(t *testing.T) {
 		resolvedExpr, ok = ambiguousTargetCol.ResolveIndicesByVirtualExpr(ctx.GetEvalCtx(), NewSchema(exprOnlyMatchedCol, exactMatchedCol))
 		require.True(t, ok)
 		require.Equal(t, 0, resolvedExpr.(*Column).Index)
+
+		prefixCol := exprOnlyMatchedCol.Clone().(*Column)
+		prefixCol.IsPrefix = true
+		resolvedExpr, ok = ambiguousTargetCol.ResolveIndicesByVirtualExpr(ctx.GetEvalCtx(), NewSchema(prefixCol, exactMatchedCol))
+		require.True(t, ok)
+		require.Equal(t, 1, resolvedExpr.(*Column).Index)
 	})
 }
 

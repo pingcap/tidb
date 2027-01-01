@@ -811,7 +811,10 @@ type candidatePath struct {
 	path                     *util.AccessPath
 	accessCondsColMap        util.Col2Len // accessCondsColMap maps Column.UniqueID to column length for the columns in AccessConds.
 	indexCondsColMap         util.Col2Len // indexCondsColMap maps Column.UniqueID to column length for the columns in AccessConds and indexFilters.
-	matchPropResult          property.PhysicalPropMatchResult
+	// keyCondsColMap is indexCondsColMap restricted to the key columns. It is only set if the path reads
+	// included columns, because otherwise both are the same.
+	keyCondsColMap  util.Col2Len
+	matchPropResult property.PhysicalPropMatchResult
 	// matchedSortCols records the index columns satisfying SortItems for this candidate.
 	// Keep this property-specific mapping off the shared AccessPath.
 	matchedSortCols []*expression.Column
@@ -1167,17 +1170,21 @@ func compareEqOrIn(lhs, rhs *candidatePath, rangeMaxCount int64) (predCompare in
 	return 0
 }
 
-// indexFilterCols returns the columns that the entries of the index can be filtered by. An included
-// column precedes a key column that only has a prefix of it, because the first match is used.
-func indexFilterCols(path *util.AccessPath) ([]*expression.Column, []int) {
+// fillIndexCondsColMap sets indexCondsColMap and keyCondsColMap.
+func (c *candidatePath) fillIndexCondsColMap(ctx expression.EvalContext) {
+	path := c.path
+	conds := append(path.AccessConds, path.IndexFilters...)
+	c.indexCondsColMap = util.ExtractCol2Len(ctx, conds, path.FullIdxCols, path.FullIdxColLens)
 	if len(path.IncludeCols) == 0 {
-		return path.FullIdxCols, path.FullIdxColLens
+		return
 	}
+	c.keyCondsColMap = c.indexCondsColMap
+	// An included column precedes a key column that only has a prefix of it, because the first match is used.
 	lens := make([]int, len(path.IncludeCols), len(path.IncludeCols)+len(path.FullIdxColLens))
 	for i := range lens {
 		lens[i] = types.UnspecifiedLength
 	}
-	return slices.Concat(path.IncludeCols, path.FullIdxCols), append(lens, path.FullIdxColLens...)
+	c.indexCondsColMap = util.ExtractCol2Len(ctx, conds, slices.Concat(path.IncludeCols, path.FullIdxCols), append(lens, path.FullIdxColLens...))
 }
 
 func isFullIndexMatch(candidate *candidatePath) bool {
@@ -1186,16 +1193,11 @@ func isFullIndexMatch(candidate *candidatePath) bool {
 		return candidate.path.MinAccessCondsForDNFCond >= len(candidate.path.Index.Columns)
 	}
 	// Check if the index covers all access conditions for non-DNF conditions
-	keyCondCols := len(candidate.indexCondsColMap)
-	for _, col := range candidate.path.IncludeCols {
-		// Filters on included columns do not match the key.
-		if _, ok := candidate.indexCondsColMap[col.UniqueID]; ok && !slices.ContainsFunc(candidate.path.FullIdxCols, func(c *expression.Column) bool {
-			return c != nil && c.EqualColumn(col)
-		}) {
-			keyCondCols--
-		}
+	condsColMap := candidate.indexCondsColMap
+	if candidate.keyCondsColMap != nil {
+		condsColMap = candidate.keyCondsColMap
 	}
-	return candidate.path.EqOrInCondCount > 0 && keyCondCols >= len(candidate.path.Index.Columns)
+	return candidate.path.EqOrInCondCount > 0 && len(condsColMap) >= len(candidate.path.Index.Columns)
 }
 
 // matchProperty also returns the index columns satisfying SortItems, in sort-item order.
@@ -2024,8 +2026,7 @@ func getIndexCandidate(ds *logicalop.DataSource, path *util.AccessPath, prop *pr
 		candidate.partialOrderMatchResult = matchPartialOrderProperty(path, prop.PartialOrderInfo)
 	}
 	candidate.accessCondsColMap = util.ExtractCol2Len(ds.SCtx().GetExprCtx().GetEvalCtx(), path.AccessConds, path.IdxCols, path.IdxColLens)
-	filterCols, filterColLens := indexFilterCols(path)
-	candidate.indexCondsColMap = util.ExtractCol2Len(ds.SCtx().GetExprCtx().GetEvalCtx(), append(path.AccessConds, path.IndexFilters...), filterCols, filterColLens)
+	candidate.fillIndexCondsColMap(ds.SCtx().GetExprCtx().GetEvalCtx())
 	candidate.isFullRange = path.IsFullScanRange(ds.TableInfo)
 	candidate.eqOrInCount = candidate.equalPredicateCount()
 	return candidate
@@ -2265,14 +2266,16 @@ func getIndexCandidateForIndexJoin(sctx planctx.PlanContext, path *util.AccessPa
 	}
 	candidate.matchPropResult = property.PropNotMatched
 	candidate.accessCondsColMap = util.ExtractCol2Len(sctx.GetExprCtx().GetEvalCtx(), path.AccessConds, path.IdxCols, path.IdxColLens)
-	filterCols, filterColLens := indexFilterCols(path)
-	candidate.indexCondsColMap = util.ExtractCol2Len(sctx.GetExprCtx().GetEvalCtx(), append(path.AccessConds, path.IndexFilters...), filterCols, filterColLens)
+	candidate.fillIndexCondsColMap(sctx.GetExprCtx().GetEvalCtx())
 	// AccessConds could miss some predicates since the DataSource can't see join predicates.
 	// For example, `where t1.a=t2.a and t2.b=1`, `t1=a=t2.a` is not pushed down to t2's accessConds since it's a join
 	// predicate. We need to set columns used as join keys to accessCondsColMap/indexCondsColMap manually.
 	for i := range indexJoinCols {
 		candidate.accessCondsColMap[path.IdxCols[i].UniqueID] = path.IdxColLens[i]
 		candidate.indexCondsColMap[path.IdxCols[i].UniqueID] = path.IdxColLens[i]
+		if candidate.keyCondsColMap != nil {
+			candidate.keyCondsColMap[path.IdxCols[i].UniqueID] = path.IdxColLens[i]
+		}
 	}
 	candidate.isFullRange = ranger.HasFullRange(path.Ranges, false)
 	candidate.eqOrInCount = candidate.equalPredicateCount()

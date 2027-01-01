@@ -17,6 +17,7 @@ package executor
 import (
 	"context"
 	"math"
+	"slices"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
@@ -193,6 +194,8 @@ type RecoverIndexExec struct {
 
 	containsGenedColOrPartialIndex bool
 	cols                           []*expression.Column
+	// virtualDeps has the offsets of the virtual columns that the virtual columns of the index refer to.
+	virtualDeps []int
 
 	// below buf is used to reduce allocations.
 	recoverRows []recoverRows
@@ -426,6 +429,42 @@ func (e *RecoverIndexExec) fetchRecoverRows(ctx context.Context, srcResult dists
 	return e.recoverRows, nil
 }
 
+// virtualDependencies returns the sorted offsets of the virtual columns that the virtual columns of the
+// index refer to. A generated column only refers to generated columns before it, so this is also the
+// order in which they can be evaluated.
+func virtualDependencies(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) []int {
+	var deps []int
+	var visit func(col *model.ColumnInfo)
+	visit = func(col *model.ColumnInfo) {
+		if !col.IsVirtualGenerated() {
+			return
+		}
+		for name := range col.Dependences {
+			dep := model.FindColumnInfo(tblInfo.Columns, name)
+			if dep != nil && dep.IsVirtualGenerated() && !slices.Contains(deps, dep.Offset) {
+				deps = append(deps, dep.Offset)
+				visit(dep)
+			}
+		}
+	}
+	for _, col := range idxInfo.EntryColumns() {
+		visit(tblInfo.Columns[col.Offset])
+	}
+	slices.Sort(deps)
+	return deps
+}
+
+// evalVirtualColumn returns the value of a virtual column as INSERT would write it to the index. The type
+// of the expression can differ from the type of the column.
+func (e *RecoverIndexExec) evalVirtualColumn(offset int, row chunk.Row) (types.Datum, error) {
+	val, err := e.cols[offset].EvalVirtualColumn(e.Ctx().GetExprCtx().GetEvalCtx(), row)
+	col := e.table.Meta().Columns[offset]
+	if err != nil || col.FieldType.IsArray() {
+		return val, err
+	}
+	return table.CastValue(e.Ctx(), val, col, false, true)
+}
+
 func (e *RecoverIndexExec) buildIndexedValues(row chunk.Row, idxVals []types.Datum, fieldTypes []*types.FieldType, idxValLen int) ([]types.Datum, error) {
 	if !e.containsGenedColOrPartialIndex {
 		return extractIdxVals(row, idxVals, fieldTypes, idxValLen), nil
@@ -437,6 +476,21 @@ func (e *RecoverIndexExec) buildIndexedValues(row chunk.Row, idxVals []types.Dat
 			return nil, err
 		}
 		e.cols = columns
+		e.virtualDeps = virtualDependencies(e.table.Meta(), e.index.Meta())
+	}
+
+	if len(e.virtualDeps) > 0 {
+		// The scan returns NULL for virtual columns.
+		mutRow := chunk.MutRowFromTypes(fieldTypes)
+		mutRow.SetRow(row)
+		for _, offset := range e.virtualDeps {
+			val, err := e.evalVirtualColumn(offset, mutRow.ToRow())
+			if err != nil {
+				return nil, err
+			}
+			mutRow.SetDatum(offset, val)
+		}
+		row = mutRow.ToRow()
 	}
 
 	if cap(idxVals) < idxValLen {
@@ -445,10 +499,9 @@ func (e *RecoverIndexExec) buildIndexedValues(row chunk.Row, idxVals []types.Dat
 		idxVals = idxVals[:idxValLen]
 	}
 
-	sctx := e.Ctx()
 	for i, col := range e.index.Meta().EntryColumns() {
 		if e.table.Meta().Columns[col.Offset].IsVirtualGenerated() {
-			val, err := e.cols[col.Offset].EvalVirtualColumn(sctx.GetExprCtx().GetEvalCtx(), row)
+			val, err := e.evalVirtualColumn(col.Offset, row)
 			if err != nil {
 				return nil, err
 			}

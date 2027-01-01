@@ -44,6 +44,7 @@ func TestFindBestTaskSuite(t *testing.T) {
 	t.Run("SkipScanHintDoesNotEnforceOrder", testSkipScanHintDoesNotEnforceOrder)
 	t.Run("RangeCountComparison", testRangeCountComparison)
 	t.Run("RangeCountSkyline", testRangeCountSkyline)
+	t.Run("FullMatchIgnoresIncludedColumns", testFullMatchIgnoresIncludedColumns)
 	t.Run("MissingStatsIndexVsFullScan", testMissingStatsIndexVsFullScan)
 	t.Run("MergeJoinLazyFD", testMergeJoinLazyFD)
 	t.Run("PhysPlanPartInfoColumnNames", testPhysPlanPartInfoColumnNames)
@@ -185,6 +186,39 @@ func testRangeCountComparison(t *testing.T) {
 			require.Zero(t, compareEqOrIn(lhs, rhs, tc.threshold))
 			require.Zero(t, compareEqOrIn(rhs, lhs, tc.threshold))
 		})
+	}
+}
+
+func testFullMatchIgnoresIncludedColumns(t *testing.T) {
+	ctx := coretestsdk.MockContext()
+	defer domain.GetDomain(ctx).StatsHandle().Close()
+	tp := types.NewFieldType(mysql.TypeLonglong)
+	base := &expression.Column{UniqueID: 1, RetType: tp}
+	virtualExpr := expression.NewFunctionInternal(ctx, ast.UnaryMinus, tp, base)
+	a := &expression.Column{UniqueID: 2, RetType: tp}
+	b := &expression.Column{UniqueID: 3, RetType: tp}
+	g1 := &expression.Column{UniqueID: 4, RetType: tp, VirtualExpr: virtualExpr}
+	g2 := &expression.Column{UniqueID: 5, RetType: tp, VirtualExpr: virtualExpr.Clone()}
+	eq := func(col *expression.Column) expression.Expression {
+		return expression.NewFunctionInternal(ctx, ast.EQ, tp, col, expression.NewOne())
+	}
+	// The index is (a, b) INCLUDE (g1), and g2 has the same expression as g1.
+	for _, tc := range []struct {
+		filter    *expression.Column
+		fullMatch bool
+	}{{g1, false}, {g2, false}, {b, true}} {
+		candidate := &candidatePath{path: &util.AccessPath{
+			Index:           &model.IndexInfo{Columns: make([]*model.IndexColumn, 2)},
+			FullIdxCols:     []*expression.Column{a, b},
+			FullIdxColLens:  []int{types.UnspecifiedLength, types.UnspecifiedLength},
+			IncludeCols:     []*expression.Column{g1},
+			AccessConds:     []expression.Expression{eq(a)},
+			IndexFilters:    []expression.Expression{eq(tc.filter)},
+			EqOrInCondCount: 1,
+		}}
+		candidate.fillIndexCondsColMap(ctx.GetExprCtx().GetEvalCtx())
+		require.Len(t, candidate.indexCondsColMap, 2)
+		require.Equal(t, tc.fullMatch, isFullIndexMatch(candidate))
 	}
 }
 

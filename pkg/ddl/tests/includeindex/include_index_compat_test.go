@@ -501,9 +501,9 @@ func TestCreateTableLikeWhileChangingColumns(t *testing.T) {
 
 func TestRecoverIndexWithStoredGeneratedColumn(t *testing.T) {
 	tk, store := newKit(t)
-	for _, idx := range []string{"index i(a) include (s)", "index i(a) include (*)", "index i(a) include (v, s)", "index i(v) include (s)"} {
+	for _, idx := range []string{"index i(a) include (s)", "index i(a) include (*)", "index i(a) include (v, s)", "index i(v) include (s)", "index i(a) include (w)", "index i(w) include (x)", "index i(w)", "index i(x)"} {
 		tk.MustExec("drop table if exists t")
-		tk.MustExec("create table t (id int primary key, a int, s int as (a + 1) stored, v int as (a + 2) virtual, " + idx + ")")
+		tk.MustExec("create table t (id int primary key, a int, s int as (a + 1) stored, v int as (a + 2) virtual, w decimal(10, 2) as (v / 3) virtual, x varchar(10) as (concat(w, 'x')) virtual, " + idx + ")")
 		tk.MustExec("insert into t (id, a) values (1, 10), (2, null)")
 		info := getTable(t, tk, "t").Meta()
 		prefix := tablecodec.EncodeTableIndexPrefix(info.ID, info.Indices[0].ID)
@@ -591,6 +591,20 @@ func TestIncludeColumnWithEqualExpression(t *testing.T) {
 	tk.MustQuery("select * from t use index(i) where c = 1 and g2 = 3").Check(testkit.Rows("2 2 1 3 3"))
 	tk.MustQuery("select id, g2 from t use index(i) where c = 1 and g2 = 3").Check(testkit.Rows("2 3"))
 	tk.MustQuery("select * from t use index(i) where c = 1 and g1 = 3 and g2 = 3").Check(testkit.Rows("2 2 1 3 3"))
+}
+
+func TestIncludeColumnWithExpressionOfPrefixKey(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec("create table t (id int primary key, a varchar(10), c int, g1 varchar(10) as (upper(a)) virtual, g2 varchar(10) as (upper(a)) virtual, g3 varchar(10) as (upper(a)) virtual, index i(c, g1(1)) include (g2))")
+	tk.MustExec("insert into t (id, a, c) values (1, 'abcd', 1), (2, 'a', 1)")
+	for _, cols := range []string{"id", "id, a"} {
+		for _, cond := range []string{"concat(g3, '') = 'ABCD'", "g3 = 'ABCD'", "g2 = 'ABCD'"} {
+			rows := tk.MustQuery("select " + cols + " from t use index(i) where c = 1 and " + cond).Rows()
+			require.Len(t, rows, 1, cond)
+			require.Equal(t, "1", rows[0][0], cond)
+		}
+	}
+	tk.MustQuery("select g3 from t use index(i) where c = 1 order by id").Check(testkit.Rows("ABCD", "A"))
 }
 
 func TestAddIncludeIndexWithNewColumn(t *testing.T) {

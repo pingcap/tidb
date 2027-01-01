@@ -745,7 +745,8 @@ func (col *Column) resolveIndicesByVirtualExpr(ctx EvalContext, schema *Schema) 
 		// Different expression indexes may create hidden generated columns with the same
 		// virtual expression. Prefer the exact column ID when it exists; only fall back
 		// to expression equality when the selected schema has no exact column match.
-		if fallbackIdx == -1 && c.EqualByExprAndID(ctx, col) {
+		// A prefix column of an index only has a part of the value, so prefer a complete one.
+		if (fallbackIdx == -1 || (schema.Columns[fallbackIdx].IsPrefix && !c.IsPrefix)) && c.EqualByExprAndID(ctx, col) {
 			fallbackIdx = i
 		}
 	}
