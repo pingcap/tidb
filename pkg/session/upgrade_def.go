@@ -563,6 +563,9 @@ const (
 
 	// version325 creates mysql.tidb_mvservice_schedule_sync_state.
 	version325 = 325
+
+	// Widen resource group name columns to varchar(64) for MySQL compatibility.
+	version326 = 326
 )
 
 // versionedUpgradeFunction is a struct that holds the upgrade function related
@@ -576,7 +579,7 @@ type versionedUpgradeFunction struct {
 
 // currentBootstrapVersion is defined as a variable, so we can modify its value for testing.
 // please make sure this is the largest version
-var currentBootstrapVersion int64 = version325
+var currentBootstrapVersion int64 = version326
 
 var (
 	// this list must be ordered by version in ascending order, and the function
@@ -776,6 +779,7 @@ var (
 		{version: version323, fn: upgradeToVer323},
 		{version: version324, fn: upgradeToVer324},
 		{version: version325, fn: upgradeToVer325},
+		{version: version326, fn: upgradeToVer326},
 	}
 )
 
@@ -2447,4 +2451,15 @@ func upgradeToVer324(s sessionapi.Session, _ int64) {
 
 func upgradeToVer325(s sessionapi.Session, _ int64) {
 	doReentrantDDL(s, metadef.CreateTiDBMVServiceScheduleSyncStateTable)
+}
+
+// upgradeToVer326 widens resource group name related columns from varchar(32) to
+// varchar(64) for MySQL compatibility.
+func upgradeToVer326(s sessionapi.Session, _ int64) {
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_queries MODIFY COLUMN `resource_group_name` VARCHAR(64) NOT NULL")
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch MODIFY COLUMN `resource_group_name` VARCHAR(64) NOT NULL")
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch MODIFY COLUMN `switch_group_name` VARCHAR(64) DEFAULT ''")
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch_done MODIFY COLUMN `resource_group_name` VARCHAR(64) NOT NULL")
+	doReentrantDDL(s, "ALTER TABLE mysql.tidb_runaway_watch_done MODIFY COLUMN `switch_group_name` VARCHAR(64) DEFAULT ''")
+	doReentrantDDL(s, "ALTER TABLE mysql.request_unit_by_group MODIFY COLUMN `resource_group` VARCHAR(64) NOT NULL")
 }
