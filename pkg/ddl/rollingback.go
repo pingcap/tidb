@@ -125,7 +125,7 @@ func convertNotReorgAddIdxJob2RollbackJob(jobCtx *jobContext, job *model.Job, oc
 
 	var indexesInfo []*model.IndexInfo
 	for _, a := range args.IndexArgs {
-		indexInfo := tblInfo.FindIndexByName(a.IndexName.L)
+		indexInfo := tblInfo.FindIndexByName(stagedIndexName(job, a.IndexName).L)
 		if indexInfo != nil {
 			indexesInfo = append(indexesInfo, indexInfo)
 		}

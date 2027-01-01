@@ -2770,7 +2770,7 @@ func (e *executor) addColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 			return errors.Trace(err)
 		}
 	}
-	col, err := checkAndCreateNewColumn(ctx, ti, schema, spec, t, specNewColumn)
+	col, err := checkAndCreateNewColumn(ctx, ti, schema, spec, bctx.columnTable(t), specNewColumn)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -3839,7 +3839,7 @@ func (e *executor) dropColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Context,
 	}
 	failpoint.InjectCall("afterGetSchemaAndTableByIdent", ctx)
 
-	isDropable, err := checkIsDroppableColumn(ctx, e.infoCache.GetLatest(), schema, t, spec)
+	isDropable, err := checkIsDroppableColumn(ctx, e.infoCache.GetLatest(), schema, bctx.columnTable(t), spec)
 	if err != nil {
 		return err
 	}
@@ -3990,7 +3990,7 @@ func checkModifyCharsetAndCollation(toCharset, toCollate, origCharset, origColla
 }
 
 func (e *executor) getModifiableColumnJob(
-	ctx context.Context, sctx sessionctx.Context,
+	ctx context.Context, bctx *multiSchemaBuildCtx, sctx sessionctx.Context,
 	ident ast.Ident, originalColName ast.CIStr, spec *ast.AlterTableSpec,
 ) (*JobWrapper, error) {
 	is := e.infoCache.GetLatest()
@@ -4003,7 +4003,7 @@ func (e *executor) getModifiableColumnJob(
 		return nil, errors.Trace(infoschema.ErrTableNotExists.GenWithStackByArgs(ident.Schema, ident.Name))
 	}
 
-	return GetModifiableColumnJob(ctx, sctx, is, ident, originalColName, schema, t, spec)
+	return GetModifiableColumnJob(ctx, sctx, is, ident, originalColName, schema, bctx.columnTable(t), spec)
 }
 
 func (e *executor) changeColumn(ctx context.Context, bctx *multiSchemaBuildCtx, sctx sessionctx.Context, ident ast.Ident, spec *ast.AlterTableSpec) error {
@@ -4021,7 +4021,7 @@ func (e *executor) changeColumn(ctx context.Context, bctx *multiSchemaBuildCtx, 
 		return dbterror.ErrWrongTableName.GenWithStackByArgs(spec.OldColumnName.Table.O)
 	}
 
-	jobW, err := e.getModifiableColumnJob(ctx, sctx, ident, spec.OldColumnName.Name, spec)
+	jobW, err := e.getModifiableColumnJob(ctx, bctx, sctx, ident, spec.OldColumnName.Name, spec)
 	if err != nil {
 		if infoschema.ErrColumnNotExists.Equal(err) && spec.IfExists {
 			sctx.GetSessionVars().StmtCtx.AppendNote(infoschema.ErrColumnNotExists.FastGenByArgs(spec.OldColumnName.Name, ident.Name))
@@ -4180,7 +4180,7 @@ func (e *executor) modifyColumn(ctx context.Context, bctx *multiSchemaBuildCtx, 
 	}
 
 	originalColName := specNewColumn.Name.Name
-	jobW, err := e.getModifiableColumnJob(ctx, sctx, ident, originalColName, spec)
+	jobW, err := e.getModifiableColumnJob(ctx, bctx, sctx, ident, originalColName, spec)
 	if err != nil {
 		if infoschema.ErrColumnNotExists.Equal(err) && spec.IfExists {
 			sctx.GetSessionVars().StmtCtx.AppendNote(infoschema.ErrColumnNotExists.FastGenByArgs(originalColName, ident.Name))
@@ -4350,9 +4350,10 @@ func (e *executor) alterTableCharsetAndCollate(bctx *multiSchemaBuildCtx, ctx se
 		return errors.Trace(infoschema.ErrTableNotExists.GenWithStackByArgs(ident.Schema, ident.Name))
 	}
 
+	tblInfo := bctx.validationTable(tb.Meta())
 	if toCharset == "" {
 		// charset does not change.
-		toCharset = tb.Meta().Charset
+		toCharset = tblInfo.Charset
 	}
 
 	if toCollate == "" {
@@ -4362,17 +4363,21 @@ func (e *executor) alterTableCharsetAndCollate(bctx *multiSchemaBuildCtx, ctx se
 			return errors.Trace(err)
 		}
 	}
-	doNothing, err := checkAlterTableCharset(tb.Meta(), schema, toCharset, toCollate, needsOverwriteCols)
+	if bctx != nil && needsOverwriteCols {
+		if err := bctx.planner.checkIndexCharsetConversion(toCharset, toCollate); err != nil {
+			return err
+		}
+	}
+	doNothing, err := checkAlterTableCharset(tblInfo, schema, toCharset, toCollate, needsOverwriteCols)
 	if err != nil {
 		return err
 	}
 	if doNothing {
 		return nil
 	}
-	// Combined ALTER reaches its actual column states in the owner's batch.
-	if needsOverwriteCols && bctx == nil {
-		for _, col := range tb.Meta().Columns {
-			if !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
+	if needsOverwriteCols {
+		for _, col := range tblInfo.Columns {
+			if col.ID <= 0 || !isColumnAffectedByCharsetConversion(col, toCharset, toCollate) {
 				continue
 			}
 			_, masked, err := is.MaskingPolicyByTableColumn(e.ctx, tb.Meta().ID, col.ID)
@@ -5762,7 +5767,7 @@ func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 	}
 
 	indexName = ast.NewCIStr(mysql.PrimaryKeyName)
-	if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil ||
+	if indexInfo := t.Meta().FindIndexByName(indexName.L); (indexInfo != nil && !bctx.isReplacingIndex(indexInfo)) ||
 		// If the table's PKIsHandle is true, it also means that this table has a primary key.
 		t.Meta().PKIsHandle {
 		return infoschema.ErrMultiplePriKey
@@ -5856,7 +5861,7 @@ func (e *executor) createPrimaryKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 	return errors.Trace(err)
 }
 
-func checkIndexNameAndColumns(ctx *metabuild.Context, t table.Table, indexName ast.CIStr,
+func checkIndexNameAndColumns(bctx *multiSchemaBuildCtx, ctx *metabuild.Context, t table.Table, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, columnarIndexType model.ColumnarIndexType, ifNotExists bool) (ast.CIStr, []*model.ColumnInfo, error) {
 	// Deal with anonymous index.
 	if len(indexName.L) == 0 {
@@ -5868,7 +5873,7 @@ func checkIndexNameAndColumns(ctx *metabuild.Context, t table.Table, indexName a
 	}
 
 	var err error
-	if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil {
+	if indexInfo := t.Meta().FindIndexByName(indexName.L); indexInfo != nil && !bctx.isReplacingIndex(indexInfo) {
 		if indexInfo.State != model.StatePublic {
 			// NOTE: explicit error message. See issue #18363.
 			err = dbterror.ErrDupKeyName.GenWithStack("index already exist %s; "+
@@ -5953,7 +5958,7 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	}
 
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
-	indexName, _, err = checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, columnarIndexType, ifNotExists)
+	indexName, _, err = checkIndexNameAndColumns(nil, metaBuildCtx, t, indexName, indexPartSpecifications, columnarIndexType, ifNotExists)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -6111,7 +6116,7 @@ func (e *executor) createIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context
 	}
 
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
-	indexName, hiddenCols, err := checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, model.ColumnarIndexTypeNA, ifNotExists)
+	indexName, hiddenCols, err := checkIndexNameAndColumns(bctx, metaBuildCtx, t, indexName, indexPartSpecifications, model.ColumnarIndexTypeNA, ifNotExists)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -6411,7 +6416,8 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 	if fkName.L == "" {
 		fkName = ast.NewCIStr(fmt.Sprintf("fk_%d", t.Meta().MaxForeignKeyID+1))
 	}
-	err = checkFKDupName(t.Meta(), fkName)
+	tblInfo := bctx.validationTable(t.Meta())
+	err = checkFKDupName(tblInfo, fkName)
 	if err != nil {
 		return err
 	}
@@ -6420,12 +6426,12 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		return errors.Trace(err)
 	}
 	fkCheck := ctx.GetSessionVars().ForeignKeyChecks
-	err = checkAddForeignKeyValid(is, schema.Name.L, t.Meta(), fkInfo, fkCheck)
+	err = checkAddForeignKeyValid(is, schema.Name.L, tblInfo, fkInfo, fkCheck)
 	if err != nil {
 		return err
 	}
 	var localPlanner *multiSchemaPlanner
-	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
+	if model.FindIndexByColumnsForForeignKey(tblInfo, tblInfo.Indices, fkInfo.Cols...) == nil {
 		// A standalone foreign key and its supporting index must commit together.
 		if bctx == nil {
 			localPlanner = newMultiSchemaPlanner(t.Meta())
@@ -6575,7 +6581,7 @@ func (e *executor) dropIndex(bctx *multiSchemaBuildCtx, ctx sessionctx.Context, 
 		return err
 	}
 
-	if !ctx.GetSessionVars().InRestrictedSQL && ctx.GetSessionVars().PrimaryKeyRequired && isPK {
+	if !ctx.GetSessionVars().InRestrictedSQL && ctx.GetSessionVars().PrimaryKeyRequired && isPK && !bctx.isReplacingIndex(indexInfo) {
 		return infoschema.ErrTableWithoutPrimaryKey
 	}
 

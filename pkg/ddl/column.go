@@ -277,8 +277,12 @@ func checkDropColumn(jobCtx *jobContext, job *model.Job) (*model.TableInfo, *mod
 		job.State = model.JobStateCancelled
 		return nil, nil, nil, false, errors.Trace(err)
 	}
-	if err = checkDropColumnWithForeignKeyConstraintInOwner(jobCtx.infoCache, job, tblInfo, colName.L); err != nil {
-		return nil, nil, nil, false, errors.Trace(err)
+	// Earlier DROP FOREIGN KEY clauses take effect in the commit batch.
+	// As with DROP INDEX, check constraints when the drop starts, not during precheck or cancellation.
+	if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
+		if err = checkDropColumnWithForeignKeyConstraintInOwner(jobCtx.infoCache, job, tblInfo, colName.L); err != nil {
+			return nil, nil, nil, false, errors.Trace(err)
+		}
 	}
 	if err = checkDropColumnWithTTLConfig(tblInfo, colName.L); err != nil {
 		return nil, nil, nil, false, errors.Trace(err)

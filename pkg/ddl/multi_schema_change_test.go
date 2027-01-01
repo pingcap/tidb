@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/serverstate"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -991,9 +992,9 @@ func TestMultiSchemaChangeRenameIndexes(t *testing.T) {
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t (a int default 1, b int default 2, c int default 3, index t(a))")
 	tk.MustExec("insert into t values ();")
-	tk.MustExec("alter table t drop column a, rename index t to x")
+	tk.MustGetErrCode("alter table t drop column a, rename index t to x", errno.ErrKeyDoesNotExist)
 	tk.MustGetErrCode("select * from t use index (x);", errno.ErrKeyDoesNotExist)
-	tk.MustQuery("select * from t;").Check(testkit.Rows("2 3"))
+	tk.MustQuery("select * from t use index (t)").Check(testkit.Rows("1 2 3"))
 
 	// Test cancel job with renameIndex
 	tk.MustExec("drop table if exists t")
@@ -1601,13 +1602,81 @@ func forEachMultiSchemaReorgMode(tk *testkit.TestKit, run func()) {
 }
 
 func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	t.Run("drop partition column", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table pt(a int, b int) partition by hash(a) partitions 2")
+		defer tk.MustExec("drop table pt")
+		tk.MustExec("alter table pt drop column b, add column c int")
+		tk.MustExec("admin check table pt")
+		tk.MustGetErrCode("alter table pt drop column a, add column d int", errno.ErrDependentByPartitionFunctional)
+	})
+	t.Run("modify base of generated column", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(a int, g int as (a+1))")
+		defer tk.MustExec("drop table t")
+		const sql = "alter table t modify column a bigint, add column c int"
+		var ran atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Query == sql {
+				ran.Store(true)
+			}
+		})
+		tk.MustGetErrCode(sql, errno.ErrUnsupportedOnGeneratedColumn)
+		require.False(t, ran.Load(), "generated column dependencies must be checked before job execution")
+	})
+	for _, clauses := range []string{"drop foreign key fk_b, drop column b", "drop column b, drop foreign key fk_b"} {
+		t.Run(clauses, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table p(id int primary key)")
+			defer tk.MustExec("drop table p")
+			tk.MustExec("create table t(a int, b int, constraint fk_b foreign key(b) references p(id))")
+			defer tk.MustExec("drop table t")
+			tk.MustExec("alter table t " + clauses)
+			tk.MustExec("admin check table t")
+		})
+	}
+	const convert = "convert to character set utf8mb4 collate utf8mb4_bin"
+	const add = "add column c varchar(10) charset latin1"
+	for _, clauses := range []string{
+		add + ", " + convert,
+		convert + ", " + add,
+		"add column c varchar(10), convert to character set utf8mb4 collate utf8mb4_general_ci, " + convert,
+	} {
+		t.Run("MSC "+clauses, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			defer tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(a int) charset utf8mb4 collate utf8mb4_bin")
+			tk.MustExec("alter table t " + clauses)
+			tk.MustQuery("select table_collation from information_schema.tables where table_schema='test' and table_name='t'").
+				Check(testkit.Rows("utf8mb4_bin"))
+			tk.MustQuery("select character_set_name, collation_name from information_schema.columns where table_schema='test' and table_name='t' and column_name='c'").
+				Check(testkit.Rows("utf8mb4 utf8mb4_bin"))
+		})
+	}
+	for _, clauses := range []string{add + ", add index ic(c), " + convert, convert + ", " + add + " not null, add primary key(c) nonclustered"} {
+		t.Run("MSC reject "+clauses, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			defer tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t(a int) charset utf8mb4 collate utf8mb4_bin")
+			tk.MustGetErrCode("alter table t "+clauses, errno.ErrUnsupportedDDLOperation)
+			tk.MustQuery("show columns from t like 'c'").Check(testkit.Rows())
+		})
+	}
+
 	for _, tc := range []struct{ suffix, column string }{
 		{"", "a"},
 		{", rename column a to b", "b"},
 	} {
 		t.Run("charset option order "+tc.column, func(t *testing.T) {
-			tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")
+			defer tk.MustExec("drop table if exists t")
 			tk.MustExec("create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin")
 			tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_general_ci, " +
 				"default character set utf8mb4 collate utf8mb4_unicode_ci" + tc.suffix)
@@ -1619,16 +1688,18 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 	}
 
 	t.Run("rename after convert", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
+		defer tk.MustExec("drop table if exists t")
 		tk.MustExec("create table t(a varchar(10) character set latin1)")
 		tk.MustExec("alter table t convert to character set utf8mb4, rename column a to b")
 		tk.MustQuery("select character_set_name from information_schema.columns where table_schema='test' and table_name='t' and column_name='b'").Check(testkit.Rows("utf8mb4"))
 	})
 
 	t.Run("convert after rename", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
+		defer tk.MustExec("drop table if exists t")
 		const create = "create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin"
 		const convert = ", convert to character set utf8mb4 collate utf8mb4_general_ci"
 		// An index built with the old collation prevents incompatible conversion.
@@ -1655,7 +1726,6 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 		}
 	})
 
-	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	for _, suffix := range []string{"", ", add index id(d)"} {
@@ -1713,6 +1783,34 @@ func TestMultiSchemaChangeColumnDependencies(t *testing.T) {
 }
 
 func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
+	t.Run("concurrent invisible index rolls back staged index", func(t *testing.T) {
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("create database test_db_state")
+		const sql = "alter table t drop primary key, add index ia(a)"
+		var published atomic.Bool
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterBatchedMultiSchemaParentJobUpdate", func(job, proxy *model.Job) {
+			if job.Query == sql && proxy.Type == model.ActionAddIndex && proxy.Error == nil {
+				published.Store(true)
+			}
+		})
+		testControlParallelExecSQL(t, tk, store, dom,
+			"alter table t add primary key(d) nonclustered, add unique index ud(d)",
+			"alter table t alter index ud invisible",
+			sql,
+			func(err1, err2 error) {
+				require.NoError(t, err1)
+				require.ErrorContains(t, err2, "3522")
+				require.True(t, published.Load())
+				rows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test_db_state' and table_name='t'").Rows()
+				id, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
+				require.NoError(t, err)
+				meta := testGetTable(t, dom, id).Meta()
+				require.Nil(t, meta.FindIndexByName("ia"))
+				require.Equal(t, model.StatePublic, meta.FindIndexByName("primary").State)
+				tk.MustExec("admin check table t")
+			})
+	})
 	t.Run("rename after concurrent add primary key", func(t *testing.T) {
 		store, dom := testkit.CreateMockStoreAndDomain(t)
 		tk := testkit.NewTestKit(t, store)
@@ -1761,9 +1859,261 @@ func TestMultiSchemaChangePrimaryKeyDependency(t *testing.T) {
 }
 
 func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
-	t.Run("nullable unique index can become invisible", func(t *testing.T) {
-		tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	for _, tc := range []struct {
+		name, key, clauses string
+		drop               model.ActionType
+	}{
+		{"k", "index k(a)", "drop index k, add index k(b)", model.ActionDropIndex},
+		{"primary", "primary key(a) nonclustered", "drop primary key, add primary key(b) nonclustered", model.ActionDropPrimaryKey},
+	} {
+		t.Run("same-name replacement cleanup by old owner "+tc.name, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t(a int not null, b int not null, " + tc.key + ")")
+			defer tk.MustExec("drop table t")
+			tk.MustExec("insert into t values (1,2)")
+
+			var snapshot atomic.Pointer[model.Job]
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type != model.ActionMultiSchemaChange || job.MultiSchemaInfo.Revertible {
+					return
+				}
+				ms := job.MultiSchemaInfo
+				drop := ms.SubJobs[0]
+				if drop.Type == tc.drop && !drop.IsFinished() && drop.SchemaState == model.StateWriteOnly {
+					data, err := job.Encode(true)
+					var persisted model.Job
+					if assert.NoError(t, err) && assert.NoError(t, persisted.Decode(data)) {
+						snapshot.CompareAndSwap(nil, &persisted)
+					}
+				}
+				// An older owner cannot see this field when resuming cleanup.
+				ms.ReplacedIndexes = nil
+			})
+			tk.MustExec("alter table t " + tc.clauses)
+			job := snapshot.Load()
+			require.NotNil(t, job, "expected to observe the first cleanup step")
+			ms := job.MultiSchemaInfo
+			require.Equal(t, model.StatePublic, ms.SubJobs[1].SchemaState)
+			oldID := ms.ReplacedIndexes[tc.name]
+			require.NotZero(t, oldID)
+			proxy := ms.SubJobs[0].ToProxyJob(job, 0)
+			args, err := model.GetDropIndexArgs(&proxy)
+			require.NoError(t, err)
+			require.Len(t, args.IndexArgs, 1)
+			require.Equal(t, "_msc_"+strconv.FormatInt(job.ID, 10)+"_"+strconv.FormatInt(oldID, 10), args.IndexArgs[0].IndexName.L)
+
+			tbl, ok := dom.InfoSchema().TableByID(t.Context(), job.TableID)
+			require.True(t, ok)
+			require.Len(t, tbl.Meta().Indices, 1)
+			idx := tbl.Meta().Indices[0]
+			require.NotEqual(t, oldID, idx.ID)
+			require.Equal(t, tc.name, idx.Name.L)
+			require.Equal(t, tc.drop == model.ActionDropPrimaryKey, idx.Primary)
+			require.Equal(t, model.StatePublic, idx.State)
+			require.Len(t, idx.Columns, 1)
+			require.Equal(t, "b", idx.Columns[0].Name.L)
+			tk.MustExec("admin check table t")
+		})
+	}
+	t.Run("same-name index replacement during upgrade", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
 		tk.MustExec("use test")
+		tk.MustExec("create table t(a int, b int, index ix(a))")
+		defer tk.MustExec("drop table t")
+
+		syncer := dom.DDL().StateSyncer()
+		restore := func() {
+			require.NoError(t, syncer.UpdateGlobalState(t.Context(), serverstate.NewStateInfo(serverstate.StateNormalRunning)))
+		}
+		require.NoError(t, syncer.UpdateGlobalState(t.Context(), serverstate.NewStateInfo(serverstate.StateUpgrading)))
+		defer restore()
+		// Let a mistakenly submitted job finish instead of waiting for the upgrade to end.
+		const fp = "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted"
+		testfailpoint.EnableCall(t, fp, restore)
+		const sql = "alter table t drop index ix, add index ix(b)"
+		tk.MustGetErrMsg(sql, "[ddl:"+strconv.Itoa(errno.ErrUnsupportedDDLOperation)+"]Unsupported multi schema change for same-name index replacement during upgrade")
+		testfailpoint.Disable(t, fp)
+		restore()
+		tk.MustExec(sql)
+	})
+	t.Run("foreign key supporting index", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table p(id int primary key)")
+		defer tk.MustExec("drop table p")
+		const fk = "add constraint fk foreign key(a) references p(id)"
+		for _, tc := range []struct{ key, clauses, index string }{
+			{", primary key(a) nonclustered", "drop primary key, " + fk, "fk"},
+			{"", fk + ", add primary key(a) nonclustered", "PRIMARY"},
+			{"", fk + ", add index idx(a) invisible", "idx"},
+		} {
+			tk.MustExec("create table child(a int not null" + tc.key + ")")
+			tk.MustExec("alter table child " + tc.clauses)
+			tk.MustQuery("select index_name from information_schema.statistics where table_schema='test' and table_name='child'").
+				Check(testkit.Rows(tc.index))
+			tk.MustExec("drop table child")
+		}
+	})
+	t.Run("former primary key nullable", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		for _, clauses := range []string{
+			"drop primary key, modify column a bigint default 2",
+			"modify column a bigint default 2, drop index `PRIMARY`",
+			"drop primary key, modify column a bigint default 2, add primary key(c) nonclustered",
+			"change column a x bigint default 2, drop primary key, add primary key(c) nonclustered",
+		} {
+			tk.MustExec("create table former(a int, c int not null, primary key(a) nonclustered)")
+			tk.MustExec("alter table former " + clauses)
+			tk.MustQuery("select is_nullable from information_schema.columns where table_schema='test' and table_name='former' and ordinal_position=1").Check(testkit.Rows("YES"))
+			tk.MustExec("drop table former")
+		}
+	})
+	t.Run("statement default charset", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table chars(c varchar(16)) charset latin1")
+		tk.MustExec("alter table chars modify column c varchar(32) default 'm', add column d varchar(32), default character set utf8mb4 collate utf8mb4_bin")
+		tk.MustQuery("select character_set_name,collation_name from information_schema.columns where table_schema='test' and table_name='chars'").
+			Check(testkit.Rows("utf8mb4 utf8mb4_bin", "utf8mb4 utf8mb4_bin"))
+	})
+	t.Run("implicit index drop", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table implicit_drop(b int,c int,index ib(b),index ibc(b,c))")
+		for _, clause := range []string{"rename index ib to ri_0", "rename index ib to ib", "alter index ib invisible"} {
+			tk.MustGetErrCode("alter table implicit_drop drop column b, "+clause, errno.ErrKeyDoesNotExist)
+		}
+		tk.MustGetErrCode("alter table implicit_drop drop column b, rename index ibc to ri_0", errno.ErrUnsupportedDDLOperation)
+	})
+	t.Run("invisible unique index", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table vis(a int,b int not null,primary key(a) nonclustered,unique index ib(b) invisible)")
+		tk.MustGetErrCode("alter table vis drop primary key, add index ia(a)", errno.ErrPKIndexCantBeInvisible)
+		tk.MustExec("alter table vis drop primary key, drop index ib")
+		tk.MustQuery("show index from vis").Check(testkit.Rows())
+		tk.MustExec("alter table vis add unique index idx(b) invisible, add primary key(b) nonclustered")
+	})
+	t.Run("replacement at index limit", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(a int,b int,index ix(a))")
+		defer tk.MustExec("drop table t")
+		defer config.RestoreFunc()()
+		config.UpdateGlobal(func(conf *config.Config) { conf.IndexLimit = 1 })
+		tk.MustExec("alter table t drop index ix, add index ix(b)")
+		tk.MustGetErrCode("alter table t drop index ix, add index ix(a), add index iy(b)", errno.ErrTooManyKeys)
+	})
+	for _, clause := range []string{
+		"drop column a, drop index ix, add index ix(b)",
+		"drop index ix, add index ix(b), drop column a",
+		"drop index ix, add index if not exists ix(b)",
+	} {
+		t.Run(clause, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t(a int,b int,index ix(a))")
+			defer tk.MustExec("drop table t")
+			tk.MustExec("insert into t values(1,2)")
+			tk.MustExec("alter table t " + clause)
+			ddl := tk.MustQuery("show create table t").Rows()[0][1].(string)
+			require.Contains(t, ddl, "KEY `ix` (`b`)")
+			if strings.Contains(clause, "drop column") {
+				require.NotContains(t, ddl, "`a`")
+			}
+			tk.MustQuery("select b from t force index(ix) where b=2").Check(testkit.Rows("2"))
+			tk.MustExec("admin check table t")
+		})
+	}
+	for _, setting := range []string{"invisible", "required"} {
+		t.Run(setting, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t(a int not null,b int not null,primary key(a) nonclustered)")
+			defer tk.MustExec("drop table t")
+			if setting == "required" {
+				tk.MustExec("set session sql_require_primary_key=on")
+			} else {
+				tk.MustExec("create unique index ua on t(a) invisible")
+			}
+			tk.MustExec("alter table t drop primary key, add primary key(b) nonclustered")
+			tk.MustQuery("show index from t where key_name='PRIMARY'").CheckAt([]int{4}, testkit.Rows("b"))
+			tk.MustExec("admin check table t")
+		})
+	}
+	t.Run("expression replacement", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(a int,b int,index ix((a+1)))")
+		defer tk.MustExec("drop table t")
+		tk.MustGetErrCode("alter table t drop index ix, add index ix((b+1))", errno.ErrUnsupportedDDLOperation)
+		tk.MustExec("insert into t values(1,2)")
+		tk.MustQuery("select a from t force index(ix) where a+1=2").Check(testkit.Rows("1"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("replace", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		defer tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int not null,b int not null,index ix(a))")
+		tk.MustExec("insert into t values(1,10)")
+		runMultiSchemaWithDML(t, store, tk, "alter table t drop index ix, add index ix(b), add index j(a,b)")
+		tk.MustQuery("show index from t where key_name='ix'").CheckAt([]int{4}, testkit.Rows("b"))
+		tk.MustExec("alter table t add unique index ix(a), drop index ix")
+		tk.MustGetErrCode("insert into t values(1,11)", errno.ErrDupEntry)
+		tk.MustExec("drop table t")
+		tk.MustExec("create table t(a int not null,b int not null,primary key(a) nonclustered)")
+		tk.MustExec("insert into t values(1,10)")
+		runMultiSchemaWithDML(t, store, tk, "alter table t add primary key(b) nonclustered, drop primary key",
+			"insert ignore into t values(1,10)", "replace into t values(1,10)")
+		tk.MustGetErrCode("insert into t values(3,10)", errno.ErrDupEntry)
+		tk.MustExec("alter table t drop primary key, add primary key(a) nonclustered")
+		require.Error(t, tk.ExecToErr("alter table t drop primary key, add primary key(b) clustered"))
+		tk.MustQuery("show index from t").CheckAt([]int{4}, testkit.Rows("a"))
+		tk.MustExec("admin check table t")
+	})
+	t.Run("default and expression coverage", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		defer tk.MustExec("drop table if exists t")
+		tk.MustExec("create table p(a int primary key)")
+		tk.MustExec("create table t(a int,b int)")
+		tk.MustExec("alter table t alter column a set default 1, add index ia(a)")
+		tk.MustExec("alter table t alter column a drop default, add constraint fk foreign key(a) references p(a)")
+		tk.MustExec("alter table t drop index ia, add index ia(a,b)")
+		tk.MustGetErrCode("alter table t drop index ia, add index j((a+1))", errno.ErrDropIndexNeededInForeignKey)
+		func() {
+			defer config.RestoreFunc()()
+			config.UpdateGlobal(func(conf *config.Config) { conf.TableColumnCountLimit = 3 })
+			tk.MustGetErrCode("alter table t add c int default 1, drop index ia, add index j(a,(b+1),c)", errno.ErrTooManyFields)
+		}()
+		tk.MustExec("alter table t add c int default 1, drop index ia, add index j(a,(b+1),c)")
+		tk.MustExec("alter table t drop foreign key fk, alter column a set default 2, alter index j invisible")
+		// The mock store supports partial indexes via standalone txn-merge.
+		if *testkit.WithTiKV == "" {
+			standalone := kv.StandAloneTiDB
+			kv.StandAloneTiDB = true
+			defer func() { kv.StandAloneTiDB = standalone }()
+		}
+		if kerneltype.IsClassic() {
+			defer vardef.EnableFastReorg.Store(vardef.EnableFastReorg.Swap(true))
+		}
+		tk.MustExec("set tidb_enable_fast_table_check=on")
+		tk.MustExec("alter table t alter column a set default 3, add unique index ip(a) where a > 0")
+		tk.MustExec("insert into t(b) values(1)")
+		tk.MustQuery("select * from t").Check(testkit.Rows("3 1 1"))
+		tk.MustExec("insert into t(a) values(-1),(-1)")
+		tk.MustGetErrCode("insert into t(a) values(3)", errno.ErrDupEntry)
+		tk.MustExec("admin check table t")
+	})
+	t.Run("nullable unique index can become invisible", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		defer tk.MustExec("drop table if exists t")
 		tk.MustExec("create table t(a int not null, unique index ua(a))")
 		tk.MustExec("alter table t modify column a int null, alter index ua invisible")
 		tk.MustQuery("select is_nullable from information_schema.columns where table_schema='test' and table_name='t' and column_name='a'").
@@ -1773,7 +2123,7 @@ func TestMultiSchemaChangeIndexDependencies(t *testing.T) {
 		tk.MustExec("admin check table t")
 	})
 
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t(a int, index ia(a))")
 	require.ErrorContains(t, tk.ExecToErr("alter table t rename index ia to IA, drop index ia"), "operate same index 'ia'")
@@ -1900,8 +2250,54 @@ func cancelMultiSchemaBackfill(t *testing.T, store kv.Storage, tk *testkit.TestK
 }
 
 func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
-	t.Run("global index", testMultiSchemaGlobalIndexRollback)
+	// Closing the rename test's private domain clears the global task manager.
 	t.Run("rename with primary key", testRenameWithPrimaryKeyRollback)
+	t.Run("global index", testMultiSchemaGlobalIndexRollback)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	t.Run("mixed index with rename", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t(a int, b int)")
+		defer tk.MustExec("drop table t")
+		tk.MustExec("insert into t values(1,2)")
+		cancelMultiSchemaBackfill(t, store, tk, "alter table t add index imix((a + 1), x), rename column b to x")
+		tk.MustQuery("select a,b from t").Check(testkit.Rows("1 2"))
+		tk.MustQuery("show index from t").Check(testkit.Rows())
+		tk.MustExec("admin check table t")
+	})
+	t.Run("global unique index with rename", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		defer tk.MustExec("drop table t")
+		tk.MustExec("create table t(p int, b int not null) partition by hash(p) partitions 2")
+		tk.MustExec("insert into t values (0,10),(1,10)")
+		tk.MustGetErrCode("alter table t rename column b to x, add unique index ux(x) global", errno.ErrDupEntry)
+		tk.MustQuery("select p,b from t order by p").Check(testkit.Rows("0 10", "1 10"))
+		tk.MustQuery("show index from t").Check(testkit.Rows())
+		tk.MustExec("admin check table t")
+	})
+	t.Run("replacement", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		defer tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t(a int not null,b int not null, unique index ix(a))")
+		tk.MustExec("insert into t values(1,10),(2,10)")
+		err := tk.ExecToErr("alter table t drop index ix, add unique index ix(b)")
+		require.True(t, kv.ErrKeyExists.Equal(err), "%v", err)
+		require.Contains(t, err.Error(), "ix")
+		require.NotContains(t, err.Error(), "_msc_")
+		cancelMultiSchemaBackfill(t, store, tk, "alter table t add index ix(b), drop index ix")
+		tk.MustQuery("show index from t").CheckAt([]int{2, 4}, testkit.Rows("ix a"))
+		tk.MustGetErrCode("insert into t values(1,11)", errno.ErrDupEntry)
+		tk.MustExec("admin check table t")
+		tk.MustExec("alter table t drop index ix, add primary key(a,b) nonclustered")
+		err = tk.ExecToErr("alter table t drop primary key, add primary key(b) nonclustered")
+		require.True(t, kv.ErrKeyExists.Equal(err), "%v", err)
+		require.Contains(t, err.Error(), "PRIMARY")
+		require.NotContains(t, err.Error(), "_msc_")
+		tk.MustQuery("show columns from t").CheckAt([]int{0, 3}, testkit.Rows("a PRI", "b PRI"))
+		tk.MustExec("admin check table t")
+	})
 
 	for _, cancelDuringCommit := range []bool{false, true} {
 		name := "invisible implicit primary key"
@@ -1909,9 +2305,9 @@ func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
 			name = "cancel staged column"
 		}
 		t.Run(name, func(t *testing.T) {
-			store, dom := testkit.CreateMockStoreAndDomain(t)
 			tk := testkit.NewTestKit(t, store)
 			tk.MustExec("use test")
+			defer tk.MustExec("drop table if exists t")
 			tk.MustExec("create table t(a int)")
 			rows := tk.MustQuery("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t'").Rows()
 			id, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
@@ -1938,7 +2334,6 @@ func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
 		})
 	}
 
-	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t(a int,b int)")
@@ -1951,11 +2346,16 @@ func TestMultiSchemaChangeDependencyRollback(t *testing.T) {
 	tk.MustExec("admin check table t")
 }
 
-func runMultiSchemaWithDML(t *testing.T, store kv.Storage, tk *testkit.TestKit, sql string) *model.Job {
+func runMultiSchemaWithDML(t *testing.T, store kv.Storage, tk *testkit.TestKit, sql string, extraDML ...string) *model.Job {
 	t.Helper()
 	other := testkit.NewTestKit(t, store)
 	other.MustExec("use test")
 	runDML := func() error {
+		for _, stmt := range extraDML {
+			if _, err := other.Exec(stmt); err != nil {
+				return err
+			}
+		}
 		ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 		exec := other.Session().GetSQLExecutor()
 		rows, err := sqlexec.ExecSQL(ctx, exec, "show columns from t like 'x'")
@@ -2109,7 +2509,7 @@ func TestMultiSchemaChangeDependencyDML(t *testing.T) {
 		tk.MustExec(create)
 		tk.MustExec("insert into t(a) values (1),(2),(3),(4)")
 		insert, col := "insert into t(a) values (41)", "b"
-		if idx == "ix" {
+		if strings.Contains(alter, "rename column b to x") {
 			insert, col = "insert into t(a,b) values (41,0)", "x"
 		}
 		dml := []string{
@@ -2146,7 +2546,29 @@ func TestMultiSchemaChangeDependencyDML(t *testing.T) {
 	}
 	check("add column c int not null default 1, add primary key (a,c) nonclustered", "`primary`", "a > 0 and c = 1")
 	check("add column c int default 1, add unique index u(a,c) global", "u", "a > 0 and c = 1")
+	check("rename column b to x, add index imix((a + 1), x)", "imix", "a + 1 > 0 and x >= 0")
 	check("rename column b to x, add column c int default 1, add index ix(x,c)", "ix", "x >= 0 and c = 1")
+	for _, tc := range []struct{ alter, index string }{
+		{"rename column b to x, add unique index ux(x) global", "ux"},
+		{"add primary key(x) nonclustered global, rename column b to x", "`primary`"},
+	} {
+		t.Run(tc.alter, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			defer tk.MustExec("drop table t")
+			tk.MustExec("create table t(p int, b int not null) partition by hash(p) partitions 2")
+			tk.MustExec("insert into t values (0,10),(1,20),(0,30)")
+			afterBackfill(t, tc.alter, []string{
+				"update t set p=1, b=11 where b=10",
+				"insert into t(p,b) values (0,40),(1,50)",
+				"delete from t where b in (20,30)",
+			})
+			tk.MustQuery("select p,x from t force index(" + tc.index + ") where x>0 order by x").
+				Check(testkit.Rows("1 11", "0 40", "1 50"))
+			tk.MustGetErrCode("insert into t(p,x) values (0,11)", errno.ErrDupEntry)
+			tk.MustExec("admin check table t")
+		})
+	}
 }
 
 func TestMultiSchemaChangeDependencyMView(t *testing.T) {
@@ -2157,7 +2579,8 @@ func TestMultiSchemaChangeDependencyMView(t *testing.T) {
 	tk.MustExec("create materialized view log on t(a,b)")
 	tk.MustExec("create materialized view mv(a,minb,cnt) refresh fast next now() as select a,min(b),count(1) from t group by a")
 	require.ErrorContains(t, tk.ExecToErr("alter table t add c int,add index ic(c),drop index ia"), "required by materialized view")
-	tk.MustExec("alter table t add c int,add index iac(a,c),drop index ia")
+	require.ErrorContains(t, tk.ExecToErr("alter table t drop index ia, add index j((a+1))"), "required by materialized view")
+	tk.MustExec("alter table t add c int,add index iac(a,(b+1),c),drop index ia")
 	require.ErrorContains(t, tk.ExecToErr("alter table t add d int, alter index iac invisible"), "required by materialized view")
 	tk.MustExec("alter table t add d int,add index ib(b)")
 }
@@ -2208,6 +2631,33 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 	tk.MustExec("create table parent(id int primary key)")
 	const createChild = "create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))"
 	for _, tc := range []struct {
+		clause string
+		column string
+	}{
+		{"modify column pid bigint", "pid"},
+		{"change column pid new_pid bigint", "new_pid"},
+	} {
+		for _, clauses := range []string{tc.clause + ", drop foreign key fk", "drop foreign key fk, " + tc.clause} {
+			t.Run(clauses, func(t *testing.T) {
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec(createChild)
+				defer tk.MustExec("drop table child")
+				tk.MustExec("alter table child " + clauses)
+				tk.MustQuery("show columns from child like '"+tc.column+"'").CheckAt([]int{0, 1}, testkit.Rows(tc.column+" bigint(20)"))
+				tk.MustExec("insert into child values(1,10)")
+				tk.MustExec("admin check table child")
+			})
+		}
+	}
+
+	tk.MustExec(createChild)
+	before := tk.MustQuery("show create table child").Rows()
+	tk.MustGetErrCode("alter table child change column pid new_pid bigint, add column c int", errno.ErrFKIncompatibleColumns)
+	tk.MustQuery("show create table child").Check(before)
+	tk.MustExec("drop table child")
+
+	for _, tc := range []struct {
 		clauses string
 		indexes []string
 	}{
@@ -2250,13 +2700,9 @@ func TestMultiSchemaChangeForeignKeyProjection(t *testing.T) {
 
 	tk.MustExec("create table p(a int, index ia(a))")
 	tk.MustExec("create table c(a int, foreign key (a) references p(a))")
-	tk.MustExec("drop table child")
-	tk.MustExec(createChild)
 	const fp = "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted"
 	testfailpoint.EnableCall(t, fp, func() { t.Error("unexpected DDL job submission") })
 	tk.MustGetErrCode("alter table p rename column a to x, drop index ia", errno.ErrDropIndexNeededInForeignKey)
-	tk.MustGetErrCode("alter table child drop column pid, drop foreign key fk", errno.ErrFkColumnCannotDrop)
-	tk.MustGetErrCode("alter table child drop foreign key fk, drop column pid", errno.ErrFkColumnCannotDrop)
 	testfailpoint.Disable(t, fp)
 	tk.MustExec("alter table p add index ia2(a)")
 	tk.MustExec("alter table p rename column a to x, drop index ia")

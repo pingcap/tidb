@@ -1062,12 +1062,77 @@ func moveAndUpdateHiddenColumnsToPublic(tblInfo *model.TableInfo, idxInfo *model
 	}
 }
 
+// replacementDuplicateError rewrites the staging index name in a duplicate-key
+// error back to the logical index name. Matching only the trailing key suffix
+// works for distributed backfill errors persisted without arguments and avoids
+// rewriting a duplicate value that happens to contain the staging name.
+func replacementDuplicateError(err error, tbl *model.TableInfo, indexes []*model.IndexInfo, args []*model.IndexArg) error {
+	msg := toTError(err).GetMsg()
+	for i, idx := range indexes {
+		name := args[i].IndexName
+		if idx.Name.L == name.L {
+			continue
+		}
+		for _, qualifier := range []string{tbl.Name.O + ".", ""} {
+			if prefix, ok := strings.CutSuffix(msg, "'"+qualifier+idx.Name.O+"'"); ok {
+				return kv.ErrKeyExists.GenWithStack("%s'%s%s'", prefix, qualifier, name.O)
+			}
+		}
+	}
+	return err
+}
+
+func replacedIndexes(job *model.Job) map[string]int64 {
+	if job.MultiSchemaInfo == nil {
+		return nil
+	}
+	return job.MultiSchemaInfo.ReplacedIndexes
+}
+
+// A replacement keeps the original public name until the atomic commit batch.
+// Derive the staging name from durable IDs so retries and cancellation agree.
+func stagedIndexName(job *model.Job, name ast.CIStr) ast.CIStr {
+	if id := replacedIndexes(job)[name.L]; id != 0 {
+		return formatStagedIndexName(job.ID, id)
+	}
+	return name
+}
+
+func formatStagedIndexName(jobID, indexID int64) ast.CIStr {
+	return ast.NewCIStr(fmt.Sprintf("_msc_%d_%d", jobID, indexID))
+}
+
+// resolveAddIndexName returns the physical name to build (staging name for a
+// replacement, otherwise indexName), any existing IndexInfo under that name,
+// and an error if replacement target validation or staging-name conflict fails.
+func resolveAddIndexName(
+	job *model.Job, tblInfo *model.TableInfo, isPK bool, indexName ast.CIStr,
+) (name ast.CIStr, indexInfo *model.IndexInfo, err error) {
+	replaced := replacedIndexes(job)
+	name = indexName
+	if id := replaced[indexName.L]; id != 0 {
+		old := tblInfo.FindIndexByID(id)
+		if old == nil || old.Name.L != indexName.L || old.Primary != isPK || (isPK && tblInfo.HasClusteredIndex()) {
+			return ast.CIStr{}, nil, dbterror.ErrCantDropFieldOrKey.GenWithStackByArgs(indexName)
+		}
+		name = formatStagedIndexName(job.ID, id)
+	}
+	indexInfo = tblInfo.FindIndexByName(name.L)
+	// A sibling in a merged ADD may itself claim the staging name.
+	if len(replaced) > 0 && job.SchemaState == model.StateNone && indexInfo != nil {
+		return ast.CIStr{}, nil, dbterror.ErrDupKeyName.GenWithStackByArgs(name)
+	}
+	return name, indexInfo, nil
+}
+
 func checkAndBuildIndexInfo(
 	job *model.Job, tblInfo *model.TableInfo,
 	columnarIndexType model.ColumnarIndexType, isPK bool, args *model.IndexArg,
 ) (*model.IndexInfo, error) {
-	var err error
-	indexInfo := tblInfo.FindIndexByName(args.IndexName.L)
+	name, indexInfo, err := resolveAddIndexName(job, tblInfo, isPK, args.IndexName)
+	if err != nil {
+		return nil, err
+	}
 	if indexInfo != nil {
 		if indexInfo.State == model.StatePublic {
 			err = dbterror.ErrDupKeyName.GenWithStack("index already exist %s", args.IndexName)
@@ -1099,7 +1164,7 @@ func checkAndBuildIndexInfo(
 	indexInfo, err = BuildIndexInfo(
 		nil,
 		tblInfo,
-		args.IndexName,
+		name,
 		isPK,
 		args.Unique,
 		columnarIndexType,
@@ -1128,14 +1193,23 @@ func checkAndBuildIndexInfo(
 	}
 	indexInfo.ID = AllocateIndexID(tblInfo)
 	tblInfo.Indices = append(tblInfo.Indices, indexInfo)
-	if err = checkTooManyIndexes(tblInfo.Indices); err != nil {
+	// The original and staged indexes coexist until the atomic replacement.
+	indexCount := len(tblInfo.Indices)
+	for _, id := range replacedIndexes(job) {
+		if tblInfo.FindIndexByID(id) != nil {
+			indexCount--
+		}
+	}
+	if err = checkTooManyIndexes(indexCount); err != nil {
 		return nil, errors.Trace(err)
 	}
 	// Here we need do this check before set state to `DeleteOnly`,
 	// because if hidden columns has been set to `DeleteOnly`,
 	// the `DeleteOnly` columns are missing when we do this check.
-	if err := checkInvisibleIndexOnPK(tblInfo); err != nil {
-		return nil, err
+	if job.MultiSchemaInfo == nil {
+		if err := checkInvisibleIndexOnPK(tblInfo); err != nil {
+			return nil, err
+		}
 	}
 	logutil.DDLLogger().Info("[ddl] run add index job", zap.String("job", job.String()), zap.Reflect("indexInfo", indexInfo))
 	return indexInfo, nil
@@ -1548,6 +1622,9 @@ SwitchIndexState:
 			var done bool
 			done, ver, err = doReorgWorkForCreateIndex(w, jobCtx, job, tbl, allIndexInfos)
 			if !done {
+				if len(replacedIndexes(job)) > 0 && kv.ErrKeyExists.Equal(err) {
+					err = replacementDuplicateError(err, tblInfo, allIndexInfos, args.IndexArgs)
+				}
 				return ver, err
 			}
 			// For multi-schema change, analyze is done by parent job.
@@ -1562,7 +1639,24 @@ SwitchIndexState:
 			w.startAnalyzeAndWait(job, tblInfo)
 		case model.AnalyzeStateDone, model.AnalyzeStateSkipped, model.AnalyzeStateTimeout, model.AnalyzeStateFailed:
 			// Set column index flag.
-			for _, indexInfo := range allIndexInfos {
+			for i, indexInfo := range allIndexInfos {
+				name := args.IndexArgs[i].IndexName
+				if indexInfo.Name.L != name.L {
+					// DROP has transitioned the old index to write-only in this
+					// transaction. Transfer the public name and PK flags together.
+					old := tblInfo.FindIndexByID(replacedIndexes(job)[name.L])
+					if old == nil {
+						return ver, dbterror.ErrCantDropFieldOrKey.GenWithStackByArgs(name)
+					}
+					if old.State != model.StateWriteOnly {
+						return ver, dbterror.ErrInvalidDDLState.GenWithStackByArgs("index", old.State)
+					}
+					old.Name, indexInfo.Name = indexInfo.Name, name
+					if old.Primary {
+						DropIndexColumnFlag(tblInfo, old)
+						old.Primary = false
+					}
+				}
 				AddIndexColumnFlag(tblInfo, indexInfo)
 				if isPK {
 					if err = UpdateColsNull2NotNull(tblInfo, indexInfo); err != nil {
@@ -2403,6 +2497,12 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 	originalState := allIndexInfos[0].State
 	switch allIndexInfos[0].State {
 	case model.StatePublic:
+		if job.MultiSchemaInfo == nil {
+			if err := checkInvisibleIndexesOnPK(tblInfo, allIndexInfos); err != nil {
+				job.State = model.JobStateCancelled
+				return ver, errors.Trace(err)
+			}
+		}
 		// public -> write only
 		for _, indexInfo := range allIndexInfos {
 			indexInfo.State = model.StateWriteOnly
@@ -2438,8 +2538,11 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 				isColumnarIndex = true
 			}
 			indexInfo.State = model.StateNone
-			// Set column index flag.
-			DropIndexColumnFlag(tblInfo, indexInfo)
+			// A cancelled ADD never published flags. In particular, clearing
+			// them here can erase the surviving primary key's overlapping parts.
+			if !job.IsRollingback() {
+				DropIndexColumnFlag(tblInfo, indexInfo)
+			}
 			RemoveDependentHiddenColumns(tblInfo, indexInfo)
 			removeIndexInfo(tblInfo, indexInfo)
 			indexIDs = append(indexIDs, indexInfo.ID)
@@ -2595,12 +2698,6 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 			return nil, nil, idxArg.IfExist, dbterror.ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist", idxArg.IndexName)
 		}
 
-		// Check that drop primary index will not cause invisible implicit primary index.
-		if err := checkInvisibleIndexesOnPK(tblInfo, []*model.IndexInfo{indexInfo}, job); err != nil {
-			job.State = model.JobStateCancelled
-			return nil, nil, false, errors.Trace(err)
-		}
-
 		// The atomic commit batch applies earlier DROP FOREIGN KEY clauses.
 		// Check the supporting index when its drop starts, skipping cancellation.
 		if job.MultiSchemaInfo == nil || job.IsRollingback() || (!job.MultiSchemaInfo.Revertible && !job.IsCancelling()) {
@@ -2687,12 +2784,12 @@ func checkBaseTableDependentMViewMinMaxIndexConstraintsInOwner(
 	return nil
 }
 
-func checkInvisibleIndexesOnPK(tblInfo *model.TableInfo, indexInfos []*model.IndexInfo, job *model.Job) error {
+func checkInvisibleIndexesOnPK(tblInfo *model.TableInfo, indexInfos []*model.IndexInfo) error {
 	newIndices := make([]*model.IndexInfo, 0, len(tblInfo.Indices))
 	for _, oidx := range tblInfo.Indices {
 		needAppend := true
 		for _, idx := range indexInfos {
-			if idx.Name.L == oidx.Name.L {
+			if idx.ID == oidx.ID {
 				needAppend = false
 				break
 			}
@@ -2703,12 +2800,7 @@ func checkInvisibleIndexesOnPK(tblInfo *model.TableInfo, indexInfos []*model.Ind
 	}
 	newTbl := tblInfo.Clone()
 	newTbl.Indices = newIndices
-	if err := checkInvisibleIndexOnPK(newTbl); err != nil {
-		job.State = model.JobStateCancelled
-		return err
-	}
-
-	return nil
+	return checkInvisibleIndexOnPK(newTbl)
 }
 
 func checkRenameIndex(t *meta.Mutator, job *model.Job) (tblInfo *model.TableInfo, from, to ast.CIStr, err error) {

@@ -1,0 +1,28 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_library(
+    name = "msc-fuzzer_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/pingcap/tidb/tools/msc-fuzzer",
+    visibility = ["//visibility:private"],
+    deps = ["@com_github_go_sql_driver_mysql//:mysql"],
+)
+
+go_binary(
+    name = "msc-fuzzer",
+    embed = [":msc-fuzzer_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "msc-fuzzer_test",
+    timeout = "short",
+    srcs = ["main_test.go"],
+    embed = [":msc-fuzzer_lib"],
+    flaky = True,
+    shard_count = 2,
+    deps = [
+        "@com_github_go_sql_driver_mysql//:mysql",
+        "@com_github_stretchr_testify//require",
+    ],
+)

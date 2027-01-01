@@ -1366,6 +1366,27 @@ func TestAlterTableAffinityPolicyArgs(t *testing.T) {
 }
 
 func TestAddIndexArgs(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		args := &ModifyIndexArgs{
+			OpType: OpAddIndex,
+			IndexArgs: []*IndexArg{{
+				IndexName:       ast.NewCIStr("ip"),
+				ConditionString: "`a` > 0",
+			}},
+		}
+		if count == 2 {
+			args.IndexArgs = append(args.IndexArgs, &IndexArg{IndexName: ast.NewCIStr("ia")})
+		}
+		j := &Job{}
+		require.NoError(t, j.Decode(getJobBytes(t, args, JobVersion1, ActionAddIndex)))
+		got, err := GetModifyIndexArgs(j)
+		require.NoError(t, err)
+		require.Len(t, got.IndexArgs, count)
+		for i, idx := range got.IndexArgs {
+			require.Equal(t, args.IndexArgs[i].ConditionString, idx.ConditionString)
+		}
+	}
+
 	inArgs := &ModifyIndexArgs{
 		IndexArgs: []*IndexArg{{
 			Global:                  false,

@@ -736,9 +736,18 @@ func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
 			tk.MustQuery(policySQL).Check(bindings)
 		}
 
-		tk.MustExec("create masking policy p_drop_remaining on t_drop_convert(d) as mask_full(d) disable")
-		definition = tk.MustQuery("show create table t_drop_convert").Rows()
-		bindings = tk.MustQuery(policySQL).Rows()
+		// Add the remaining policy after build-time validation so the owner
+		// must reject CONVERT and roll back the staged DROP.
+		other := testkit.NewTestKit(t, store)
+		other.MustExec("use test")
+		var createPolicy sync.Once
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyTableCharsetAndCollateJob", func() {
+			createPolicy.Do(func() {
+				other.MustExec("create masking policy p_drop_remaining on t_drop_convert(d) as mask_full(d) disable")
+				definition = other.MustQuery("show create table t_drop_convert").Rows()
+				bindings = other.MustQuery(policySQL).Rows()
+			})
+		})
 		const dropThenConvert = "alter table t_drop_convert drop column c, convert to charset utf8mb4 collate utf8mb4_bin"
 		var stagedDrop, rejectedConvert atomic.Bool
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate", func(parent, sub *model.Job) {

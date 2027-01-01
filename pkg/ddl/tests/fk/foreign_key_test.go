@@ -1277,7 +1277,17 @@ func TestAddForeignKey(t *testing.T) {
 		"add constraint fk_e foreign key (e) references t1(unknown_col)", infoschema.ErrForeignKeyNoColumnInParent)
 	tbl2Info = getTableInfo(t, dom, "test", "t2")
 	require.Equal(t, 0, len(tbl2Info.ForeignKeys))
-	tk.MustGetDBError("alter table t2 drop index idx_c, add constraint fk_c foreign key (c) references t1(b)", dbterror.ErrDropIndexNeededInForeignKey)
+
+	// Since the same statement drops idx_c, TiDB must create a supporting index for fk_c.
+	tk.MustExec("alter table t2 drop index idx_c, add constraint fk_c foreign key (c) references t1(b)")
+	tbl2Info = getTableInfo(t, dom, "test", "t2")
+	require.Len(t, tbl2Info.ForeignKeys, 1)
+	require.Equal(t, "fk_c", tbl2Info.ForeignKeys[0].Name.L)
+	require.Equal(t, model.StatePublic, tbl2Info.ForeignKeys[0].State)
+	require.Nil(t, tbl2Info.FindIndexByName("idx_c"))
+	fkIdx := tbl2Info.FindIndexByName("fk_c")
+	require.NotNil(t, fkIdx)
+	require.Equal(t, model.StatePublic, fkIdx.State)
 
 	// Test circular dependency add foreign key failed.
 	tk.MustExec("drop table if exists t1,t2")

@@ -786,7 +786,7 @@ func checkTableInfoValidExtra(ec errctx.Context, store kv.Storage, dbName ast.CI
 	if err := checkTooManyColumns(tbInfo.Columns); err != nil {
 		return errors.Trace(err)
 	}
-	if err := checkTooManyIndexes(tbInfo.Indices); err != nil {
+	if err := checkTooManyIndexes(len(tbInfo.Indices)); err != nil {
 		return errors.Trace(err)
 	}
 	if err := checkColumnsAttributes(tbInfo.Columns); err != nil {
@@ -848,9 +848,9 @@ func checkTooManyColumns(colDefs []*model.ColumnInfo) error {
 	return nil
 }
 
-func checkTooManyIndexes(idxDefs []*model.IndexInfo) error {
-	if len(idxDefs) > config.GetGlobalConfig().IndexLimit {
-		return dbterror.ErrTooManyKeys.GenWithStackByArgs(config.GetGlobalConfig().IndexLimit)
+func checkTooManyIndexes(count int) error {
+	if limit := config.GetGlobalConfig().IndexLimit; count > limit {
+		return dbterror.ErrTooManyKeys.GenWithStackByArgs(limit)
 	}
 	return nil
 }

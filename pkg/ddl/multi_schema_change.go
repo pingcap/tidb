@@ -292,6 +292,9 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			}
 			sub.FromProxyJob(&proxyJob, proxyJobVer)
 			job.ResumeReason = proxyJob.ResumeReason
+			// TODO(joechenrh): Roll back the partial commit batch on KV-disk-full pause
+			// (persisting the pause on the restored parent job) instead of committing
+			// half the batch here, and merge the duplicate KVDiskFull check below.
 			if proxyJob.IsPausingOrPausedBySystemForKVDiskFull() {
 				// Promoting the pause commits changes made by preceding sub-jobs,
 				// so their deferred history and shared multi-table diff must be
@@ -310,6 +313,15 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			}
 			if promoteProxyKVDiskFullPause(job, sub, prevSubState, &proxyJob) {
 				if ver != 0 || len(actionTypes) > 0 {
+					if len(job.MultiSchemaInfo.ReplacedIndexes) > 0 {
+						tblInfo, err = getTableInfo(metaMut, job.TableID, job.SchemaID)
+						if err != nil {
+							return discardBatch(err)
+						}
+						if err = retargetReplacedDropSubJobs(job, tblInfo); err != nil {
+							return discardBatch(err)
+						}
+					}
 					// Earlier batch sub-jobs already committed irreversible metadata changes;
 					// do not leave the parent marked revertible across the pause.
 					job.MarkNonRevertible()
@@ -323,6 +335,28 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 			actionTypes = append(actionTypes, sub.Type)
 		}
 		jobCtx.deferStorageClassTransitionStaging = false
+		// Only the complete batch reveals which public index is the effective primary key.
+		tblInfo, err = getTableInfo(metaMut, job.TableID, job.SchemaID)
+		if err != nil {
+			return discardBatch(err)
+		}
+		public := *tblInfo
+		public.Indices = make([]*model.IndexInfo, 0, len(tblInfo.Indices))
+		for _, idx := range tblInfo.Indices {
+			if idx.State == model.StatePublic {
+				public.Indices = append(public.Indices, idx)
+			}
+		}
+		if err := checkInvisibleIndexOnPK(&public); err != nil {
+			// Roll back staged reorg work from the pre-batch sub-job states.
+			jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
+				markMultiSchemaRollingback(restored, toTError(err))
+			})
+			return 0, err
+		}
+		if err = retargetReplacedDropSubJobs(job, tblInfo); err != nil {
+			return discardBatch(err)
+		}
 		if len(actionTypes) > 1 {
 			// Publish every related table updated under the shared schema version.
 			diff.Version = ver
@@ -373,6 +407,41 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		return ver, err
 	}
 	return finishMultiSchemaJob(job, metaMut)
+}
+
+// Persist the old index's new name in the same transaction as the name swap
+// so even owners unaware of ReplacedIndexes can resume DROP by name.
+func retargetReplacedDropSubJobs(job *model.Job, tblInfo *model.TableInfo) error {
+	ms := job.MultiSchemaInfo
+	if len(ms.ReplacedIndexes) == 0 {
+		return nil
+	}
+	for i, sub := range ms.SubJobs {
+		if sub.IsFinished() || (sub.Type != model.ActionDropIndex && sub.Type != model.ActionDropPrimaryKey) {
+			continue
+		}
+		proxyJob := sub.ToProxyJob(job, i)
+		dropArgs, err := model.GetDropIndexArgs(&proxyJob)
+		if err != nil {
+			return err
+		}
+		changed := false
+		for _, idxArg := range dropArgs.IndexArgs {
+			oldID := ms.ReplacedIndexes[idxArg.IndexName.L]
+			if oldID == 0 {
+				continue
+			}
+			if old := tblInfo.FindIndexByID(oldID); old != nil && old.Name.L != idxArg.IndexName.L {
+				idxArg.IndexName = old.Name
+				changed = true
+			}
+		}
+		if changed {
+			sub.JobArgs = dropArgs
+			sub.FillArgs(job.Version)
+		}
+	}
+	return nil
 }
 
 func collectAffectedTableInfosFromInvolving(jobCtx *jobContext, job *model.Job) []schemaIDAndTableInfo {
@@ -437,6 +506,10 @@ func handleRevertibleException(job *model.Job, subJob *model.SubJob, err *terror
 	if subJob.IsNormal() {
 		return
 	}
+	markMultiSchemaRollingback(job, err)
+}
+
+func markMultiSchemaRollingback(job *model.Job, err *terror.Error) {
 	job.State = model.JobStateRollingback
 	job.Error = err
 	// Flush the cancelling state and cancelled state to sub-jobs.

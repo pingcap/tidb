@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -26,7 +27,28 @@ import (
 )
 
 func TestMultiSchemaPlannerGraph(t *testing.T) {
-	orig := &model.TableInfo{Name: ast.NewCIStr("t"), Columns: []*model.ColumnInfo{{ID: 1, Name: ast.NewCIStr("b"), State: model.StatePublic}}}
+	orig := &model.TableInfo{ID: 1, Name: ast.NewCIStr("t"), Columns: []*model.ColumnInfo{{ID: 1, Name: ast.NewCIStr("b"), State: model.StatePublic}}}
+	t.Run("preserve parsed default expression", func(t *testing.T) {
+		meta := orig.Clone()
+		tbl, ok := infoschema.MockInfoSchema([]*model.TableInfo{meta}).TableByID(t.Context(), meta.ID)
+		require.True(t, ok)
+		expr := ast.NewValueExpr(1, "", "")
+		tbl.Cols()[0].DefaultExpr = expr
+		projected := newMultiSchemaBuildCtx(newMultiSchemaPlanner(meta)).columnTable(tbl)
+		require.Same(t, expr, projected.Cols()[0].DefaultExpr)
+		require.NotSame(t, tbl.Cols()[0], projected.Cols()[0])
+	})
+	t.Run("primary key added after planning", func(t *testing.T) {
+		bctx := newMultiSchemaBuildCtx(newMultiSchemaPlanner(orig))
+		refreshed := orig.Clone()
+		pk := &model.IndexInfo{ID: 1, Name: ast.NewCIStr("PRIMARY"), Primary: true, State: model.StatePublic,
+			Columns: []*model.IndexColumn{{Name: refreshed.Columns[0].Name, Offset: 0}}}
+		refreshed.Indices = []*model.IndexInfo{pk}
+		AddIndexColumnFlag(refreshed, pk)
+		tbl, ok := infoschema.MockInfoSchema([]*model.TableInfo{refreshed}).TableByID(t.Context(), refreshed.ID)
+		require.True(t, ok)
+		require.Equal(t, refreshed.Columns[0].GetFlag(), bctx.columnTable(tbl).Cols()[0].GetFlag())
+	})
 	bind := func(sql string) *multiSchemaPlanner {
 		t.Helper()
 		stmt, err := parser.New().ParseOneStmt("alter table t "+sql, "", "")
@@ -46,18 +68,28 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 		require.NoError(t, p.checkCapabilities(), sql)
 	}
 	for _, sql := range []string{
+		"rename column b to x, add index ix(x) global",
+		"rename column b to x, add unique index ux(x) global",
+		"rename column b to x, add primary key(x) nonclustered global",
+	} {
+		p := bind(sql)
+		require.NoError(t, p.buildGraph(), sql)
+		require.Equal(t, []mscEdge{{1, 0, mscEdgeUseBeforeRename}}, p.edges, sql)
+		require.NoError(t, p.checkCapabilities(), sql)
+	}
+	for _, sql := range []string{
 		"add c int not null, add primary key(c) clustered",
 		"rename column b to x, add primary key(x) clustered",
-		"rename column b to x, add index ix(x) global",
 		"rename column b to x, add g int as (x+1), add index ig(g)",
 		"add c int, add index imix((c+1),c)",
-		"rename column b to x, add c int, add index imix((x+1),c)",
 	} {
 		p := bind(sql)
 		require.NoError(t, p.buildGraph(), sql)
 		require.True(t, dbterror.ErrRunMultiSchemaChanges.Equal(p.checkCapabilities()), sql)
 	}
 	for _, tc := range []struct{ sql, action string }{
+		{"rename column b to x, add index imix((x+1),x)", "dependent expression index"},
+		{"rename column b to x, add c int, add index imix((x+1),c)", "dependent expression index"},
 		{"add g int as (b+1) virtual, add index ig(g)", "dependent generated column"},
 		{"add c int remove partitioning", "alter table remove partitioning"},
 		{"add c int, set tiflash replica 1", "set tiflash replica"},
@@ -81,6 +113,10 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int{0, 1, 2}, []int{order[0].id, order[1].id, order[2].id})
 
+	convert := bind("convert to character set utf8mb4, default character set latin1, add c varchar(10)")
+	require.NoError(t, convert.buildGraph())
+	require.ElementsMatch(t, []mscEdge{{2, 0, mscEdgeOrder}, {0, 1, mscEdgeOrder}}, convert.edges)
+
 	hash := bind("add c int, add partition partitions 2")
 	hash.origTable = &model.TableInfo{Partition: &model.PartitionInfo{Enable: true, Type: ast.PartitionTypeHash}}
 	require.EqualError(t, hash.checkCapabilities(), "[ddl:8200]Unsupported multi schema change for alter table reorganize partition")
@@ -98,10 +134,25 @@ func TestMultiSchemaPlannerGraph(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, dbterror.ErrOperateSameColumn.Equal(bind("drop column b, rename column b to x").buildGraph()))
 
+	for _, clause := range []string{"drop column b", "modify column b int", "change column b x int", "rename column b to x", "alter column b drop default"} {
+		require.True(t, dbterror.ErrOperateSameColumn.Equal(bind("alter column b set default 1, "+clause).buildGraph()), clause)
+	}
+	for _, sql := range []string{
+		"alter column b set default null, add primary key(b) nonclustered",
+		"add primary key(b) nonclustered, alter column b set default null",
+	} {
+		require.True(t, dbterror.ErrOperateSameColumn.Equal(bind(sql).buildGraph()), sql)
+	}
+
 	orig.Columns = append(orig.Columns,
 		&model.ColumnInfo{ID: 2, Name: ast.NewCIStr("c"), Offset: 1, State: model.StatePublic},
 		&model.ColumnInfo{ID: 3, Name: ast.NewCIStr("_V$_ix_0"), Offset: 2, State: model.StatePublic, Hidden: true},
 	)
+	mixed := bind("rename column b to x, add index imix((c+1),x)")
+	require.NoError(t, mixed.buildGraph())
+	require.Equal(t, []mscEdge{{1, 0, mscEdgeUseBeforeRename}}, mixed.edges)
+	require.NoError(t, mixed.checkCapabilities())
+
 	for _, tc := range []struct{ sql, name string }{
 		{"modify column c int", "c"},
 		{"change column c x int", "x"},
@@ -135,8 +186,44 @@ func TestMultiSchemaPlannerExpressionProjection(t *testing.T) {
 	b := newMultiSchemaBuildCtx(newMultiSchemaPlanner(&model.TableInfo{}))
 	w := NewJobWrapperWithArgs(&model.Job{Type: model.ActionAddIndex}, &model.ModifyIndexArgs{IndexArgs: []*model.IndexArg{arg}}, false)
 	require.NoError(t, b.collect(w))
-	require.Empty(t, b.planner.projectedTable.Indices)
+	tbl := b.planner.projectedTable
+	require.Len(t, tbl.Indices, 1)
+	require.Len(t, tbl.Columns, 1)
+	require.NotSame(t, hidden, tbl.Columns[0])
+	require.Negative(t, tbl.Columns[0].ID)
+	require.True(t, tbl.Columns[0].Hidden)
+	require.Equal(t, model.StatePublic, tbl.Columns[0].State)
+	require.Equal(t, hidden.Name, tbl.Indices[0].Columns[0].Name)
+	require.Zero(t, hidden.ID)
 	require.Len(t, b.info.SubJobs, 1)
+	require.True(t, dbterror.ErrTableMustHaveColumns.Equal(checkVisibleColumnCnt(tbl, 0, 0)))
+	second := &model.ColumnInfo{Name: ast.NewCIStr("_V$_j_0")}
+	b.planner.projectIndex(&model.IndexArg{
+		IndexName:               ast.NewCIStr("j"),
+		HiddenCols:              []*model.ColumnInfo{second},
+		IndexPartSpecifications: []*ast.IndexPartSpecification{{Column: &ast.ColumnName{Name: second.Name}}},
+		Unique:                  true,
+		IndexOption:             &ast.IndexOption{Visibility: ast.IndexVisibilityInvisible},
+	}, false)
+	require.NotEqual(t, tbl.Columns[0].ID, tbl.Columns[1].ID)
+	require.Equal(t, 1, tbl.Indices[1].Columns[0].Offset)
+	require.True(t, tbl.Indices[1].Unique)
+	require.NoError(t, checkInvisibleIndexOnPK(tbl))
+}
+
+func TestMultiSchemaReplacementDuplicateError(t *testing.T) {
+	tbl := &model.TableInfo{Name: ast.NewCIStr("t")}
+	indexes := []*model.IndexInfo{{Name: ast.NewCIStr("j")}, {Name: ast.NewCIStr("_msc_1_2")}}
+	args := []*model.IndexArg{{IndexName: ast.NewCIStr("j")}, {IndexName: ast.NewCIStr("ix")}}
+	for _, prefix := range []string{"", "t."} {
+		err := kv.GenKeyExistsErr([]string{"_msc_1_2"}, prefix+"_msc_1_2")
+		data, marshalErr := toTError(err).MarshalJSON()
+		require.NoError(t, marshalErr)
+		restored := *kv.ErrKeyExists
+		require.NoError(t, restored.UnmarshalJSON(data))
+		got := replacementDuplicateError(&restored, tbl, indexes, args)
+		require.EqualError(t, got, kv.GenKeyExistsErr([]string{"_msc_1_2"}, prefix+"ix").Error())
+	}
 }
 
 func TestMultiSchemaPlannerMixedIndexPublication(t *testing.T) {
