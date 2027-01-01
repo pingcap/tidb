@@ -265,6 +265,10 @@ func (hg *Histogram) ConvertTo(tctx types.Context, tp *types.FieldType) (*Histog
 	iter := chunk.NewIterator4Chunk(hg.Bounds)
 	for row := iter.Begin(); row != iter.End(); row = iter.Next() {
 		d := row.GetDatum(0, hg.Tp)
+		if zero, ok := EnumZeroValueFromBlobBound(d, tp); ok {
+			hist.Bounds.AppendDatum(0, &zero)
+			continue
+		}
 		d, err := d.ConvertTo(tctx, tp)
 		if err != nil {
 			return nil, errors.Trace(err)
@@ -273,6 +277,37 @@ func (hg *Histogram) ConvertTo(tctx types.Context, tp *types.FieldType) (*Histog
 	}
 	hist.Buckets = hg.Buckets
 	return hist, nil
+}
+
+// EnumZeroValueFromBlobBound handles a histogram bound of an ENUM column that holds the invalid value.
+//
+// An ENUM column can hold the invalid value (index 0) when a value that is not in the list is written
+// in a non-strict SQL mode. Its name is the empty string, so a bound with this value is stored as an
+// empty blob. Converting an empty string to ENUM does not give this value back: it fails, or it gives
+// an element that is equal to the empty string in the collation of the column.
+//
+// If `d` is such a bound, it returns the zero value of ENUM and true. Otherwise, it returns false and
+// the caller should convert `d` in the normal way.
+func EnumZeroValueFromBlobBound(d types.Datum, tp *types.FieldType) (types.Datum, bool) {
+	if tp.GetType() != mysql.TypeEnum {
+		return types.Datum{}, false
+	}
+	if k := d.Kind(); k != types.KindString && k != types.KindBytes {
+		return types.Datum{}, false
+	}
+	if len(d.GetBytes()) != 0 {
+		return types.Datum{}, false
+	}
+	// The empty string can also be an element of the ENUM. Keep the normal conversion in this case.
+	// The elements are compared by bytes here, because only an element that is exactly the empty string is
+	// stored as an empty blob. An element that is merely equal to it in the collation of the column, such as
+	// U+200B in utf8mb4_unicode_ci, is stored as its own bytes.
+	if slices.Contains(tp.GetElems(), "") {
+		return types.Datum{}, false
+	}
+	var zero types.Datum
+	zero.SetMysqlEnum(types.Enum{}, tp.GetCollate())
+	return zero, true
 }
 
 // Len is the number of buckets in the histogram.

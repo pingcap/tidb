@@ -21,9 +21,11 @@ import (
 
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
@@ -48,6 +50,89 @@ func TestValueToString4InvalidKey(t *testing.T) {
 	res, err := ValueToString(nil, &datum, 3, nil)
 	require.NoError(t, err)
 	require.Equal(t, "(1, 0.5, \x14)", res)
+}
+
+func TestConvertBlobHistogramToEnum(t *testing.T) {
+	tctx := UTCWithAllowInvalidDateCtx
+	blobTp := types.NewFieldType(mysql.TypeBlob)
+	newEnumTp := func(elems ...string) *types.FieldType {
+		tp := types.NewFieldType(mysql.TypeEnum)
+		tp.SetCharset(charset.CharsetUTF8MB4)
+		tp.SetCollate(charset.CollationUTF8MB4)
+		tp.SetElems(elems)
+		return tp
+	}
+	newBlobHist := func(bounds ...string) *Histogram {
+		hist := NewHistogram(0, 0, 0, 0, blobTp, len(bounds), 0)
+		for i, bound := range bounds {
+			d := types.NewBytesDatum([]byte(bound))
+			hist.AppendBucket(&d, &d, int64(i+1), 1)
+		}
+		return hist
+	}
+
+	// U+200B is equal to the empty string in utf8mb4_unicode_ci, but it's not stored as an empty bound.
+	unicodeCITp := newEnumTp("a", "\u200b")
+	unicodeCITp.SetCollate("utf8mb4_unicode_ci")
+	require.Zero(t, collate.GetCollator(unicodeCITp.GetCollate()).Compare("", "\u200b"))
+
+	testCases := []struct {
+		tp     *types.FieldType
+		bounds []string
+		// expectedIndexes are the indexes of the ENUM values that the bounds are converted to.
+		expectedIndexes []uint64
+	}{
+		// The empty string is not an element of the ENUM, so the empty bound is the invalid value.
+		{newEnumTp("a", "b"), []string{"", "a", "b"}, []uint64{0, 1, 2}},
+		// The empty string is an element of the ENUM.
+		{newEnumTp("", "a", "b"), []string{"", "a", "b"}, []uint64{1, 2, 3}},
+		// No element is the empty string, so the empty bound is still the invalid value.
+		{unicodeCITp, []string{"", "a", "\u200b"}, []uint64{0, 1, 2}},
+	}
+	for _, testCase := range testCases {
+		blobHist := newBlobHist(testCase.bounds...)
+		enumHist, err := blobHist.ConvertTo(tctx, testCase.tp)
+		require.NoError(t, err)
+		require.Equal(t, len(testCase.expectedIndexes), enumHist.Len())
+		for i := range enumHist.Len() {
+			for _, bound := range []*types.Datum{enumHist.GetLower(i), enumHist.GetUpper(i)} {
+				require.Equal(t, types.KindMysqlEnum, bound.Kind())
+				require.Equal(t, testCase.expectedIndexes[i], bound.GetMysqlEnum().Value)
+			}
+		}
+		// It's converted back to the same bounds.
+		convertedBack, err := enumHist.ConvertTo(tctx, blobTp)
+		require.NoError(t, err)
+		require.True(t, HistogramEqual(blobHist, convertedBack, true))
+	}
+
+	// A non-empty bound that is not in the list is still an error.
+	_, err := newBlobHist("a", "x").ConvertTo(tctx, newEnumTp("a", "b"))
+	require.Error(t, err)
+
+	emptyBound := types.NewBytesDatum(nil)
+	// Only an empty bound is handled.
+	_, ok := EnumZeroValueFromBlobBound(types.NewBytesDatum([]byte("a")), newEnumTp("a", "b"))
+	require.False(t, ok)
+	_, ok = EnumZeroValueFromBlobBound(types.NewIntDatum(0), newEnumTp("a", "b"))
+	require.False(t, ok)
+	// Only the ENUM type is handled.
+	_, ok = EnumZeroValueFromBlobBound(emptyBound, types.NewFieldType(mysql.TypeVarchar))
+	require.False(t, ok)
+	setTp := types.NewFieldType(mysql.TypeSet)
+	setTp.SetElems([]string{"a", "b"})
+	_, ok = EnumZeroValueFromBlobBound(emptyBound, setTp)
+	require.False(t, ok)
+	// The normal conversion is used if the empty string is an element of the ENUM.
+	_, ok = EnumZeroValueFromBlobBound(emptyBound, newEnumTp("", "a"))
+	require.False(t, ok)
+	// An element that is only equal to the empty string in the collation doesn't count.
+	_, ok = EnumZeroValueFromBlobBound(emptyBound, unicodeCITp)
+	require.True(t, ok)
+	zero, ok := EnumZeroValueFromBlobBound(emptyBound, newEnumTp("a", "b"))
+	require.True(t, ok)
+	require.Equal(t, types.KindMysqlEnum, zero.Kind())
+	require.Equal(t, types.Enum{}, zero.GetMysqlEnum())
 }
 
 type bucket4Test struct {
