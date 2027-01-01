@@ -82,7 +82,7 @@ func (impl *ldapAuthImpl) searchUser(userName string) (dn string, err error) {
 	result, err := l.Search(&ldap.SearchRequest{
 		BaseDN: impl.bindBaseDN,
 		Scope:  ldap.ScopeWholeSubtree,
-		Filter: fmt.Sprintf("(%s=%s)", impl.searchAttr, userName),
+		Filter: impl.searchUserFilter(userName),
 	})
 	if err != nil {
 		return
@@ -96,12 +96,23 @@ func (impl *ldapAuthImpl) searchUser(userName string) (dn string, err error) {
 	return
 }
 
+// searchUserFilter builds the filter used to look up `userName`. The name comes from
+// the login request, so it is escaped per RFC 4515 and matched as a literal value: an
+// unescaped name holding filter metacharacters (for example `*` or `)(`) would change
+// the structure of the filter and therefore which entries match.
+func (impl *ldapAuthImpl) searchUserFilter(userName string) string {
+	return fmt.Sprintf("(%s=%s)", impl.searchAttr, ldap.EscapeFilter(userName))
+}
+
 // canonicalizeDN turns the `dn` provided in database to the `dn` recognized by LDAP server
 // If the first byte of `dn` is `+`, it'll be converted into "${searchAttr}=${username},..."
 // both `userName` and `dn` should be non-empty
 func (impl *ldapAuthImpl) canonicalizeDN(userName string, dn string) string {
 	if dn[0] == '+' {
-		return fmt.Sprintf("%s=%s,%s", impl.searchAttr, userName, dn[1:])
+		// userName is used as an RDN value here, so escape it per RFC 4514;
+		// an unescaped name containing `,`, `+` and similar could otherwise add
+		// or alter RDNs and change the DN that gets bound.
+		return fmt.Sprintf("%s=%s,%s", impl.searchAttr, ldap.EscapeDN(userName), dn[1:])
 	}
 
 	return dn

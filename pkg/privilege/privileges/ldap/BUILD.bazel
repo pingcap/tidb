@@ -32,7 +32,7 @@ go_test(
         "test/ldap.key",
     ],
     flaky = True,
-    shard_count = 6,
+    shard_count = 7,
     deps = [
         "//pkg/privilege/conn",
         "@com_github_go_asn1_ber_asn1_ber//:asn1-ber",
