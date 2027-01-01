@@ -195,21 +195,21 @@ func (*FullTextIndexResolverProjection) onEnterDataSource(v *FullTextIndexPlanVi
 	}
 
 	var planSelection *logicalop.LogicalSelection
-	var planTopN *logicalop.LogicalTopN
+	var hasLimitOrTopN bool
 	var planProjection *logicalop.LogicalProjection
 	for i := len(v.parents) - 1; i >= 0; i-- {
 		stopHere := false
 		switch p := v.parents[i].(type) {
 		case *logicalop.LogicalSelection:
-			if planTopN != nil || planProjection != nil || planSelection != nil {
+			if hasLimitOrTopN || planProjection != nil || planSelection != nil {
 				return false, nil
 			}
 			planSelection = p
-		case *logicalop.LogicalTopN:
-			if planTopN != nil || planProjection != nil {
+		case *logicalop.LogicalLimit, *logicalop.LogicalTopN:
+			if hasLimitOrTopN || planProjection != nil {
 				return false, nil
 			}
-			planTopN = p
+			hasLimitOrTopN = true
 		case *logicalop.LogicalProjection:
 			planProjection = p
 			stopHere = true
