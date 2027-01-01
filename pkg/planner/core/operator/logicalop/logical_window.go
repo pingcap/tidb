@@ -338,8 +338,12 @@ func (p *LogicalWindow) PredicatePushDown(predicates []expression.Expression) ([
 	partitionCols := expression.NewSchema(p.GetPartitionByCols()...)
 	for _, cond := range predicates {
 		// We can push predicate beneath Window, only if all of the
-		// extractedCols are part of partitionBy columns.
-		if expression.ExprFromSchema(cond, partitionCols) {
+		// extractedCols are part of partitionBy columns, and the predicate
+		// keeps or drops each partition as a whole.
+		if expression.ExprFromSchema(cond, partitionCols) &&
+			!expression.CheckNonDeterministic(cond) &&
+			!expression.CheckFuncInExpr(cond, ast.RandomBytes) &&
+			expression.IsInvariantUnderEquality(cond) {
 			canBePushed = append(canBePushed, cond)
 		} else {
 			canNotBePushed = append(canNotBePushed, cond)

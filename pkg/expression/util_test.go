@@ -368,6 +368,21 @@ func TestGetUint64FromConstant(t *testing.T) {
 	require.Equal(t, uint64(100), num)
 }
 
+func TestCheckFuncInExpr(t *testing.T) {
+	randomBytes := newFunctionWithMockCtx(ast.RandomBytes, &Column{RetType: newIntFieldType()})
+	require.True(t, CheckFuncInExpr(newFunctionWithMockCtx(ast.Length, randomBytes), ast.RandomBytes))
+	require.False(t, CheckFuncInExpr(newFunctionWithMockCtx(ast.Length, randomBytes), ast.AnyValue))
+	// The plan cache defers a function without columns.
+	deferred := &Constant{DeferredExpr: randomBytes}
+	require.True(t, CheckFuncInExpr(deferred, ast.RandomBytes))
+}
+
+func TestIsInvariantUnderEqualityExtensionFunc(t *testing.T) {
+	extensionFunc := &ScalarFunction{RetType: newIntFieldType(), Function: &extensionFuncSig{}}
+	require.False(t, IsInvariantUnderEquality(extensionFunc))
+	require.False(t, IsInvariantUnderEquality(newFunctionWithMockCtx(ast.EQ, extensionFunc, NewOne())))
+}
+
 func TestSetExprColumnInOperand(t *testing.T) {
 	col := &Column{RetType: newIntFieldType()}
 	require.True(t, SetExprColumnInOperand(col).(*Column).InOperand)
