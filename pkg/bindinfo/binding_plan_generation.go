@@ -35,7 +35,7 @@ import (
 
 // PlanGenerator is used to generate new Plan Candidates for this specified query.
 type PlanGenerator interface {
-	Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error)
+	Generate(sctx sessionctx.Context, defaultSchema, sql, charset, collation string) (plans []*BindingPlanInfo, err error)
 }
 
 // planGenerator implements PlanGenerator.
@@ -45,10 +45,11 @@ type planGenerator struct {
 }
 
 // Generate generates new plans for the given SQL statement.
-// redactLog is the caller's tidb_redact_log value. Plan text must follow it:
-// pooled sessions otherwise keep the process default, which does not match the
-// session that issued EXPLAIN EXPLORE.
-func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactLog string) (plans []*BindingPlanInfo, err error) {
+// sctx is the session that issued EXPLAIN EXPLORE, and the plans are generated on it rather than
+// on a pooled internal session. An internal session plans differently from a user session: the
+// optimizer treats all column statistics as invalid for it, and it never loads the global
+// variables, so the plan it picks under default settings is not the plan the user gets.
+func (g *planGenerator) Generate(sctx sessionctx.Context, defaultSchema, sql, charset, collation string) (plans []*BindingPlanInfo, err error) {
 	// TODO: only support SQL starting with SELECT for now, support other types of SQLs later.
 	// TODO: make this check more strict.
 	sql = strings.TrimSpace(sql)
@@ -57,16 +58,17 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 		return nil, nil // not a SELECT statement
 	}
 
-	err = callWithSCtx(g.sPool, false, func(sctx sessionctx.Context) error {
-		vars := sctx.GetSessionVars()
-		origRedactLog := vars.EnableRedactLog
-		vars.EnableRedactLog = redactLog
-		defer func() { vars.EnableRedactLog = origRedactLog }()
-
-		genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation)
-		if err != nil {
-			return err
-		}
+	genedPlans, err := generatePlanWithSCtx(sctx, defaultSchema, sql, charset, collation)
+	if err != nil {
+		return nil, err
+	}
+	// Checking the hints of a binding executes an EXPLAIN statement. Run it on a pooled session:
+	// on the caller's session it would replace the statement context of the EXPLAIN EXPLORE
+	// statement that is still running.
+	err = callWithSCtx(g.sPool, false, func(poolSCtx sessionctx.Context) error {
+		poolVars := poolSCtx.GetSessionVars()
+		defer func(db string) { poolVars.CurrentDB = db }(poolVars.CurrentDB)
+		poolVars.CurrentDB = defaultSchema
 		plans = make([]*BindingPlanInfo, 0, len(genedPlans))
 
 		for _, genedPlan := range genedPlans {
@@ -79,7 +81,7 @@ func (g *planGenerator) Generate(defaultSchema, sql, charset, collation, redactL
 				Source:      "generated",
 				PlanDigest:  genedPlan.planDigest,
 			}
-			if err := prepareHints(sctx, binding); err != nil {
+			if err := prepareHints(poolSCtx, binding); err != nil {
 				return err
 			}
 			plan := &BindingPlanInfo{
@@ -289,11 +291,13 @@ func generatePlanWithSCtx(sctx sessionctx.Context, defaultSchema, sql, charset, 
 	if err != nil {
 		return nil, err
 	}
-	sctx.GetSessionVars().CurrentDB = defaultSchema
-	// The session comes from a pool: put back everything plan generation changes on it, so the
-	// next user of the session does not inherit the explored values.
+	// This is the user's own session: put back everything plan generation changes on it, so the
+	// statements that follow do not inherit the explored values.
 	defer restoreExploredSettings(sctx.GetSessionVars())()
+	sctx.GetSessionVars().CurrentDB = defaultSchema
 	sctx.GetSessionVars().CostModelVersion = 2 // cost factor only works on cost-model v2
+	// Every state must be planned from scratch: a cached plan would hide the effect of the state.
+	sctx.GetSessionVars().EnableNonPreparedPlanCache = false
 	vars, fixes, err := RecordRelevantOptVarsAndFixes(sctx, stmt)
 	if err != nil {
 		return nil, err
@@ -323,8 +327,8 @@ func breadthFirstPlanSearch(sctx sessionctx.Context, stmt ast.StmtNode,
 	stateList := list.New()                     // states in queue to explore
 
 	// init the start state and push it into the BFS list
-	// start state: no specified leading hint + default values of all variables and fix-controls
-	startState, err := getStartState(vars, fixes, len(indexHintOptions))
+	// start state: no specified leading hint + the session's values of all variables and fix-controls
+	startState, err := getStartState(sctx.GetSessionVars(), vars, fixes, len(indexHintOptions))
 	if err != nil {
 		return nil, err
 	}
@@ -412,23 +416,7 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state,
 		ev.set(sctx.GetSessionVars(), state.varValues[i])
 	}
 
-	fixControlStrBuilder := strings.Builder{}
-	for i, fixID := range state.fixIDs {
-		if i > 0 {
-			fixControlStrBuilder.WriteString(",")
-		}
-		fmt.Fprintf(&fixControlStrBuilder, "%v:%v", fixID, state.fixValues[i])
-	}
-	exploredFixControl, _, err := fixcontrol.ParseToMap(fixControlStrBuilder.String())
-	if err != nil {
-		return nil, err
-	}
-	// Overlay the explored values on a copy of the session's own map, so the fix controls that
-	// are not explored keep their configured values instead of falling back to their defaults.
-	fixControlMap := make(map[uint64]string, len(baseFixControl)+len(exploredFixControl))
-	maps.Copy(fixControlMap, baseFixControl)
-	maps.Copy(fixControlMap, exploredFixControl)
-	sctx.GetSessionVars().OptimizerFixControl = fixControlMap
+	sctx.GetSessionVars().OptimizerFixControl = fixControlUnderState(state, baseFixControl)
 
 	if sel, isSel := stmt.(*ast.SelectStmt); isSel {
 		hasIndexHint := false
@@ -496,9 +484,26 @@ func genPlanUnderState(sctx sessionctx.Context, stmt ast.StmtNode, state *state,
 	}, nil
 }
 
+// fixControlUnderState overlays the fix-control values of the state on a copy of the session's own
+// map, so the fix controls that are not explored keep their configured values instead of falling
+// back to their defaults. The values are copied as they are: a value taken from the session may
+// not survive being written to a tidb_opt_fix_control string and parsed again.
+func fixControlUnderState(state *state, baseFixControl map[uint64]string) map[uint64]string {
+	fixControlMap := make(map[uint64]string, len(baseFixControl)+len(state.fixIDs))
+	maps.Copy(fixControlMap, baseFixControl)
+	for i, fixID := range state.fixIDs {
+		if state.fixValues[i] == fixUnset {
+			delete(fixControlMap, fixID)
+			continue
+		}
+		fixControlMap[fixID] = state.fixValues[i]
+	}
+	return fixControlMap
+}
+
 // exploreVar describes how plan generation explores one optimizer variable.
 type exploreVar struct {
-	def    any                                     // value in the start state
+	def    any                                     // default value of the variable
 	get    func(vars *variable.SessionVars) any    // reads the session's current value
 	set    func(vars *variable.SessionVars, v any) // applies a value to the session
 	adjust func(v any) any                         // next value to try from v
@@ -596,26 +601,53 @@ func switchVar(def bool, field func(*variable.SessionVars) *bool) exploreVar {
 
 func flipSwitch(v any) any { return !v.(bool) }
 
-// explorableFixes lists the fix-controls that plan generation knows how to tune, with their
-// values in the start state.
+// explorableFixes lists the fix-controls that plan generation knows how to tune, with the values
+// the start state uses for those the session has not set.
 var explorableFixes = map[uint64]string{
-	fixcontrol.Fix44855: "OFF",
+	// 44855 and 52869 start unset. The optimizer reads each of them at more than one place and
+	// with different defaults, so neither "ON" nor "OFF" gives the plan of the default settings.
+	fixcontrol.Fix44855: fixUnset,
 	fixcontrol.Fix45132: "1000",
-	fixcontrol.Fix52869: "OFF",
+	fixcontrol.Fix52869: fixUnset,
+}
+
+// fixUnset is the value of a fix-control that a state leaves out of the fix-control map.
+const fixUnset = ""
+
+// validFixValue reports whether plan generation can step from this value of the fix-control. The
+// optimizer reads a value it cannot parse as the default, so the start state does the same.
+func validFixValue(fixID uint64, val string) bool {
+	if fixID == fixcontrol.Fix45132 {
+		_, err := strconv.ParseInt(val, 10, 64)
+		return err == nil
+	}
+	return true
 }
 
 // restoreExploredSettings saves everything plan generation may change on the session and returns
 // a function that puts it back.
 func restoreExploredSettings(vars *variable.SessionVars) (restore func()) {
+	currentDB := vars.CurrentDB
 	costModelVersion := vars.CostModelVersion
+	nonPreparedPlanCache := vars.EnableNonPreparedPlanCache
 	fixControl := vars.OptimizerFixControl
+	// Plan generation optimizes the statement many times inside the EXPLAIN EXPLORE statement, on
+	// its statement context. Keep the warnings and the plan format of the outer statement.
+	stmtCtx := vars.StmtCtx
+	warnings, extraWarnings := stmtCtx.GetWarnings(), stmtCtx.GetExtraWarnings()
+	ignoreExplainIDSuffix := stmtCtx.IgnoreExplainIDSuffix
 	values := make(map[string]any, len(exploreVars))
 	for name, ev := range exploreVars {
 		values[name] = ev.get(vars)
 	}
 	return func() {
+		vars.CurrentDB = currentDB
 		vars.CostModelVersion = costModelVersion
+		vars.EnableNonPreparedPlanCache = nonPreparedPlanCache
 		vars.OptimizerFixControl = fixControl
+		stmtCtx.SetWarnings(warnings)
+		stmtCtx.SetExtraWarnings(extraWarnings)
+		stmtCtx.IgnoreExplainIDSuffix = ignoreExplainIDSuffix
 		for name, ev := range exploreVars {
 			ev.set(vars, values[name])
 		}
@@ -650,8 +682,7 @@ func adjustVar(varName string, varVal any) (newVarVal any, err error) {
 func adjustFix(fixID uint64, fixVal string) (newFixVal string, err error) {
 	switch fixID {
 	case fixcontrol.Fix44855, fixcontrol.Fix52869: // flip the switch
-		fixVal = strings.ToUpper(strings.TrimSpace(fixVal))
-		if fixVal == vardef.Off {
+		if fixVal == fixUnset || !variable.TiDBOptOn(fixVal) {
 			return vardef.On, nil
 		}
 		return vardef.Off, nil
@@ -670,8 +701,9 @@ func adjustFix(fixID uint64, fixVal string) (newFixVal string, err error) {
 	}
 }
 
-func getStartState(vars []string, fixes []uint64, indexHintCount int) (*state, error) {
-	// use the default values of these vars and fix-controls as the initial state.
+func getStartState(sessVars *variable.SessionVars, vars []string, fixes []uint64, indexHintCount int) (*state, error) {
+	// The start state is the session as the user has it, so its plan is the plan the session
+	// gets for the statement, and every other state is one or more steps away from that.
 	s := &state{
 		varNames:   vars,
 		fixIDs:     fixes,
@@ -682,13 +714,16 @@ func getStartState(vars []string, fixes []uint64, indexHintCount int) (*state, e
 		if !ok {
 			return nil, fmt.Errorf("unsupported variable %s in plan generation", varName)
 		}
-		s.varValues = append(s.varValues, ev.def)
+		s.varValues = append(s.varValues, ev.get(sessVars))
 	}
 
 	for _, fixID := range fixes {
 		fixVal, ok := explorableFixes[fixID]
 		if !ok {
 			return nil, fmt.Errorf("unsupported fix-control %d in plan generation", fixID)
+		}
+		if sessVal, isSet := sessVars.OptimizerFixControl[fixID]; isSet && validFixValue(fixID, sessVal) {
+			fixVal = sessVal
 		}
 		s.fixValues = append(s.fixValues, fixVal)
 	}

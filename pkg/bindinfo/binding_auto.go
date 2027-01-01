@@ -16,12 +16,14 @@ package bindinfo
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/util"
@@ -105,14 +107,18 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 
 	var generatedPlans []*BindingPlanInfo
 	if !byDigest {
+		sctx, isSCtx := stmtSCtx.(sessionctx.Context)
+		if !isSCtx {
+			return nil, errors.New("the current PlanContext cannot be converted to sessionctx.Context")
+		}
 		vars := stmtSCtx.GetSessionVars()
 		charset, collation := vars.GetCharsetInfo()
-		generatedPlans, err = ba.planGenerator.Generate(vars.CurrentDB, sqlOrDigest, charset, collation, vars.EnableRedactLog)
+		generatedPlans, err = ba.planGenerator.Generate(sctx, vars.CurrentDB, sqlOrDigest, charset, collation)
 		if err != nil {
 			return nil, err
 		}
 		if analyze {
-			if err := ba.runToGetExecInfo(generatedPlans); err != nil {
+			if err := ba.runToGetExecInfo(generatedPlans, vars.SelectLimit); err != nil {
 				return nil, err
 			}
 		}
@@ -128,7 +134,9 @@ func (ba *bindingAuto) ExplorePlansForSQL(stmtSCtx base.PlanContext, sqlOrDigest
 }
 
 // runToGetExecInfo runs these plans to get their execution info.
-func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
+// selectLimit is the caller's sql_select_limit. The plans were generated under it and may have a
+// Limit that the statement text does not, so the statements must run with that limit as well.
+func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo, selectLimit uint64) error {
 	// TODO: support setting timeout
 	// TODO: support killing since this process might be very time-consuming.
 	for _, plan := range plans {
@@ -145,7 +153,11 @@ func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
 			}(vars.CurrentDB, vars.UsePlanBaselines)
 			vars.CurrentDB = plan.Binding.Db
 			vars.UsePlanBaselines = false
-			_, _, err := execRows(sctx, plan.BindSQL)
+			execSQL, err := sqlUnderSelectLimit(plan.BindSQL, plan.Binding.Charset, plan.Binding.Collation, selectLimit)
+			if err != nil {
+				return err
+			}
+			_, _, err = execRows(sctx, execSQL)
 			if err != nil {
 				return err
 			}
@@ -167,6 +179,39 @@ func (ba *bindingAuto) runToGetExecInfo(plans []*BindingPlanInfo) error {
 		}
 	}
 	return nil
+}
+
+// sqlUnderSelectLimit returns the statement with the LIMIT that sql_select_limit adds to it in a
+// user session (see TryAddExtraLimit in the planner). An internal session ignores sql_select_limit,
+// so the limit has to be part of the statement text it executes.
+func sqlUnderSelectLimit(sql, charset, collation string, selectLimit uint64) (string, error) {
+	if selectLimit == math.MaxUint64 {
+		return sql, nil
+	}
+	stmt, err := parser.New().ParseOneStmt(sql, charset, collation)
+	if err != nil {
+		return "", err
+	}
+	limit := &ast.Limit{Count: ast.NewValueExpr(selectLimit, "", "")}
+	switch x := stmt.(type) {
+	case *ast.SelectStmt:
+		if x.Limit != nil || x.SelectIntoOpt != nil {
+			return sql, nil
+		}
+		x.Limit = limit
+	case *ast.SetOprStmt:
+		if x.Limit != nil {
+			return sql, nil
+		}
+		x.Limit = limit
+	default:
+		return sql, nil
+	}
+	var sb strings.Builder
+	if err := stmt.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)); err != nil {
+		return "", err
+	}
+	return sb.String(), nil
 }
 
 // getBindingPlanInfo retrieves the binding plan info for the given SQL or digest.

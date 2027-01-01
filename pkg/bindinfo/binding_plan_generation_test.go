@@ -109,9 +109,39 @@ func TestStartState(t *testing.T) {
 	}
 	fixes := []uint64{fixcontrol.Fix44855, fixcontrol.Fix45132, fixcontrol.Fix52869}
 
-	state, err := getStartState(vars, fixes, 0)
+	state, err := getStartState(variable.NewSessionVars(nil), vars, fixes, 0)
 	require.NoError(t, err)
-	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,OFF,1000,OFF")
+	require.Equal(t, state.Encode(), "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,,1000,")
+
+	// 44855 and 52869 start unset, and the first step turns them on.
+	v, err := adjustFix(fixcontrol.Fix52869, fixUnset)
+	require.NoError(t, err)
+	require.Equal(t, "ON", v)
+
+	// The start state takes the values the session has set. A fix-control value the optimizer
+	// cannot parse is read as the default.
+	sessVars := variable.NewSessionVars(nil)
+	sessVars.IndexScanCostFactor = 5
+	sessVars.EnableSemiJoinRewrite = true
+	sessVars.OptimizerFixControl = map[uint64]string{fixcontrol.Fix44855: "on", fixcontrol.Fix45132: "abc"}
+	state, err = getStartState(sessVars, vars, fixes, 0)
+	require.NoError(t, err)
+	require.Equal(t, state.Encode(), "5.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,true,on,1000,")
+	v, err = adjustFix(fixcontrol.Fix44855, "on")
+	require.NoError(t, err)
+	require.Equal(t, "OFF", v)
+	// The state carries the session's value as it is, whatever characters it has.
+	sessVars.OptimizerFixControl[fixcontrol.Fix44855] = " a,b "
+	sessVars.OptimizerFixControl[fixcontrol.Fix44262] = "OFF"
+	state, err = getStartState(sessVars, vars, fixes, 0)
+	require.NoError(t, err)
+	require.Equal(t, map[uint64]string{fixcontrol.Fix44855: " a,b ", fixcontrol.Fix45132: "1000", fixcontrol.Fix44262: "OFF"},
+		fixControlUnderState(state, sessVars.OptimizerFixControl))
+	sessVars.OptimizerFixControl[fixcontrol.Fix44855] = "on"
+	sessVars.OptimizerFixControl[fixcontrol.Fix45132] = "40"
+	state, err = getStartState(sessVars, vars, fixes, 0)
+	require.NoError(t, err)
+	require.Equal(t, "40", state.fixValues[1])
 }
 
 func TestExploreVarsRegistry(t *testing.T) {
@@ -126,7 +156,7 @@ func TestExploreVarsRegistry(t *testing.T) {
 		require.IsTypef(t, ev.def, ev.adjust(ev.def), name)
 		names = append(names, name)
 	}
-	_, err := getStartState(names, nil, 0)
+	_, err := getStartState(variable.NewSessionVars(nil), names, nil, 0)
 	require.NoError(t, err)
 
 	// Whatever plan generation changes on a pooled session is put back afterwards.
