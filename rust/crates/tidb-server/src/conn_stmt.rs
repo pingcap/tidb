@@ -138,11 +138,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
         // Go reads `stmt.BoundParams()` and then calls `stmt.Reset()`
         // whatever happened, so a rejected execute consumes the long data and
         // closes the cursor.
-        let bound_params = if statement.bound_params.iter().any(Option::is_some) {
-            statement.bound_params.iter_mut().map(Option::take).collect()
-        } else {
-            Vec::new()
-        };
+        let bound_params = std::mem::take(&mut statement.bound_params);
         statement.clear_bound_params(ctx);
         drop(statement.cursor.take());
         if let Some(error) = long_data_error {
@@ -451,11 +447,10 @@ pub(crate) struct ConnectionPreparedStatement {
     /// statement as a row container.
     cursor: Option<CursorResultSet>,
     /// The `COM_STMT_SEND_LONG_DATA` buffer for each parameter, indexed by
-    /// parameter ID: Go's `TiDBStatement.boundParams`, allocated
-    /// `make([][]byte, paramCount)` at prepare time
-    /// (`pkg/server/driver_tidb.go:358`). `None` is Go's nil slice -- "this
-    /// parameter was never sent as long data" -- and is what makes an empty
-    /// bound buffer distinguishable from an unbound one.
+    /// parameter ID: Go's `TiDBStatement.boundParams`. `None` is Go's nil
+    /// slice -- "this parameter was never sent as long data" -- and is what
+    /// makes an empty bound buffer distinguishable from an unbound one. No
+    /// entries at all until a parameter is sent as long data.
     bound_params: Vec<Option<Vec<u8>>>,
     /// Number of long-data bytes currently charged to the connection's
     /// session tracker for this statement.
@@ -474,7 +469,7 @@ impl ConnectionPreparedStatement {
             return Some(tidb_sqlkiller::memory_exceed_for_query(session.connection_id()).into());
         }
         let too_large = self.bound_params_too_large
-            || self.bound_params.iter().any(Option::is_some) && {
+            || !self.bound_params.is_empty() && {
                 let limit = session.max_allowed_packet().unwrap_or(DEFAULT_MAX_ALLOWED_PACKET);
                 self.bound_params.iter().flatten().any(|bound| bound.len() > limit)
             };
@@ -482,17 +477,20 @@ impl ConnectionPreparedStatement {
     }
 
     /// Go `for i := range ts.boundParams { ts.boundParams[i] = nil }`.
-    /// The vector keeps its prepare-time length; only the buffers go.
     fn clear_bound_params<S: QuerySession>(&mut self, session: &mut S) {
         if self.bound_long_data_bytes > 0 {
             session.release_long_data(self.bound_long_data_bytes);
             self.bound_long_data_bytes = 0;
         }
-        for slot in &mut self.bound_params {
-            *slot = None;
-        }
+        self.bound_params.clear();
         self.bound_params_mem_quota_exceeded = false;
         self.bound_params_too_large = false;
+    }
+
+    /// The buffer slot of a parameter the statement has.
+    fn bound_param(&mut self, parameter_id: usize) -> &mut Option<Vec<u8>> {
+        self.bound_params.resize(self.statement.parameter_count(), None);
+        &mut self.bound_params[parameter_id]
     }
 }
 
@@ -550,7 +548,7 @@ impl PreparedStatementRegistry {
         if is_show {
             let mut state = ProtocolSessionStates::default();
             for (&id, prepared) in &self.statements {
-                if prepared.bound_params.iter().any(Option::is_some) {
+                if !prepared.bound_params.is_empty() {
                     state.cannot_migrate = Some("prepared statements have bound params");
                     break;
                 }
@@ -662,7 +660,7 @@ impl PreparedStatementRegistry {
             statement_id,
             ConnectionPreparedStatement {
                 database: String::new(),
-                bound_params: vec![None; statement.parameter_count()],
+                bound_params: Vec::new(),
                 bound_long_data_bytes: 0,
                 bound_params_mem_quota_exceeded: false,
                 bound_params_too_large: false,
@@ -742,12 +740,10 @@ impl PreparedStatementRegistry {
             .statements
             .get(&statement_id)
             .ok_or(AppendParamError::UnknownStatement)?;
-        let current_len = statement
-            .bound_params
-            .get(parameter_id)
-            .ok_or(AppendParamError::ParameterOutOfRange)?
-            .as_ref()
-            .map_or(0, Vec::len);
+        if parameter_id >= statement.statement.parameter_count() {
+            return Err(AppendParamError::ParameterOutOfRange);
+        }
+        let current_len = statement.bound_params.get(parameter_id).and_then(Option::as_ref).map_or(0, Vec::len);
 
         // Go treats an empty chunk as an explicit empty-string binding. It
         // runs this branch before either sticky overflow flag is consulted.
@@ -756,16 +752,11 @@ impl PreparedStatementRegistry {
                 .statements
                 .get_mut(&statement_id)
                 .expect("statement was present above");
-            if let Some(buffer) = statement.bound_params[parameter_id].as_mut() {
-                let released = i64::try_from(buffer.len()).unwrap_or(i64::MAX);
-                if released > 0 {
-                    session.release_long_data(released);
-                    statement.bound_long_data_bytes =
-                        statement.bound_long_data_bytes.saturating_sub(released);
-                }
-                buffer.clear();
-            } else {
-                statement.bound_params[parameter_id] = Some(Vec::new());
+            statement.bound_param(parameter_id).get_or_insert_default().clear();
+            let released = i64::try_from(current_len).unwrap_or(i64::MAX);
+            if released > 0 {
+                session.release_long_data(released);
+                statement.bound_long_data_bytes = statement.bound_long_data_bytes.saturating_sub(released);
             }
             return Ok(());
         }
@@ -804,8 +795,7 @@ impl PreparedStatementRegistry {
             session.release_long_data(chunk_size);
             return Ok(());
         }
-        let buffer = statement.bound_params[parameter_id].get_or_insert_with(Vec::new);
-        buffer.extend_from_slice(chunk);
+        statement.bound_param(parameter_id).get_or_insert_default().extend_from_slice(chunk);
         statement.bound_long_data_bytes =
             statement.bound_long_data_bytes.saturating_add(chunk_size);
         Ok(())
