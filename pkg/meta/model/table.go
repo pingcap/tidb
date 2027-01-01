@@ -313,6 +313,18 @@ func (t *TableInfo) Clone() *TableInfo {
 		nt.Affinity = t.Affinity.Clone()
 	}
 	nt.StorageClassTransitions = slices.Clone(t.StorageClassTransitions)
+<<<<<<< HEAD
+=======
+	if t.MaterializedViewBase != nil {
+		nt.MaterializedViewBase = t.MaterializedViewBase.Clone()
+	}
+	if t.MaterializedView != nil {
+		nt.MaterializedView = t.MaterializedView.Clone()
+	}
+	if t.MaterializedViewLog != nil {
+		nt.MaterializedViewLog = t.MaterializedViewLog.Clone()
+	}
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 
 	return &nt
 }

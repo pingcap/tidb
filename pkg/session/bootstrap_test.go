@@ -1936,9 +1936,15 @@ func TestVersionedBootstrapSchemas(t *testing.T) {
 	})
 	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL)
 	require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
+<<<<<<< HEAD
 		return meta.NewMutator(txn).SetNextGenBootTableVersion(meta.MaskingPolicyNextGenBootTableVersion)
 	}))
 	require.NoError(t, bootstrapNextGenSchemas(store))
+=======
+		return meta.NewMutator(txn).SetNextGenBootTableVersion(meta.MaterializedViewNextGenBootTableVersion)
+	}))
+	require.NoError(t, bootstrapSchemas(store))
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	require.NoError(t, kv.RunInNewTxn(ctx, store, true, func(_ context.Context, txn kv.Transaction) error {
 		m := meta.NewMutator(txn)
 		ver, err := m.GetNextGenBootTableVersion()

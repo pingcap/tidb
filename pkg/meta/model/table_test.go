@@ -227,6 +227,36 @@ func TestStorageClassTransitionsJSONIncludesAfterSeconds(t *testing.T) {
 			expected := fmt.Sprintf(`[{"tier":"IA","after_days":30,"after_seconds":%d}]`, seconds)
 			require.JSONEq(t, expected, string(fields["storage_class_transitions"]))
 		}
+<<<<<<< HEAD
+=======
+	}
+}
+
+func TestTableInfoCloneStorageClassTransitions(t *testing.T) {
+	tblInfo := &TableInfo{
+		StorageClassTransitions: []StorageClassTransitRule{{Tier: StorageClassTierIA, AfterDays: 30}},
+		Partition: &PartitionInfo{Definitions: []PartitionDefinition{{
+			ID:                      1,
+			StorageClassTransitions: []StorageClassTransitRule{{Tier: StorageClassTierIA, AfterDays: 7}},
+		}}},
+	}
+
+	cloned := tblInfo.Clone()
+	cloned.StorageClassTransitions[0].Tier = StorageClassTierStandard
+	cloned.Partition.Definitions[0].StorageClassTransitions[0].Tier = StorageClassTierStandard
+
+	require.Equal(t, StorageClassTierIA, tblInfo.StorageClassTransitions[0].Tier)
+	require.Equal(t, StorageClassTierIA, tblInfo.Partition.Definitions[0].StorageClassTransitions[0].Tier)
+}
+
+func TestMaterializedViewInfoClone(t *testing.T) {
+	info := &MaterializedViewInfo{
+		BaseTableIDs:                    []int64{1, 2},
+		SQLContent:                      "select 1",
+		DefinitionDivPrecisionIncrement: 4,
+		DefinitionTimeZone:              TimeZoneLocation{Name: "UTC"},
+		RefreshScheduleTimeZone:         TimeZoneLocation{Name: "Asia/Shanghai"},
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	}
 }
 

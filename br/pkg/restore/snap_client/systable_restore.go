@@ -129,6 +129,16 @@ var unRecoverableTable = map[string]map[string]struct{}{
 		// TiDB internal timers.
 		"tidb_timers": {},
 
+<<<<<<< HEAD
+=======
+		// MV maintenance metadata uses cluster-local table IDs and TSOs, so it
+		// cannot be meaningfully restored into another cluster.
+		"tidb_mview_refresh_info":  {},
+		"tidb_mlog_purge_info":     {},
+		"tidb_mview_refresh_hist":  {},
+		"tidb_mview_refresh_alert": {},
+		"tidb_mlog_purge_hist":     {},
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 		// Storage-class transition history uses cluster-local table IDs and TSOs.
 		"tidb_storage_class_transition_history": {},
 

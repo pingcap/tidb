@@ -276,5 +276,9 @@ func TestNextgenBootstrap(t *testing.T) {
 		}
 	}
 	require.EqualValues(t, 2, reservedSchemaCnt)
+<<<<<<< HEAD
 	require.EqualValues(t, 61, reservedTableCnt)
+=======
+	require.EqualValues(t, 66, reservedTableCnt)
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 }

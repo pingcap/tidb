@@ -112,10 +112,13 @@ func (l *ownerListener) OnBecomeOwner() {
 		eventPublishStore:             l.ddl.eventPublishStore,
 		storageClassTransitionManager: l.ddl.storageClassTransitionManager,
 		storageClassTransitionReadyCh: make(chan struct{}),
+<<<<<<< HEAD
 		storageClassIntervalRecalculator: &storageClassIntervalRecalculator{
 			infoCache: l.ddl.infoCache,
 			executor:  l.ddlExecutor,
 		},
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 
 		ddlCtx:         l.ddl.ddlCtx,
 		ddlJobNotifyCh: l.jobSubmitter.ddlJobNotifyCh,
@@ -154,9 +157,12 @@ type jobScheduler struct {
 	storageClassTransitionManager *storageClassTransitionManager
 	storageClassTransitionReady   atomic.Bool
 	storageClassTransitionReadyCh chan struct{}
+<<<<<<< HEAD
 	// storageClassIntervalRecalculator runs separately from the transition
 	// poller so a slow round does not delay transition progress.
 	storageClassIntervalRecalculator *storageClassIntervalRecalculator
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 
 	// those fields are created or initialized on start
 	reorgWorkerPool      *workerPool
@@ -210,6 +216,7 @@ func (s *jobScheduler) start() {
 			}
 		})
 	}
+<<<<<<< HEAD
 	// Unlike the transition poller, recalculation only submits DDL jobs, so it
 	// runs in both kernels; the jobs stage TiKV transitions only in next-gen.
 	if s.storageClassIntervalRecalculator != nil {
@@ -221,6 +228,8 @@ func (s *jobScheduler) start() {
 			}
 		})
 	}
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 }
 
 func (s *jobScheduler) close() {

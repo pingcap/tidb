@@ -20,7 +20,10 @@ import (
 	"fmt"
 
 	"github.com/pingcap/errors"
+<<<<<<< HEAD
 	"github.com/pingcap/tidb/pkg/config"
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -219,7 +222,11 @@ func (w *worker) onModifyTableEngineAttribute(jobCtx *jobContext, job *model.Job
 		}
 		if jobCtx.deferStorageClassTransitionStaging {
 			jobCtx.pendingStorageClassTransitions = append(jobCtx.pendingStorageClassTransitions, pending)
+<<<<<<< HEAD
 		} else if err := pending.stage(jobCtx.stepCtx, w.sess, jobCtx.storageClassTransitionManager); err != nil {
+=======
+		} else if err := pending.stage(jobCtx.stepCtx, w.sess); err != nil {
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 			return ver, errors.Trace(err)
 		}
 	}
@@ -252,7 +259,11 @@ func checkpointStorageClassTransitionStep(se *sess.Session, txn kv.Transaction, 
 	if !kerneltype.IsNextGen() {
 		return nil
 	}
+<<<<<<< HEAD
 	stagesHistory := job.Type == model.ActionModifyEngineAttribute || job.Type == model.ActionRecalculateStorageClassInterval
+=======
+	stagesHistory := job.Type == model.ActionModifyEngineAttribute
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 	if job.Type == model.ActionMultiSchemaChange && job.MultiSchemaInfo != nil {
 		for _, sub := range job.MultiSchemaInfo.SubJobs {
 			if sub.Type == model.ActionModifyEngineAttribute {
@@ -337,12 +348,18 @@ func prepareExplicitStorageClassTransition(
 func (pending pendingStorageClassTransition) stage(
 	ctx context.Context,
 	se *sess.Session,
+<<<<<<< HEAD
 	manager *storageClassTransitionManager,
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 ) error {
 	err := stageStorageClassTransitions(
 		ctx,
 		se,
+<<<<<<< HEAD
 		manager,
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 		pending.tblInfo,
 		pending.old,
 		pending.schemaVersion,
@@ -358,7 +375,11 @@ func (pending pendingStorageClassTransition) stage(
 
 func (w *worker) flushPendingStorageClassTransitions(jobCtx *jobContext) error {
 	for _, pending := range jobCtx.pendingStorageClassTransitions {
+<<<<<<< HEAD
 		if err := pending.stage(jobCtx.stepCtx, w.sess, jobCtx.storageClassTransitionManager); err != nil {
+=======
+		if err := pending.stage(jobCtx.stepCtx, w.sess); err != nil {
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 			return errors.Trace(err)
 		}
 	}

@@ -134,7 +134,10 @@ func TestStorageClassTransitionCacheKeepsLastObservation(t *testing.T) {
 			StatusValid:       true,
 			StartTime:         model.TSConvert2Time(1234),
 			PhysicalTableIDs:  []int64{11, 12},
+<<<<<<< HEAD
 			schemaVersion:     9,
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 			startTS:           1234,
 		},
 	}
@@ -144,7 +147,10 @@ func TestStorageClassTransitionCacheKeepsLastObservation(t *testing.T) {
 			Direction:        storageClassDirectionToIA,
 			StartTime:        model.TSConvert2Time(1234),
 			PhysicalTableIDs: []int64{11, 12},
+<<<<<<< HEAD
 			schemaVersion:    9,
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 			startTS:          1234,
 		},
 	}
@@ -155,6 +161,7 @@ func TestStorageClassTransitionCacheKeepsLastObservation(t *testing.T) {
 	require.Equal(t, uint64(4), transition.TotalReplicas)
 	require.Equal(t, uint64(3), transition.CompletedReplicas)
 	require.Equal(t, 0.75, transition.Progress)
+<<<<<<< HEAD
 
 	observed, ok := manager.cachedObservation(operation)
 	require.True(t, ok)
@@ -201,6 +208,8 @@ func TestStorageClassTransitionCacheKeepsLastObservation(t *testing.T) {
 	var noOwner *storageClassTransitionManager
 	_, ok = noOwner.cachedObservation(operation)
 	require.False(t, ok)
+=======
+>>>>>>> c767f6fd8c0 (ddl, infoschema: expose TiKV storage class transition status (#70660))
 }
 
 func TestStorageClassTransitionStatusesUseCurrentNames(t *testing.T) {
