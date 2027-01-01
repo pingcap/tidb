@@ -1187,8 +1187,17 @@ func TestCleanupStaleServerAndOwnerInfo(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Kvs, 1, "new server info should be registered")
 
-	for _, assumedCaller := range []bool{true, false} {
-		t.Run(fmt.Sprintf("assumed caller=%t", assumedCaller), func(t *testing.T) {
+	for _, testCase := range []struct {
+		name          string
+		assumedCaller bool
+		assumedMember bool
+		bootstrapOnly bool
+	}{
+		{name: "assumed caller", assumedCaller: true},
+		{name: "assumed member", assumedMember: true},
+		{name: "bootstrap-only caller", bootstrapOnly: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
 			scopedClient, err := cluster.NewClientV3(0)
 			require.NoError(t, err)
 			defer scopedClient.Close()
@@ -1196,7 +1205,7 @@ func TestCleanupStaleServerAndOwnerInfo(t *testing.T) {
 
 			member := staleInfo.Clone()
 			member.ID = "existing-member"
-			if !assumedCaller {
+			if testCase.assumedMember {
 				member.AssumedKeyspace = "target-ks"
 			}
 			memberBuf, err := member.Marshal()
@@ -1209,14 +1218,35 @@ func TestCleanupStaleServerAndOwnerInfo(t *testing.T) {
 			require.NoError(t, err)
 
 			caller := NewSyncer("registering-member", func() uint64 { return 1 }, scopedClient, nil)
-			if assumedCaller {
+			if testCase.assumedCaller {
 				caller = NewCrossKSSyncer("registering-member", func() uint64 { return 1 }, scopedClient, nil, "target-ks")
+			}
+			if testCase.bootstrapOnly {
+				caller = NewSyncer("registering-member", func() uint64 { return 1 }, scopedClient, nil,
+					WithDisableRPC(), WithoutStatusEndpointClaim(), WithoutSQLAddressRegistration())
+				// Keep both the values and leases of an existing server's topology intact.
+				keys := []string{"/topology/tidb/1.1.1.1:4000/info", "/topology/tidb/1.1.1.1:4000/ttl"}
+				for _, key := range keys {
+					_, err = scopedClient.Put(ctx, key, "live-server")
+					require.NoError(t, err)
+				}
+				require.NoError(t, caller.NewTopologySessionAndStoreServerInfo(ctx))
+				require.NoError(t, caller.StoreTopologyInfo(ctx))
+				require.NoError(t, caller.updateTopologyAliveness(ctx))
+				caller.RemoveTopologyInfo()
+				for _, key := range keys {
+					value, lease := requireEtcdKV(ctx, t, scopedClient, key)
+					require.Equal(t, "live-server", value)
+					require.Zero(t, lease)
+				}
+				require.True(t, caller.GetLocalServerInfo().IsDisableRPC())
+				require.Empty(t, caller.endpointClaim.key)
 			}
 			defer caller.RevokeSession()
 			require.NoError(t, caller.NewSessionAndStoreServerInfo(ctx))
 
-			// A cross-keyspace participant sharing an address is not evidence
-			// of a native process restart, in either registration direction.
+			// A non-serving participant sharing an address is not evidence
+			// of a native process restart.
 			requireServerInfoKey(ctx, t, scopedClient, memberPath)
 			ownerID, _ := requireEtcdKV(ctx, t, scopedClient, ownerKey)
 			require.Equal(t, member.ID, ownerID)

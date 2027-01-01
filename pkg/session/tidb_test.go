@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -42,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -246,6 +248,48 @@ func TestGlobalVariableInitDomainSkipsStatusEndpointClaim(t *testing.T) {
 	require.Len(t, serverInfoResp.Kvs, 1)
 	require.NotZero(t, claimResp.Kvs[0].Lease)
 	require.Equal(t, serverInfoResp.Kvs[0].Lease, claimResp.Kvs[0].Lease)
+
+	t.Run("bootstrap-only preserves live server", func(t *testing.T) {
+		liveInfo := dom.InfoSyncer().ServerInfoSyncer().GetLocalServerInfo().Clone()
+		liveInfo.ID = "existing-server"
+		liveInfoBuf, err := liveInfo.Marshal()
+		require.NoError(t, err)
+		dom.Close()
+		dom = nil
+		config.UpdateGlobal(func(conf *config.Config) {
+			conf.BootstrapOnlyMode = true
+		})
+
+		liveKeys := map[string]string{
+			serverinfo.ServerInformationPath + "/" + liveInfo.ID: string(liveInfoBuf),
+			ddlutil.DDLOwnerKey + "/existing-server":             liveInfo.ID,
+			claimKey:                                             liveInfo.ID,
+			"/topology/tidb/127.0.0.1:4000/info":                 `{"version":"live-server"}`,
+			"/topology/tidb/127.0.0.1:4000/ttl":                  "live-ttl",
+		}
+		for key, value := range liveKeys {
+			_, err = etcdClient.Put(ctx, key, value, clientv3.WithLease(claimLease.ID))
+			require.NoError(t, err)
+		}
+		checkLiveKeys := func() {
+			for key, value := range liveKeys {
+				resp, err := etcdClient.Get(ctx, key)
+				require.NoError(t, err)
+				if assert.Len(t, resp.Kvs, 1, key) {
+					assert.Equal(t, value, string(resp.Kvs[0].Value), key)
+					assert.EqualValues(t, claimLease.ID, resp.Kvs[0].Lease, key)
+				}
+			}
+		}
+		dom, err = BootstrapSession(mockStore)
+		require.NoError(t, err)
+		assert.True(t, dom.InfoSyncer().ServerInfoSyncer().GetLocalServerInfo().IsDisableRPC())
+		checkLiveKeys()
+		assert.Len(t, recorded.FilterMessage("advertised status endpoint already has an active claim").All(), 1)
+		dom.Close()
+		dom = nil
+		checkLiveKeys()
+	})
 }
 
 func TestSysSessionPoolGoroutineLeak(t *testing.T) {
