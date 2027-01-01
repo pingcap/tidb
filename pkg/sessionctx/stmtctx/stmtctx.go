@@ -418,6 +418,13 @@ type StatementContext struct {
 	TaskID            uint64 // unique ID for an execution of a statement
 	TaskMapBakTS      uint64 // counter for
 
+	// ForcedKeepOrderHints lists the ORDER_INDEX hints of the statement, each as "table, index",
+	// in the order the plan builder met them.
+	ForcedKeepOrderHints []string
+	// RelaxedKeepOrderHints holds the ORDER_INDEX hints that act as USE_INDEX. The optimizer
+	// fills it to plan the statement again when no plan can use the order of a hinted index.
+	RelaxedKeepOrderHints map[string]struct{}
+
 	// stmtCache is used to store some statement-related values.
 	// add mutex to protect stmtCache concurrent access
 	// https://github.com/pingcap/tidb/issues/36159

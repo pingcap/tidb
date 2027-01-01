@@ -456,14 +456,13 @@ explain format='brief' select /*+ order_index(t_varchar, idx_name_prefix) */ * f
 # 2) choose normal keep-order index
 explain format='brief' select /*+ order_index(t_no_prefix, idx_name) */ * from t_no_prefix order by name limit 5;
 
-# 3) cannot satisfy keep order requirement
--- error 1815
+# 3) cannot satisfy keep order requirement: ORDER_INDEX is applied as USE_INDEX
 explain format='brief' select /*+ order_index(t_no_prefix, idx_name) */ * from t_no_prefix order by data limit 5;
 
 # ==========================================
 # Section 9.2: ORDER_INDEX + DISABLE
 # 1) normal keep-order index still works
-# 2) cannot keep order -> invalid task
+# 2) cannot keep order -> ORDER_INDEX is applied as USE_INDEX
 # ==========================================
 
 set @@tidb_opt_partial_ordered_index_for_topn = 'DISABLE';
@@ -471,8 +470,7 @@ set @@tidb_opt_partial_ordered_index_for_topn = 'DISABLE';
 # 1) normal keep-order index
 explain format='brief' select /*+ order_index(t_no_prefix, idx_name) */ * from t_no_prefix order by name limit 5;
 
-# 2) prefix index cannot be used as keep-order index in DISABLE mode
--- error 1815
+# 2) prefix index cannot be used as keep-order index in DISABLE mode: ORDER_INDEX is applied as USE_INDEX
 explain format='brief' select /*+ order_index(t_varchar, idx_name_prefix) */ * from t_varchar order by name limit 5;
 
 # ==========================================

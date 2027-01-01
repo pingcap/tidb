@@ -17,10 +17,11 @@ create table thp (a int, primary key(a)) partition by hash(a) partitions 4;
 create table thh (a int, b int, key(a)) partition by hash(a) partitions 4;
 create definer='root'@'localhost' view v as select * from t1 where a<10 order by a limit 1;
 create definer='root'@'localhost' view v1 as select * from t where a<10 order by a limit 1;
--- error 1815
+# No operator uses the order of the index: ORDER_INDEX is applied as USE_INDEX, with a warning.
+--enable_warnings
 explain format='plan_tree' select /*+ order_index(t1, idx_a) */ * from t1 where a<10 limit 1;
--- error 1815
 explain format='plan_tree' select /*+ order_index(t, primary) */ * from t where a<10 limit 1;
+--disable_warnings
 analyze table th;
 analyze table thp;
 analyze table thh;
@@ -245,3 +246,49 @@ explain format = 'brief' select /*+ INDEX_LOOKUP_PUSH_DOWN(t1, idx_a) */ * from 
 explain format = 'brief' select /*+ INDEX_LOOKUP_PUSH_DOWN(t1, idx_b) */ * from t1 where b=3;
 --disable_warnings
 
+
+# ORDER_INDEX when no operator can use the order of the index: the statement used to fail with
+# "Can't find a proper physical plan". The hint now chooses the index and a warning is raised.
+drop table if exists probe, build;
+create table probe(id bigint primary key, a int not null, b int not null, key iba(b, a));
+create table build(a int not null, c int not null);
+insert into probe values (1, 1, 30), (2, 2, 20), (3, 3, 10), (4, 9, 5);
+insert into build values (1, 1), (2, 2), (3, 3), (3, 4);
+--enable_warnings
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+# The order is still used where a plan can use it, without a warning.
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p order by p.b limit 2;
+--disable_warnings
+
+# The same fallback for a partitioned table, UPDATE, DELETE and a prepared statement.
+--enable_warnings
+explain format = 'brief' select /*+ order_index(thh, a) */ * from thh where a < 10 limit 1;
+explain format = 'brief' update /*+ order_index(p iba) */ probe p set p.a = p.a + 1 where p.b < 10;
+explain format = 'brief' delete /*+ order_index(p iba) */ from probe p where p.b < 10;
+prepare st from 'select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2';
+execute st;
+execute st;
+# The next statement of the session keeps the order again, without a warning.
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p order by p.b limit 2;
+--disable_warnings
+
+# A binding whose ORDER_INDEX hint cannot be honoured can be created and is used.
+create session binding for select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2 using select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+select @@last_plan_from_binding;
+drop session binding for select p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+
+# Two ORDER_INDEX hints, only one of which cannot be honoured: the other still forces its order.
+--enable_warnings
+explain format = 'brief' (select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2) union all (select /*+ order_index(q iba) */ q.b from probe q order by q.b limit 2);
+# With the alternative logical plan rounds.
+set tidb_opt_enable_alternative_logical_plans = on;
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+set tidb_opt_enable_alternative_logical_plans = default;
+# An error that ORDER_INDEX does not cause is returned as it is.
+set tidb_isolation_read_engines = 'tiflash';
+-- error 1815
+explain format = 'brief' select /*+ order_index(p iba) */ p.b from probe p where p.a in (select t.a from build t) order by p.b limit 2;
+set tidb_isolation_read_engines = default;
+--disable_warnings
