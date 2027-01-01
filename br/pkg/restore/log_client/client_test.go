@@ -2661,6 +2661,23 @@ func TestRepairIngestIndexWithForeignKey(t *testing.T) {
 		require.Equal(t, childTableInfo.ForeignKeys[0].Name, newChildTableInfo.ForeignKeys[0].Name)
 		require.NotEqual(t, childTableInfo.ForeignKeys[0].ID, newChildTableInfo.ForeignKeys[0].ID)
 	}
+
+	// TiCDC reads the original query from the finished job, including after
+	// a checkpoint retry. Check the marker at that boundary.
+	seen := make(map[model.ActionType]bool)
+	for _, row := range tk.MustQuery("SELECT job_meta FROM mysql.tidb_ddl_history").Rows() {
+		var job model.Job
+		require.NoError(t, job.Decode([]byte(row[0].(string))))
+		if job.SchemaName != "test" || (job.TableName != "child" && job.TableName != "parent") {
+			continue
+		}
+		switch job.Type {
+		case model.ActionDropIndex, model.ActionAddIndex, model.ActionDropForeignKey, model.ActionAddForeignKey:
+			require.True(t, strings.HasPrefix(job.Query, "/*br:repair-index*/ ALTER TABLE "), job.Query)
+			seen[job.Type] = true
+		}
+	}
+	require.Len(t, seen, 4)
 }
 
 type mockRawKVClient struct {
