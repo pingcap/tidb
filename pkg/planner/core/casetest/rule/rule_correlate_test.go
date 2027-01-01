@@ -624,4 +624,9 @@ func TestCorrelateLimitedSubqueryKeepsRows(t *testing.T) {
 		require.NotContains(t, fmt.Sprint(row), "TableDual")
 	}
 	tk.MustQuery("select * from t1 where a in (select a from t2 limit 5)").Sort().Check(testkit.Rows("1 1", "2 2"))
+
+	// The inner TopN must pick the same rows for every outer key, even when
+	// the correlate round runs predicate pushdown again.
+	tk.MustQuery("select a from t1 where a in (select a from t2 order by b desc limit 1)").Check(testkit.Rows("2"))
+	tk.MustQuery("select a from t1 where a in (select a from t2 order by b desc limit 1 offset 1)").Check(testkit.Rows("1"))
 }

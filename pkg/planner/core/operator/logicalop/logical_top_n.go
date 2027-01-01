@@ -72,7 +72,13 @@ func (lt *LogicalTopN) ReplaceExprColumns(replace map[string]*expression.Column)
 
 // HashCode inherits BaseLogicalPlan.LogicalPlan.<0th> implementation.
 
-// PredicatePushDown inherits BaseLogicalPlan.LogicalPlan.<1st> implementation.
+// PredicatePushDown implements base.LogicalPlan.<1st> interface.
+func (lt *LogicalTopN) PredicatePushDown(predicates []expression.Expression) ([]expression.Expression, base.LogicalPlan, error) {
+	// Like Limit, TopN must choose its rows before applying predicates from above.
+	// The correlate round can rerun predicate pushdown after TopN pushdown.
+	_, _, err := lt.BaseLogicalPlan.PredicatePushDown(nil)
+	return predicates, lt, err
+}
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
 // If any expression can view as a constant in execution stage, such as correlated column, constant,
