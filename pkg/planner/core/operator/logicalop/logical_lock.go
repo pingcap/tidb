@@ -88,13 +88,8 @@ func (p *LogicalLock) PruneColumns(parentUsedCols []*expression.Column) (base.Lo
 
 // PushDownTopN implements the base.LogicalPlan.<5th> interface.
 func (p *LogicalLock) PushDownTopN(topNLogicalPlan base.LogicalPlan) base.LogicalPlan {
-	var topN *LogicalTopN
-	if topNLogicalPlan != nil {
-		topN = topNLogicalPlan.(*LogicalTopN)
-	}
-	if topN != nil {
-		p.Children()[0] = p.Children()[0].PushDownTopN(topN)
-	}
+	// Even without an outer TopN, the child may contain a LIMIT of its own.
+	p.Children()[0] = p.Children()[0].PushDownTopN(topNLogicalPlan)
 	return p.Self()
 }
 
