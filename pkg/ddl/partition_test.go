@@ -368,6 +368,7 @@ func TestExchangePartitionRecovery(t *testing.T) {
 				assert.False(t, job.IsRollingback(), "cleanup must bypass forward database reads")
 				// A missing nonpartitioned database must stop this attempt before validation.
 				if tc.failDB == "missing" && dbID == ptDB.ID && readFailures == 1 && job.ErrorCount == 0 {
+					assert.Fail(t, "continued after missing database")
 					*err = errors.New("continued after missing database")
 					return
 				}
@@ -419,6 +420,9 @@ func TestExchangePartitionRecovery(t *testing.T) {
 				case job.IsCancelling():
 					cancelling = true
 					assert.Equal(t, tc.readFailures, job.ErrorCount)
+					if assert.NotNil(t, job.Error) {
+						assert.Equal(t, tc.wantErr, int(job.Error.Code()))
+					}
 				case job.IsRollingback():
 					if assert.NotNil(t, job.Error) {
 						assert.Equal(t, tc.wantErr, int(job.Error.Code()))
