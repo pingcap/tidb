@@ -145,7 +145,7 @@ func (h *Helper) GetMvccByEncodedKeyWithTS(encodedKey kv.Key, startTS uint64) (*
 		kvResp, err := h.Store.SendReq(bo, tikvReq, keyLocation.Region, time.Minute)
 		if err != nil {
 			logutil.BgLogger().Warn("get MVCC by encoded key failed",
-				zap.Stringer("encodeKey", encodedKey),
+				zap.String("encodeKey", redact.Key(encodedKey)),
 				zap.Reflect("region", keyLocation.Region),
 				zap.Stringer("keyLocation", keyLocation),
 				zap.Reflect("kvResp", kvResp),
@@ -167,7 +167,7 @@ func (h *Helper) GetMvccByEncodedKeyWithTS(encodedKey kv.Key, startTS uint64) (*
 		mvccResp := kvResp.Resp.(*kvrpcpb.MvccGetByKeyResponse)
 		if errMsg := mvccResp.GetError(); errMsg != "" {
 			logutil.BgLogger().Warn("get MVCC by encoded key failed",
-				zap.Stringer("encodeKey", encodedKey),
+				zap.String("encodeKey", redact.Key(encodedKey)),
 				zap.Reflect("region", keyLocation.Region),
 				zap.Stringer("keyLocation", keyLocation),
 				zap.Reflect("kvResp", kvResp),
@@ -177,7 +177,7 @@ func (h *Helper) GetMvccByEncodedKeyWithTS(encodedKey kv.Key, startTS uint64) (*
 		if mvccResp.Info == nil {
 			errMsg := "Invalid mvcc response result, the info field is nil"
 			logutil.BgLogger().Warn(errMsg,
-				zap.Stringer("encodeKey", encodedKey),
+				zap.String("encodeKey", redact.Key(encodedKey)),
 				zap.Reflect("region", keyLocation.Region),
 				zap.Stringer("keyLocation", keyLocation),
 				zap.Reflect("kvResp", kvResp))
@@ -252,7 +252,7 @@ func (h *Helper) GetMvccByStartTs(startTS uint64, startKey, endKey kv.Key) (*Mvc
 		curRegion, err := h.RegionCache.LocateKey(bo, startKey)
 		if err != nil {
 			logutil.BgLogger().Error("get MVCC by startTS failed", zap.Uint64("txnStartTS", startTS),
-				zap.Stringer("startKey", startKey), zap.Error(err))
+				zap.String("startKey", redact.Key(startKey)), zap.Error(err))
 			return nil, derr.ToTiDBErr(err)
 		}
 
@@ -264,7 +264,7 @@ func (h *Helper) GetMvccByStartTs(startTS uint64, startKey, endKey kv.Key) (*Mvc
 		if err != nil {
 			logutil.BgLogger().Error("get MVCC by startTS failed",
 				zap.Uint64("txnStartTS", startTS),
-				zap.Stringer("startKey", startKey),
+				zap.String("startKey", redact.Key(startKey)),
 				zap.Reflect("region", curRegion.Region),
 				zap.Stringer("curRegion", curRegion),
 				zap.Reflect("kvResp", kvResp),
@@ -275,7 +275,7 @@ func (h *Helper) GetMvccByStartTs(startTS uint64, startKey, endKey kv.Key) (*Mvc
 		if err := data.GetRegionError(); err != nil {
 			logutil.BgLogger().Warn("get MVCC by startTS failed",
 				zap.Uint64("txnStartTS", startTS),
-				zap.Stringer("startKey", startKey),
+				zap.String("startKey", redact.Key(startKey)),
 				zap.Reflect("region", curRegion.Region),
 				zap.Stringer("curRegion", curRegion),
 				zap.Reflect("kvResp", kvResp),
@@ -286,7 +286,7 @@ func (h *Helper) GetMvccByStartTs(startTS uint64, startKey, endKey kv.Key) (*Mvc
 		if len(data.GetError()) > 0 {
 			logutil.BgLogger().Error("get MVCC by startTS failed",
 				zap.Uint64("txnStartTS", startTS),
-				zap.Stringer("startKey", startKey),
+				zap.String("startKey", redact.Key(startKey)),
 				zap.Reflect("region", curRegion.Region),
 				zap.Stringer("curRegion", curRegion),
 				zap.Reflect("kvResp", kvResp),

@@ -42,6 +42,7 @@ import (
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"go.uber.org/zap"
 )
 
@@ -599,8 +600,8 @@ func splitForOneSubtask(
 		}
 		logutil.Logger(ctx).Debug("kv range as subtask",
 			zap.String("kvGroup", kvGroup),
-			zap.String("startKey", hex.EncodeToString(startKey)),
-			zap.String("endKey", hex.EncodeToString(endKey)),
+			zap.String("startKey", redact.Key(startKey)),
+			zap.String("endKey", redact.Key(endKey)),
 			zap.Int("dataFiles", len(dataFiles)),
 			zap.Int("rangeJobKeys", len(interiorRangeJobKeys)),
 			zap.Int("regionSplitKeys", len(interiorRegionSplitKeys)),

@@ -16,7 +16,6 @@ package ingest
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -33,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/util/intest"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
 	"go.uber.org/zap"
@@ -439,8 +439,8 @@ func (s *CheckpointManager) afterImport() error {
 
 	if s.importedKeyLowWatermark.Cmp(s.flushedKeyLowWatermark) > 0 {
 		s.logger.Warn("lower watermark of flushed key is less than imported key",
-			zap.String("flushed", hex.EncodeToString(s.flushedKeyLowWatermark)),
-			zap.String("imported", hex.EncodeToString(s.importedKeyLowWatermark)),
+			zap.String("flushed", redact.Key(s.flushedKeyLowWatermark)),
+			zap.String("imported", redact.Key(s.importedKeyLowWatermark)),
 		)
 		return errors.Errorf("flushed key is less than imported key")
 	}
@@ -535,8 +535,8 @@ func (s *CheckpointManager) resumeOrInitCheckpoint() error {
 			}
 		}
 		s.logger.Info("resume checkpoint",
-			zap.String("flushed key low watermark", hex.EncodeToString(s.flushedKeyLowWatermark)),
-			zap.String("imported key low watermark", hex.EncodeToString(s.importedKeyLowWatermark)),
+			zap.String("flushed key low watermark", redact.Key(s.flushedKeyLowWatermark)),
+			zap.String("imported key low watermark", redact.Key(s.importedKeyLowWatermark)),
 			zap.Int64("physical table ID", cp.PhysicalID),
 			zap.String("previous instance", cp.InstanceAddr),
 			zap.String("current instance", s.instanceAddr),
@@ -582,8 +582,8 @@ func (s *CheckpointManager) updateCheckpointImpl() error {
 		logFunc = s.logger.With(zap.Error(err)).Error
 	}
 	logFunc("update checkpoint",
-		zap.String("local checkpoint", hex.EncodeToString(checkpoint.LocalSyncKey)),
-		zap.String("global checkpoint", hex.EncodeToString(checkpoint.GlobalSyncKey)),
+		zap.String("local checkpoint", redact.Key(checkpoint.LocalSyncKey)),
+		zap.String("global checkpoint", redact.Key(checkpoint.GlobalSyncKey)),
 		zap.Int("flushed keys", checkpoint.LocalKeyCount),
 		zap.Int("imported keys", checkpoint.GlobalKeyCount),
 		zap.Int64("global physical ID", checkpoint.PhysicalID),

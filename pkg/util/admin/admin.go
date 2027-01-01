@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	decoder "github.com/pingcap/tidb/pkg/util/rowDecoder"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"go.uber.org/zap"
@@ -219,10 +220,12 @@ func iterRecords(sessCtx sessionctx.Context, retriever kv.Retriever, t table.Tab
 		return nil
 	}
 
-	logutil.BgLogger().Debug("record",
-		zap.Stringer("startKey", startKey),
-		zap.Stringer("key", it.Key()),
-		zap.Binary("value", it.Value()))
+	if logutil.BgLogger().Core().Enabled(zap.DebugLevel) {
+		logutil.BgLogger().Debug("record",
+			zap.String("startKey", redact.Key(startKey)),
+			zap.String("key", redact.Key(it.Key())),
+			zap.String("value", redact.Key(it.Value())))
+	}
 	rowDecoder, err := makeRowDecoder(t, sessCtx)
 	if err != nil {
 		return err
