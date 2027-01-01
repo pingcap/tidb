@@ -550,6 +550,36 @@ pub fn quoted_name(name: &str, ansi: bool) -> String {{
         self.assertEqual(seam({"a/src/lib.rs": trait + fake, "b/src/lib.rs": real + real.replace("Cluster", "Local")}), {})
         self.assertEqual(seam({"a/src/lib.rs": trait + fake, "b/src/lib.rs": real}, {"pkg/a/a.go": "package a\ntype statsDeps interface {\n}\n"}), {})
 
+    def test_a_constructor_spelled_out(self):
+        def longhand(rust):
+            return {key: size for (kind, key), (size, _) in self.copies(rust, {}).items() if kind == "longhand"}
+        field = ("pub struct Field {\n    key: String,\n}\nimpl Field {\n    pub fn new(key: &str, value: Value) -> Field {\n        make(key, value)\n    }\n"
+                 "    pub fn int(key: &str, value: i64) -> Field {\n        Field::new(key, Value::I64(value))\n    }\n}\n")
+        call = "fn log_{0}(id: i64) {{\n    write(&[log::Field::new(\"id\", log::Value::I64(id + {0})), other(id)]);\n}}\n"
+        calls = "".join(map(call.format, range(3)))
+        self.assertEqual(longhand({"a/src/lib.rs": field, "b/src/lib.rs": calls}), {"a::Field::int": 3})
+        # Two calls, a value without a constructor, or another type of that name.
+        self.assertEqual(longhand({"a/src/lib.rs": field, "b/src/lib.rs": "".join(map(call.format, range(2)))}), {})
+        self.assertEqual(longhand({"a/src/lib.rs": field, "b/src/lib.rs": calls.replace("I64(id", "Array(id")}), {})
+        self.assertEqual(longhand({"a/src/lib.rs": field, "b/src/lib.rs": "pub struct Field(u8);\n" + calls}), {})
+
+    def test_a_trait_of_one_type(self):
+        def lone(rust, go={}):
+            return {key: (size, where) for (kind, key), (size, where) in self.copies(rust, go).items() if kind == "lone"}
+        trait = "pub trait StatsWriter {\n    fn save(&self, id: i64);\n    fn clear(&self);\n}\n"
+        given = "impl StatsWriter for {0} {{\n    fn save(&self, id: i64) {{\n        self.0.put(id)\n    }}\n}}\n"
+        one = "pub struct HandleWriter(Pool);\n" + given.format("HandleWriter")
+        self.assertEqual(lone({"a/src/lib.rs": trait + one}), {"a::StatsWriter": (2, "a/src/lib.rs:1 HandleWriter")})
+        # A type of a crate above, a second type, methods for a type of another crate, a type parameter, or a Go interface.
+        generic = one.replace("HandleWriter(", "HandleWriter<W>(").replace("impl StatsWriter for HandleWriter", "impl<'a, W: Writer> StatsWriter for HandleWriter<W>")
+        self.assertEqual(lone({"a/src/lib.rs": trait + generic}), {})
+        lifetime = one.replace("HandleWriter(", "HandleWriter<'a>(").replace("impl StatsWriter for HandleWriter", "impl<'a> StatsWriter for HandleWriter<'a>")
+        self.assertEqual(lone({"a/src/lib.rs": trait + lifetime}), {"a::StatsWriter": (2, "a/src/lib.rs:1 HandleWriter")})
+        self.assertEqual(lone({"a/src/lib.rs": trait, "b/src/lib.rs": one}), {})
+        self.assertEqual(lone({"a/src/lib.rs": trait + one + one.replace("HandleWriter", "FileWriter")}), {})
+        self.assertEqual(lone({"a/src/lib.rs": trait + given.format("Vec<i64>")}), {})
+        self.assertEqual(lone({"a/src/lib.rs": trait + one}, {"pkg/a/a.go": "package a\ntype StatsWriter interface {\n}\n"}), {})
+
     def test_files_about_generated_columns_are_product_code(self):
         rust = {"a/src/generated_column.rs": COMPARE.format(name="compare", trim="trim", decode="decode", weigh="weigh", order="Ordering"),
                 "a/src/lib.rs": "mod generated_column;\n"}

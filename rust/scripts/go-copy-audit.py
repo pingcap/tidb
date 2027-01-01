@@ -138,6 +138,15 @@ seam    a trait with one implementation in the product and another in tests,
         what the test sees, so a wrong product implementation passes. Call the
         type; keep a trait only where Go has the interface or the crate below
         cannot name the type. The size is the number of the trait's methods.
+lone    a trait that one type of its own crate implements and nothing else, tests
+        included, and no Go interface of its name: the callers can take the type,
+        as Go's do. Not a trait that gives methods to a type of another crate, nor one
+        that hides a type parameter.
+        The size is the number of the trait's methods.
+longhand a call spells out what a constructor of the type already does: with
+        `fn int(key, value) -> Field { Field::new(key, Value::I64(value)) }`,
+        three or more `Field::new(k, Value::I64(v))` elsewhere. Go calls
+        `zap.Int64`. The size is the number of calls.
 double  a function or `impl` of 50 tokens or more in test code, most of which (60%
         in runs of 20) is written in another test file too: a helper, a mock or
         a whole test. A test stays beside the code it tests; a helper moves to the
@@ -175,7 +184,7 @@ ROOT = os.path.dirname(HERE)
 CRATES = os.path.join(ROOT, "crates")
 CLIENT = os.path.join(ROOT, "third_party/tikv-client-rs")
 BASELINE = os.path.join(ROOT, "docs/parity/go-copy.tsv")
-KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "seam", "double")
+KINDS = ("code", "same", "near", "tiny", "words", "list", "type", "mirror", "proto", "owner", "cast", "enum", "rows", "match", "fill", "port", "name", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "seam", "lone", "longhand", "double")
 RUN, RUN_IN_ONE_CRATE, RUN_NAMES = 40, 100, 8
 # `same`: the smallest body, and how many method names, macros and numbers it needs.
 SAME_FLOOR, SAME_MARKS = 30, 4
@@ -996,6 +1005,9 @@ def hidden():
             yield f"{crate}::{name}/{trait}", len(missed), f"{place} {' '.join(sorted(missed))}"
 
 
+# An `impl` over a type parameter.
+GENERIC_IMPL = re.compile(r"\s*impl ?<(?:'\w+(?::[^,>]*)?,? ?)*\w")
+LOCAL_TYPE = re.compile(r'\b(?:struct|enum)\s+(\w+)')
 GO_INTERFACE = re.compile(r'^\s*(?:type\s+)?(\w+)(?:\[[^\]\n]*\])?\s+interface\s*\{', re.M)
 
 
@@ -1010,15 +1022,23 @@ def go_interfaces(tree):
 
 
 def seams(interfaces):
-    """(trait, number of methods, place and fakes) of the traits that one product type and some fakes implement."""
+    """(kind, trait, number of methods, place and fakes) of the traits that one product type implements,
+    alone (`lone`: a type of the trait's crate) or beside some fakes (`seam`)."""
     declared, real, alias = collections.defaultdict(list), collections.Counter(), {}
+    types, by = set(), {}
     for path, _, code in itertools.chain(sources(CRATES), sources(CLIENT)):
         alias.update((other, trait) for line in IMPORT.findall(code) for trait, other in re.findall(r'(\w+)\s+as\s+([A-Z]\w*)', line))
         if FOR_TESTS.search(path):
             continue
         for m in TRAIT.finditer(code):
             declared[m.group(1)].append((path, code, m.start(1), m.end() - 1))
-        real.update(implemented(m.group(0)) for m in TRAIT_IMPL.finditer(code))
+        crate = path.split(os.sep)[0]
+        types.update((crate, name) for name in LOCAL_TYPE.findall(code))
+        for m in TRAIT_IMPL.finditer(code):
+            real[implemented(m.group(0))] += 1
+            header = re.sub(r'\s+', ' ', m.group(0))
+            if (of := SELF_TYPE.search(header)) and not GENERIC_IMPL.match(header):
+                by[implemented(m.group(0))] = crate, of.group(1).split('::')[-1]
     every = collections.Counter()
     for root in (CRATES, CLIENT):
         for path in shape.files(root, ".rs", {"target", "generated"}):
@@ -1028,9 +1048,12 @@ def seams(interfaces):
             counts[trait] += counts.pop(other, 0) if other != trait else 0
     for trait, places in declared.items():
         path, code, name, start = places[0]
-        if len(places) == 1 and real[trait] == 1 and every[trait] > 1 and trait.lower() not in interfaces:
-            yield f"{path.split(os.sep)[0]}::{trait}", sum(1 for _ in methods(code, start)), \
-                f"{path}:{code.count(chr(10), 0, name) + 1} fakes: {every[trait] - 1}"
+        if len(places) != 1 or real[trait] != 1 or trait.lower() in interfaces:
+            continue
+        crate, fakes = path.split(os.sep)[0], every[trait] - 1
+        if fakes or by.get(trait, ("",))[0] == crate and by[trait] in types:
+            yield "seam" if fakes else "lone", f"{crate}::{trait}", sum(1 for _ in methods(code, start)), \
+                f"{path}:{code.count(chr(10), 0, name) + 1} " + (f"fakes: {fakes}" if fakes else by[trait][1])
 
 
 # As `HAND`, for the helpers of test code: (helper, home, code).
@@ -1047,6 +1070,68 @@ DOUBLE_SHARE = 0.6
 DOUBLE_SHARED = 100
 TEST_ITEM = re.compile(r'^( *)(?:pub(?:\([^)]*\))? )?(?:(?:unsafe |async |const )*fn (\w+)|impl\b[^\n{;]*)', re.M)
 TEST_TOKEN = re.compile(r'[A-Za-z_]\w*|\d[\w.]*|"[^"\n]*"|[^\s\w]')
+
+
+CALL = re.compile(r'\b([A-Z]\w+)::(\w+)\(')
+VARIANT = re.compile(r'&?(?:\w+::)*([A-Z]\w*::[A-Z]\w*)\(')
+
+# A parameter, as it is or converted to the variant's type.
+HANDED = re.compile(r'::\w+\(&?\w+(?:\.(?:try_)?into\(\)|\.to_(?:owned|string|vec)\(\))?(?:\.unwrap_or\([\w:]+\))?\)$')
+
+def arguments(code, at):
+    """The arguments of the call whose bracket opens at `at`, and its end."""
+    depth, start, found = 0, at + 1, []
+    for m in re.compile(r'[][(){},]').finditer(code, at):
+        depth += (m.group(0) in '([{') - (m.group(0) in ')]}')
+        if depth == 1 and m.group(0) == ',' or depth == 0:
+            found.append(re.sub(r'\s+', '', code[start:m.start()]))
+            start = m.end()
+        if depth == 0:
+            break
+    # The last one is empty after a comma; a text is blank in `code`.
+    return found if found[-1] else found[:-1], start
+
+
+def longhand():
+    """(constructor, number of calls, places) of the calls that spell a constructor out."""
+    made, calls, types = {}, collections.defaultdict(list), collections.defaultdict(set)
+    for path, _, code in sources(CRATES):
+        crate = path.split(os.sep)[0]
+        for m in LOCAL_TYPE.finditer(code):
+            types[m.group(1)].add(crate)
+        own = []
+        for m in IMPL.finditer(code):
+            header = re.match(r"\s*impl\s+(\w+)\s*\{$", re.sub(r'\s+', ' ', m.group(0)))
+            if not header:
+                continue
+            of = header.group(1)
+            for name, at, body in methods(code, m.end() - 1):
+                start = code.find('{', at) if body else -1
+                if start < 0:
+                    continue
+                end = shape.close(code, start)
+                call = re.match(rf'\s*(?:Self|{of})::(\w+)\(', code[start + 1:end])
+                given = re.findall(r'(\w+)\s*:', code[at:start].split('->')[0])
+                if not call or 'self' in code[at:start]:
+                    continue
+                values, close = arguments(code, start + call.end())
+                wrapped = [(n, v.group(1)) for n, value in enumerate(values) if (v := VARIANT.match(value))]
+                if code[close:end].strip(' \n}') or len(wrapped) != 1 or not HANDED.search(values[wrapped[0][0]]) or any(value not in given for n, value in enumerate(values) if n != wrapped[0][0]):
+                    continue
+                own.append((start, end))
+                made[of, call.group(1), *wrapped[0]] = (crate, f"{of}::{name}")
+        for m in CALL.finditer(code):
+            if not any(start < m.start() < end for start, end in own):
+                values, _ = arguments(code, m.end() - 1)
+                for n, value in enumerate(values):
+                    if v := VARIANT.match(value):
+                        if arguments(value, v.end() - 1)[1] == len(value):
+                            calls[m.group(1), m.group(2), n, v.group(1)].append((crate, f"{path}:{code.count(chr(10), 0, m.start()) + 1}"))
+    for key, (home, name) in made.items():
+        # A type of that name in the caller's own crate is another one.
+        places = [place for crate, place in calls[key] if crate == home or crate not in types[key[0]]]
+        if len(places) >= 3:
+            yield f"{home}::{name}", len(places), " ".join(places[:3])
 
 
 def test_blocks(bounds):
@@ -1922,8 +2007,11 @@ def copies(tree):
         found["relay", name] = size_so_far + size, f"{where} {place}".strip()
     for name, size, place in hidden():
         found["hidden", name] = size, place
-    for name, size, place in seams(interfaces):
-        found["seam", name] = size, place
+    for kind, name, size, place in seams(interfaces):
+        found[kind, name] = size, place
+
+    for name, size, places in longhand():
+        found["longhand", name] = size, places
 
     for name, size, places in doubles():
         found["double", name] = size, " ".join(places)
@@ -1945,7 +2033,7 @@ def copies(tree):
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
     for (kind, key), (size, where) in list(found.items()):
-        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "seam", "double"):
+        if kind not in ("type", "mirror", "proto", "owner", "cast", "enum", "match", "fill", "text", "again", "part", "idiom", "hand", "std", "twin", "idle", "dead", "unmade", "spare", "relay", "hidden", "seam", "lone", "longhand", "double"):
             sides = [go for place in where.split() if (go := ported[place])]
             if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
                 del found[kind, key]
