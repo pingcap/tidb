@@ -609,8 +609,13 @@ func (b *builtinInetAtonSig) evalInt(ctx EvalContext, row chunk.Row) (int64, boo
 	if err != nil || isNull {
 		return 0, true, err
 	}
+	// An empty string does not represent an IPv4 address. Match the
+	// constant-expression path and return NULL for this invalid input.
+	if len(val) == 0 {
+		return 0, true, nil
+	}
 	// ip address should not end with '.'.
-	if len(val) == 0 || val[len(val)-1] == '.' {
+	if val[len(val)-1] == '.' {
 		return 0, false, errWrongValueForType.GenWithStackByArgs("string", val, "inet_aton")
 	}
 
