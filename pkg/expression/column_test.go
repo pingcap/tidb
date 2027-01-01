@@ -116,6 +116,16 @@ func TestColumn(t *testing.T) {
 		resolvedExpr, ok = ambiguousTargetCol.ResolveIndicesByVirtualExpr(ctx.GetEvalCtx(), NewSchema(prefixCol, exactMatchedCol))
 		require.True(t, ok)
 		require.Equal(t, 1, resolvedExpr.(*Column).Index)
+
+		// The same column can be in the schema twice, first as a prefix.
+		prefixCol = exactMatchedCol.Clone().(*Column)
+		prefixCol.IsPrefix = true
+		resolvedExpr, ok = exactMatchedCol.ResolveIndicesByVirtualExpr(ctx.GetEvalCtx(), NewSchema(prefixCol, exprOnlyMatchedCol, exactMatchedCol))
+		require.True(t, ok)
+		require.Equal(t, 2, resolvedExpr.(*Column).Index)
+		resolvedExpr, ok = exactMatchedCol.ResolveIndicesByVirtualExpr(ctx.GetEvalCtx(), NewSchema(prefixCol, exprOnlyMatchedCol))
+		require.True(t, ok)
+		require.Equal(t, 0, resolvedExpr.(*Column).Index)
 	})
 }
 

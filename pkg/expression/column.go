@@ -736,15 +736,15 @@ func (col *Column) ResolveIndicesByVirtualExpr(ctx EvalContext, schema *Schema) 
 }
 
 func (col *Column) resolveIndicesByVirtualExpr(ctx EvalContext, schema *Schema) bool {
+	// Different expression indexes may create hidden generated columns with the same
+	// virtual expression. Prefer the exact column ID when it exists; only fall back
+	// to expression equality when the selected schema has no exact column match.
+	if idx := schema.ColumnIndex(col); idx != -1 {
+		col.Index = idx
+		return true
+	}
 	fallbackIdx := -1
 	for i, c := range schema.Columns {
-		if c.EqualColumn(col) {
-			col.Index = i
-			return true
-		}
-		// Different expression indexes may create hidden generated columns with the same
-		// virtual expression. Prefer the exact column ID when it exists; only fall back
-		// to expression equality when the selected schema has no exact column match.
 		// A prefix column of an index only has a part of the value, so prefer a complete one.
 		if (fallbackIdx == -1 || (schema.Columns[fallbackIdx].IsPrefix && !c.IsPrefix)) && c.EqualByExprAndID(ctx, col) {
 			fallbackIdx = i

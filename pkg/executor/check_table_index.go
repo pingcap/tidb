@@ -554,9 +554,13 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	checksumCols := indexColNames
 	if idxInfo.HasIncludeColumns() {
 		// concat_ws skips NULL, so (NULL, 'x') and ('x', NULL) need something else to differ in.
+		// A string can contain the separator, so its length is needed to know where it ends.
 		checksumCols = slices.Clone(indexColNames)
 		for i, col := range checkCols {
-			if !mysql.HasNotNullFlag(tblMeta.Columns[col.Offset].GetFlag()) {
+			tblCol := tblMeta.Columns[col.Offset]
+			if tblCol.FieldType.EvalType() == types.ETString {
+				checksumCols = append(checksumCols, fmt.Sprintf("ifnull(length(%s), -1)", indexColNames[i]))
+			} else if !mysql.HasNotNullFlag(tblCol.GetFlag()) {
 				checksumCols = append(checksumCols, fmt.Sprintf("isnull(%s)", indexColNames[i]))
 			}
 		}

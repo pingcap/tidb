@@ -538,32 +538,48 @@ func TestRecoverIndexWithStoredGeneratedColumn(t *testing.T) {
 	}
 }
 
-func TestCheckTableFindsSwappedNull(t *testing.T) {
-	tk, store := newKit(t)
-	tk.MustExec("create table t (id int primary key, a int, b varchar(10), c varchar(10), index i(a) include (b, c))")
-	tk.MustExec("insert into t values (1, 1, null, 'x')")
-	prefixOf := func() kv.Key {
+func TestCheckTableFindsStaleIncludedValues(t *testing.T) {
+	for _, c := range []struct{ colType, stale, current string }{
+		{"varchar(10)", "null, 'x'", "'x', null"},
+		// The joined values are equal, because they contain the separator of the checksum.
+		{"varbinary(10)", "0x780279, 0x7a", "0x78, 0x79027a"},
+		{"varchar(10)", "'x\x02y', 'z'", "'x', 'y\x02z'"},
+		{"varchar(10)", "'', null", "null, ''"},
+	} {
+		tk, store := newKit(t)
+		tk.MustExec(fmt.Sprintf("create table t (id int primary key, a int, b %[1]s, c %[1]s, index i(a) include (b, c))", c.colType))
+		tk.MustExec("insert into t values (1, 1, " + c.stale + ")")
 		info := getTable(t, tk, "t").Meta()
-		return tablecodec.EncodeTableIndexPrefix(info.ID, info.Indices[0].ID)
-	}
-	first := func(txn kv.Transaction) (kv.Key, []byte) {
-		it, err := txn.Iter(prefixOf(), prefixOf().PrefixNext())
+		prefix := tablecodec.EncodeTableIndexPrefix(info.ID, info.Indices[0].ID)
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		it, err := txn.Iter(prefix, prefix.PrefixNext())
 		require.NoError(t, err)
 		require.True(t, it.Valid())
-		return it.Key().Clone(), bytes.Clone(it.Value())
+		key, old := it.Key().Clone(), bytes.Clone(it.Value())
+		require.NoError(t, txn.Rollback())
+		tk.MustExec("replace into t values (1, 1, " + c.current + ")")
+		tk.MustExec("admin check table t")
+		txn, err = store.Begin()
+		require.NoError(t, err)
+		require.NoError(t, txn.Set(key, old))
+		require.NoError(t, txn.Commit(context.Background()))
+		for _, fast := range []string{"on", "off"} {
+			tk.MustExec("set tidb_enable_fast_table_check = " + fast)
+			require.Error(t, tk.ExecToErr("admin check table t"), "%s %s", c.stale, fast)
+		}
 	}
-	txn, err := store.Begin()
-	require.NoError(t, err)
-	key, old := first(txn)
-	tk.MustExec("update t set b = 'x', c = null")
-	txn, err = store.Begin()
-	require.NoError(t, err)
-	tk.MustExec("admin check table t")
-	require.NoError(t, txn.Set(key, old))
-	require.NoError(t, txn.Commit(context.Background()))
+}
+
+func TestCheckTableWithIncludedTypes(t *testing.T) {
+	tk, _ := newKit(t)
+	tk.MustExec(`create table t (id int primary key, a varchar(10) collate utf8mb4_general_ci, b varchar(10) charset gbk, c enum('x', 'y'),
+		d set('x', 'y'), e json, f bit(10), g datetime, h decimal(10, 2), j blob, k char(5) charset latin1, l binary(5), index i(a) include (*))`)
+	tk.MustExec(`insert into t values (1, 'A ', '中文', 'x', 'x,y', '{"k": "v"}', 5, '2026-01-01', 1.20, 'b', 'k', 'l'),
+		(2, null, null, null, null, null, null, null, null, null, null, null), (3, '', '', 'y', '', '[]', 0, '2026-01-02', 0, '', '', '')`)
 	for _, fast := range []string{"on", "off"} {
 		tk.MustExec("set tidb_enable_fast_table_check = " + fast)
-		require.Error(t, tk.ExecToErr("admin check table t"), fast)
+		tk.MustExec("admin check table t")
 	}
 }
 
@@ -832,4 +848,24 @@ func TestSkylinePruningComparesIncludedFilters(t *testing.T) {
 	tk.MustExec("analyze table t all columns")
 	plan := fmt.Sprint(tk.MustQuery("explain select d from t where a = 1 and b = 77 and abs(c) = 1").Rows())
 	require.Contains(t, plan, "index:ix(")
+}
+
+func TestPrefixAndFullValueWithEqualExpression(t *testing.T) {
+	tk, _ := newKit(t)
+	cols := "id int, c int, a varchar(20), d int, g1 int as (c + 1), g2 int as (c + 1), "
+	for i, keys := range []string{
+		"primary key (id), index i(c, a(1)) include (a, g1)",
+		"primary key (a) clustered, index i(c, a(1)) include (g1)",
+		// The full value is in the handle. This needs no INCLUDE.
+		"primary key (a) clustered, index i(c, a(1), g1)",
+	} {
+		tbl := fmt.Sprintf("t%d", i)
+		tk.MustExec("create table " + tbl + " (" + cols + keys + ")")
+		tk.MustExec("insert into " + tbl + " (id, c, a, d) values (1, 1, 'abcd', 5), (2, 1, 'axyz', 6)")
+		// g2 is read from g1, so the whole filter is resolved by expression. It must not use the prefix of a.
+		for _, cond := range []string{"(a = 'abcd' or g2 = 99)", "(concat(a, '') = 'abcd' or g2 = 99)"} {
+			tk.MustQuery("select id, d from " + tbl + " use index(i) where c = 1 and " + cond).Check(testkit.Rows("1 5"))
+			tk.MustQuery("select a from " + tbl + " use index(i) where c = 1 and " + cond).Check(testkit.Rows("abcd"))
+		}
+	}
 }
