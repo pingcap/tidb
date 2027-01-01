@@ -2163,9 +2163,12 @@ func GetTiDBServerInfo(ctx sessionctx.Context) ([]ServerInfo, error) {
 func FormatTiDBVersion(TiDBVersion string, isDefaultVersion bool) string {
 	var version, nodeVersion string
 
+	// isDefaultVersion is about the current node, another node may still have set the config 'ServerVersion'.
+	_, releaseVersion, isDefaultFormat := strings.Cut(TiDBVersion, mysql.VersionSeparator)
+
 	// The user hasn't set the config 'ServerVersion'.
-	if isDefaultVersion {
-		nodeVersion = TiDBVersion[strings.Index(TiDBVersion, "TiDB-")+len("TiDB-"):]
+	if isDefaultVersion && isDefaultFormat {
+		nodeVersion = releaseVersion
 		if len(nodeVersion) > 0 && nodeVersion[0] == 'v' {
 			nodeVersion = nodeVersion[1:]
 		}

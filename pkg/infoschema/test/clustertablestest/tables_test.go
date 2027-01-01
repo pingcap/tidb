@@ -787,6 +787,9 @@ func TestFormatVersion(t *testing.T) {
 		{"5.7.25-TiDB-v4.0.0-beta-446-g5268094af", "4.0.0-beta-446-g5268094af", true},
 		{"5.7.25-TiDB-", "", true},
 		{"5.7.25-TiDB-v4.0.0-TiDB-446", "4.0.0-TiDB-446", true},
+		// not in the default format, so it's set by the user on another node
+		{"8.0.18", "8.0.18", true},
+		{"5.7.25-TiDB", "5.7.25-TiDB", true},
 		// userset
 		{"8.0.18", "8.0.18", false},
 		{"5.7.25-TiDB", "5.7.25-TiDB", false},
