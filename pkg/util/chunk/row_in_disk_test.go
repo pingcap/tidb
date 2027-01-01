@@ -479,3 +479,208 @@ func testReaderWithCacheNoFlush(t *testing.T) {
 	require.Len(t, testData, readCnt)
 	require.Equal(t, []byte(testData), data[:10])
 }
+
+// testGetRowLength checks that the row length derived from two adjacent offset
+// entries matches the row as it was serialized, including at chunk boundaries
+// and for the final row, whose end is the data file's write offset.
+func testGetRowLength(t *testing.T) {
+	fields := []*types.FieldType{
+		types.NewFieldType(mysql.TypeLonglong),
+		types.NewFieldType(mysql.TypeVarString),
+		types.NewFieldType(mysql.TypeLonglong),
+		types.NewFieldType(mysql.TypeVarString),
+	}
+	l := NewDataInDiskByRows(fields)
+	defer func() { require.NoError(t, l.Close()) }()
+
+	// Chunks of differing sizes so that chunk boundaries do not line up with any
+	// particular row index, plus a single-row chunk.
+	chunkSizes := []int{5, 1, 7}
+	var wantLens []int64
+	var wantStrs []string
+	seq := 0
+	for _, numRow := range chunkSizes {
+		chk := NewChunkWithCapacity(fields, numRow)
+		for range numRow {
+			s := strings.Repeat("西瓜", seq%4)
+			chk.AppendInt64(0, int64(seq))
+			chk.AppendString(1, s)
+			if seq%3 == 0 {
+				chk.AppendNull(2)
+			} else {
+				chk.AppendInt64(2, int64(seq))
+			}
+			if seq%5 == 0 {
+				chk.AppendNull(3)
+			} else {
+				chk.AppendString(3, strconv.Itoa(seq))
+			}
+
+			// Independently compute the serialized length: the size list plus the
+			// raw bytes of every non-null column.
+			row := chk.GetRow(chk.NumRows() - 1)
+			rowLen := int64(8 * len(fields))
+			for colIdx := range fields {
+				if !row.IsNull(colIdx) {
+					rowLen += int64(len(row.GetRaw(colIdx)))
+				}
+			}
+			wantLens = append(wantLens, rowLen)
+			wantStrs = append(wantStrs, s)
+			seq++
+		}
+		require.NoError(t, l.Add(chk))
+	}
+	require.Equal(t, len(wantLens), l.Len())
+
+	var totalLen int64
+	globalIdx := 0
+	for chkIdx, numRow := range chunkSizes {
+		for rowIdx := range numRow {
+			off, rowLen, err := l.getOffsetAndRowLen(uint32(chkIdx), uint32(rowIdx))
+			require.NoError(t, err)
+			require.Equalf(t, totalLen, off, "chunk %d row %d offset", chkIdx, rowIdx)
+			require.Equalf(t, wantLens[globalIdx], rowLen, "chunk %d row %d length", chkIdx, rowIdx)
+
+			// The row must also still decode to the values that were written.
+			got, err := l.GetRow(RowPtr{ChkIdx: uint32(chkIdx), RowIdx: uint32(rowIdx)})
+			require.NoError(t, err)
+			require.Equalf(t, int64(globalIdx), got.GetInt64(0), "chunk %d row %d col0", chkIdx, rowIdx)
+			require.Equalf(t, wantStrs[globalIdx], got.GetString(1), "chunk %d row %d col1", chkIdx, rowIdx)
+			require.Equalf(t, globalIdx%3 == 0, got.IsNull(2), "chunk %d row %d col2 null", chkIdx, rowIdx)
+			require.Equalf(t, globalIdx%5 == 0, got.IsNull(3), "chunk %d row %d col3 null", chkIdx, rowIdx)
+
+			totalLen += rowLen
+			globalIdx++
+		}
+	}
+	// The lengths must exactly tile the data file, leaving no gap after the last row.
+	require.Equal(t, l.dataFile.offWrite, totalLen)
+}
+
+func TestDataInDiskByRowsGetRowLength(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Security.SpilledFileEncryptionMethod = config.SpilledFileEncryptionMethodPlaintext
+	})
+	testGetRowLength(t)
+}
+
+func TestDataInDiskByRowsGetRowLengthWithEncrypt(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Security.SpilledFileEncryptionMethod = config.SpilledFileEncryptionMethodAES128CTR
+	})
+	testGetRowLength(t)
+}
+
+// BenchmarkDataInDiskByRowsGetRowAndAppendToChunk reads single rows the way the
+// probe side of a spilled join does, reusing one destination chunk so that the
+// result is not dominated by allocating a chunk per row.
+func BenchmarkDataInDiskByRowsGetRowAndAppendToChunk(b *testing.B) {
+	for _, numCol := range []int{8, 32} {
+		b.Run(strconv.Itoa(numCol)+"cols", func(b *testing.B) {
+			const numRow = 64
+			fields := make([]*types.FieldType, 0, numCol)
+			for range numCol {
+				fields = append(fields, types.NewFieldType(mysql.TypeLonglong))
+			}
+			src := NewChunkWithCapacity(fields, numRow)
+			for rowIdx := range numRow {
+				for colIdx := range numCol {
+					src.AppendInt64(colIdx, int64(rowIdx*100+colIdx))
+				}
+			}
+			l := NewDataInDiskByRows(fields)
+			defer l.Close()
+			if err := l.Add(src); err != nil {
+				b.Fatal(err)
+			}
+
+			dst := NewChunkWithCapacity(fields, 1024)
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				if dst.IsFull() {
+					dst.Reset()
+				}
+				if _, _, err := l.GetRowAndAppendToChunk(RowPtr{RowIdx: uint32(i % numRow)}, dst); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// testGetRowConcurrentNullFixedColumn reads rows from several goroutines that
+// share one DataInDiskByRows, with a fixed-length column that alternates
+// between NULL and non-NULL. A non-NULL fixed cell feeds col.elemBuf, which
+// outlives the read because AppendNull reads it to pad the fixed-width slot and
+// Chunk.Reset does not clear it, so toRow must not leave elemBuf aliasing the
+// row buffer that GetRowAndAppendToChunk recycles.
+func testGetRowConcurrentNullFixedColumn(t *testing.T) {
+	const numRow = 512
+	fields := []*types.FieldType{
+		types.NewFieldType(mysql.TypeLonglong),
+		types.NewFieldType(mysql.TypeVarString),
+	}
+	chk := NewChunkWithCapacity(fields, numRow)
+	for i := range numRow {
+		if i%2 == 0 {
+			chk.AppendNull(0)
+		} else {
+			chk.AppendInt64(0, int64(i))
+		}
+		chk.AppendString(1, "0123456789abcdef")
+	}
+	l := NewDataInDiskByRows(fields)
+	defer func() { require.NoError(t, l.Close()) }()
+	require.NoError(t, l.Add(chk))
+
+	const concurrency = 8
+	wg := sync.WaitGroup{}
+	wg.Add(concurrency)
+	for w := range concurrency {
+		go func(w int) {
+			defer wg.Done()
+			dst := NewChunkWithCapacity(fields, 64)
+			for round := range 20 {
+				for i := range numRow {
+					if dst.IsFull() {
+						dst.Reset()
+					}
+					idx := (i + w*7 + round) % numRow
+					row, _, err := l.GetRowAndAppendToChunk(RowPtr{RowIdx: uint32(idx)}, dst)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if row.IsNull(0) != (idx%2 == 0) {
+						t.Errorf("row %d: unexpected null state", idx)
+						return
+					}
+					if !row.IsNull(0) && row.GetInt64(0) != int64(idx) {
+						t.Errorf("row %d: got %d", idx, row.GetInt64(0))
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+
+func TestDataInDiskByRowsGetRowConcurrentNullFixedColumn(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Security.SpilledFileEncryptionMethod = config.SpilledFileEncryptionMethodPlaintext
+	})
+	testGetRowConcurrentNullFixedColumn(t)
+}
+
+func TestDataInDiskByRowsGetRowConcurrentNullFixedColumnWithEncrypt(t *testing.T) {
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.Security.SpilledFileEncryptionMethod = config.SpilledFileEncryptionMethodAES128CTR
+	})
+	testGetRowConcurrentNullFixedColumn(t)
+}
