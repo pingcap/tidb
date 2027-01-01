@@ -1624,6 +1624,11 @@ func IsImmutableFunc(expr Expression) bool {
 			}
 		}
 		return true
+	case *Constant:
+		if x.DeferredExpr != nil {
+			return IsImmutableFunc(x.DeferredExpr)
+		}
+		return true
 	default:
 		return true
 	}
