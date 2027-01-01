@@ -2313,6 +2313,8 @@ func (e *ShowExec) fetchShowWarnings(errOnly bool) error {
 		case *terror.Error:
 			sqlErr := terror.ToSQLError(x)
 			e.appendRow([]any{w.Level, int64(sqlErr.Code), sqlErr.Message})
+		case *mysql.SignalError:
+			e.appendRow([]any{w.Level, int64(x.Code), x.Message})
 		default:
 			var err string
 			if warn != nil {

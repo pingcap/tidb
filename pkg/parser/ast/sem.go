@@ -493,6 +493,8 @@ const (
 	SetCommand = "SET"
 	// ShutdownCommand represents SHUTDOWN statement
 	ShutdownCommand = "SHUTDOWN"
+	// SignalCommand represents SIGNAL statement
+	SignalCommand = "SIGNAL"
 	// TraceCommand represents TRACE statement
 	TraceCommand = "TRACE"
 	// TrafficCommand represents TRAFFIC statement
@@ -1315,6 +1317,11 @@ func (n *SetStmt) SEMCommand() string {
 // SEMCommand returns the command string for the statement.
 func (n *ShutdownStmt) SEMCommand() string {
 	return ShutdownCommand
+}
+
+// SEMCommand returns the command string for the statement.
+func (n *SignalStmt) SEMCommand() string {
+	return SignalCommand
 }
 
 // SEMCommand returns the command string for the statement.

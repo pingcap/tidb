@@ -1304,6 +1304,17 @@ func (a *ExecStmt) handleNoDelayExecutor(ctx context.Context, e exec.Executor) (
 	return nil, err
 }
 
+// isSignalExec tells whether e runs SIGNAL, which returns an error on purpose
+// and neither writes nor locks any data.
+func isSignalExec(e exec.Executor) bool {
+	simple, ok := e.(*SimpleExec)
+	if !ok {
+		return false
+	}
+	_, ok = simple.Statement.(*ast.SignalStmt)
+	return ok
+}
+
 func (a *ExecStmt) handlePessimisticDML(ctx context.Context, e exec.Executor) (err error) {
 	sctx := a.Ctx
 	// Do not activate the transaction here.
@@ -1315,9 +1326,11 @@ func (a *ExecStmt) handlePessimisticDML(ctx context.Context, e exec.Executor) (e
 	}
 	vars := sctx.GetSessionVars()
 	txnCtx := vars.TxnCtx
+	// e is nil after an error.
+	isSignal := isSignalExec(e)
 	defer func() {
 		if err != nil && vars.InTxn() && !plannererrors.ErrNotSupportedYet.Equal(err) &&
-			!exeerrors.ErrDeadlock.Equal(err) && !kv.ErrSharedLockLost.Equal(err) &&
+			!exeerrors.ErrDeadlock.Equal(err) && !kv.ErrSharedLockLost.Equal(err) && !isSignal &&
 			(txnCtx.UsedDeferredConstraintCheck.Load() || getPessimisticLazyCheckMode(vars) == table.DupKeyCheckInPrewrite) {
 			// If it's not a retryable error, rollback current transaction instead of rolling back current statement like
 			// in normal transactions, because we cannot locate and rollback the statement that leads to the lock error.

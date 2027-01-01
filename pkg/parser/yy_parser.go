@@ -57,6 +57,10 @@ var (
 	ErrWarnDeprecatedSyntax = terror.ClassParser.NewStd(mysql.ErrWarnDeprecatedSyntax)
 	// ErrWarnDeprecatedSyntaxNoReplacement return when the syntax was deprecated and there is no replacement.
 	ErrWarnDeprecatedSyntaxNoReplacement = terror.ClassParser.NewStd(mysql.ErrWarnDeprecatedSyntaxNoReplacement)
+	// ErrBadSQLState returns for an invalid SQLSTATE value in SIGNAL.
+	ErrBadSQLState = terror.ClassParser.NewStd(mysql.ErrSpBadSQLstate)
+	// ErrDupSignalSet returns for a duplicate condition information item in SIGNAL.
+	ErrDupSignalSet = terror.ClassParser.NewStd(mysql.ErrDupSignalSet)
 	// ErrWrongUsage returns for incorrect usages.
 	ErrWrongUsage = terror.ClassParser.NewStd(mysql.ErrWrongUsage)
 	// ErrWrongDBName returns for incorrect DB name.
@@ -541,4 +545,20 @@ type CharsetClient string
 func (c CharsetClient) ApplyOn(p *Parser) error {
 	p.lexer.client = charset.FindEncoding(string(c))
 	return nil
+}
+
+// isValidSignalSQLState checks a SQLSTATE value used by SIGNAL like MySQL does:
+// it must be five digits or uppercase letters and must not be in the '00'
+// (successful completion) class.
+func isValidSignalSQLState(state string) bool {
+	if len(state) != 5 || state[:2] == "00" {
+		return false
+	}
+	for i := range len(state) {
+		c := state[i]
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
 }

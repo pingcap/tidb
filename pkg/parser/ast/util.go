@@ -46,7 +46,7 @@ func IsReadOnly(node Node, checkGlobalVars bool) bool {
 		return checker.readOnly
 	case *ExplainStmt:
 		return !st.Analyze || IsReadOnly(st.Stmt, checkGlobalVars)
-	case *DoStmt, *ShowStmt:
+	case *DoStmt, *ShowStmt, *SignalStmt:
 		return true
 	case *RecommendIndexStmt:
 		return st.Action == RecommendIndexActionRun || st.Action == RecommendIndexActionReturn

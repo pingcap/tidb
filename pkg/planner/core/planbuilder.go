@@ -858,7 +858,7 @@ func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Pl
 		*ast.GrantRoleStmt, *ast.RevokeRoleStmt, *ast.SetRoleStmt, *ast.SetDefaultRoleStmt, *ast.ShutdownStmt,
 		*ast.RenameUserStmt, *ast.NonTransactionalDMLStmt, *ast.SetSessionStatesStmt, *ast.SetResourceGroupStmt, *ast.CancelDistributionJobStmt,
 		*ast.ImportIntoActionStmt, *ast.CalibrateResourceStmt, *ast.AddQueryWatchStmt, *ast.DropQueryWatchStmt, *ast.DropProcedureStmt,
-		*ast.RepairAffinityTableGroupStmt:
+		*ast.RepairAffinityTableGroupStmt, *ast.SignalStmt:
 		return b.buildSimple(ctx, node.Node.(ast.StmtNode))
 	case ast.DDLNode:
 		if b.ctx.IsCrossKS() {
@@ -992,6 +992,15 @@ func (b *PlanBuilder) buildDo(ctx context.Context, v *ast.DoStmt) (base.Plan, er
 	return proj, nil
 }
 
+// requireRestrictedVariablesAdmin requires the privilege to read or set the
+// system variable if the security enhanced mode hides it.
+func (b *PlanBuilder) requireRestrictedVariablesAdmin(name string) {
+	if sem.IsEnabled() && sem.IsInvisibleSysVar(name) {
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
+	}
+}
+
 func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, error) {
 	defer b.enterMaskedValueContext()()
 	p := &Set{}
@@ -1001,10 +1010,7 @@ func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, 
 			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"SYSTEM_VARIABLES_ADMIN"}, false, err)
 		}
 		varName := strings.ToLower(vars.Name)
-		if sem.IsEnabled() && sem.IsInvisibleSysVar(varName) {
-			err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("RESTRICTED_VARIABLES_ADMIN")
-			b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"RESTRICTED_VARIABLES_ADMIN"}, false, err)
-		}
+		b.requireRestrictedVariablesAdmin(varName)
 		if kerneltype.IsNextGen() && vardef.IsReadOnlyVarInNextGen(varName) {
 			return nil, variable.ErrNotSupportedInNextGen.GenWithStackByArgs(fmt.Sprintf("setting %s", varName))
 		}
@@ -4178,6 +4184,13 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 	p := &Simple{Statement: node, ResolveCtx: b.resolveCtx}
 
 	switch raw := node.(type) {
+	case *ast.SignalStmt:
+		// The executor evaluates the values, which is too late to check privileges.
+		for _, item := range raw.Items {
+			if v, ok := item.Value.(*ast.VariableExpr); ok && v.IsSystem {
+				b.requireRestrictedVariablesAdmin(strings.ToLower(v.Name))
+			}
+		}
 	case *ast.FlushStmt:
 		if raw.Tp == ast.FlushStatsDelta {
 			if err := fillDefaultDBForStatsObjects(b.ctx, raw.FlushObjects); err != nil {

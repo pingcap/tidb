@@ -113,6 +113,10 @@ var (
 	ErrMVAdvisoryLockConflict      = dbterror.ClassExecutor.NewStd(mysql.ErrMVAdvisoryLockConflict)
 	ErrMVRefreshLogBaselineChanged = dbterror.ClassExecutor.NewStd(mysql.ErrMVRefreshLogBaselineChanged)
 
+	ErrSpCondMismatch     = dbterror.ClassExecutor.NewStd(mysql.ErrSpCondMismatch)
+	ErrCondItemTooLong    = dbterror.ClassExecutor.NewStd(mysql.ErrCondItemTooLong)
+	WarnCondItemTruncated = dbterror.ClassExecutor.NewStd(mysql.WarnCondItemTruncated)
+
 	ErrMaxKeysReadExceeded = dbterror.ClassExecutor.NewStd(mysql.ErrMaxKeysReadExceeded)
 	ErrMaintenanceMode     = dbterror.ClassExecutor.NewStd(mysql.ErrMaintenanceMode)
 )
