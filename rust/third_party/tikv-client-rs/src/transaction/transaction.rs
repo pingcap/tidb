@@ -1206,6 +1206,18 @@ fn statement_trace_context_of(
 /// wake-up mode.
 type PessimisticLockShard = (Vec<kvrpcpb::Mutation>, i32);
 
+/// The assertion client-go's pessimistic-lock lowering derives from the
+/// key's MemDB flags, whoever supplied the key. This is what makes
+/// SetPresumeKeyNotExists reject an existing snapshot value during LockKeys
+/// rather than deferring the duplicate check until prewrite.
+fn lock_assertion(flags: crate::kv::KeyFlags) -> kvrpcpb::Assertion {
+    if flags.has_presume_key_not_exists() {
+        kvrpcpb::Assertion::NotExist
+    } else {
+        kvrpcpb::Assertion::None
+    }
+}
+
 /// The region groups of a lock's keys (client-go `groupMutations`), each with
 /// the region it is sent to.
 enum LockGroups {
@@ -3364,6 +3376,8 @@ impl<PdC: PdClient> Transaction<PdC> {
         let mut upgrade_keys = Vec::new();
         for key in keys {
             let key = key.encode_keyspace(keyspace, KeyMode::Txn);
+            // client-go reads the key's flags once (`GetFlags`).
+            let flags = self.buffer.flags(&key);
             // A lock of the current stage, or of the previous one, which
             // `filterAggressiveLockedKeys` may have to update.
             let stage_lock = self.aggressive_locking.as_ref().and_then(|aggressive| {
@@ -3371,7 +3385,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                 current.or_else(|| aggressive.previous.get(&key).map(|entry| (entry, false)))
             });
             if let Some((entry, in_current_stage)) = stage_lock {
-                if self.buffer.needs_check_exists(&key) && entry.value.exists {
+                if flags.has_need_check_exists() && entry.value.exists {
                     return Err(pessimistic_key_exists_error(&key, self.store.keyspace));
                 }
                 if context.return_values {
@@ -3385,12 +3399,10 @@ impl<PdC: PdClient> Transaction<PdC> {
                     );
                 }
                 if !in_current_stage {
-                    pending.push(key);
+                    pending.push((key, lock_assertion(flags)));
                 }
                 continue;
             }
-            // client-go reads the key's flags once (`GetFlags`).
-            let flags = self.buffer.flags(&key);
             if flags.has_locked_in_share_mode() && !context.in_share_mode {
                 if !self.is_pessimistic() || !context.allow_shared_lock_upgrade {
                     return Err(Error::StringError(
@@ -3403,7 +3415,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                             .to_owned(),
                     ));
                 }
-                upgrade_keys.push(key);
+                upgrade_keys.push((key, lock_assertion(flags)));
                 continue;
             }
             if flags.has_locked() {
@@ -3421,7 +3433,7 @@ impl<PdC: PdClient> Transaction<PdC> {
                     );
                 }
             } else {
-                pending.push(key);
+                pending.push((key, lock_assertion(flags)));
             }
         }
         if pending.is_empty() && upgrade_keys.is_empty() {
@@ -3429,12 +3441,12 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
         // client-go `deduplicateKeys`.
         for keys in [&mut pending, &mut upgrade_keys] {
-            keys.sort_unstable();
-            keys.dedup();
+            keys.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            keys.dedup_by(|(next, _), (kept, _)| next == kept);
         }
 
         if context.lock_only_if_exists {
-            let first_key = pending.first().or_else(|| upgrade_keys.first()).unwrap();
+            let (first_key, _) = pending.first().or_else(|| upgrade_keys.first()).unwrap();
             if !context.return_values {
                 return Err(crate::error::LockOnlyIfExistsNoReturnValueError {
                     start_timestamp: self.timestamp.version(),
@@ -3460,7 +3472,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         }
 
         if !self.is_pessimistic() || context.for_update_ts == 0 {
-            for key in pending {
+            for (key, _) in pending {
                 self.buffer.lock(key);
             }
             if self.is_pipelined() {
@@ -3509,9 +3521,9 @@ impl<PdC: PdClient> Transaction<PdC> {
                     context,
                 )?;
             }
-            for key in upgrade_keys {
+            for lock in upgrade_keys {
                 if let Err(error) = self.pessimistic_lock_upgrade_with_context_options_blocking(
-                    vec![key],
+                    vec![lock],
                     kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeNormal,
                     context,
                 )
@@ -3532,7 +3544,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             ..Default::default()
         });
         if self.aggressive_locking.is_some() && pending.len() == 1 {
-            let key = &pending[0];
+            let (key, _) = &pending[0];
             let assigned_primary = if !self.buffer.has_primary_key() {
                 let primary = self
                     .aggressive_locking
@@ -3647,8 +3659,8 @@ impl<PdC: PdClient> Transaction<PdC> {
             // not exist was not locked.
             let skipped_lock_keys = if context.lock_only_if_exists {
                 keys.iter()
-                    .filter(|key| {
-                        let logical_key = (*key).clone().truncate_keyspace(self.store.keyspace);
+                    .filter(|(key, _)| {
+                        let logical_key = key.clone().truncate_keyspace(self.store.keyspace);
                         context
                             .returned_value(<&[u8]>::from(&logical_key))
                             .is_some_and(|value| !value.exists)
@@ -4970,7 +4982,11 @@ impl<PdC: PdClient> Transaction<PdC> {
             .into_iter()
             .map(|lock| {
                 let assertion = lock.assertion();
-                (lock.key(), assertion)
+                let key = lock.key();
+                match lock_assertion(self.buffer.flags(&key)) {
+                    kvrpcpb::Assertion::None => (key, assertion),
+                    not_exist => (key, not_exist),
+                }
             })
             .collect();
         crate::go::run_sync(|| self.pessimistic_lock_impl_blocking(
@@ -4987,30 +5003,22 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// [`Self::pessimistic_lock_with_context_options`] on the caller's goroutine.
     fn pessimistic_lock_with_context_options_blocking(
         &mut self,
-        keys: Vec<Key>,
+        locks: Vec<(Key, kvrpcpb::Assertion)>,
         lock_type: kvrpcpb::Op,
         wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
         context: &mut LockContext,
     ) -> Result<()> {
         let need_value = context.return_values;
-        let locks = keys
-            .into_iter()
-            .map(|key| (key, kvrpcpb::Assertion::None))
-            .collect();
         self.pessimistic_lock_impl_blocking(locks, need_value, lock_type, 0, wake_up_mode, false, Some(context))
             .map(drop)
     }
 
     fn pessimistic_lock_upgrade_with_context_options_blocking(
         &mut self,
-        keys: Vec<Key>,
+        locks: Vec<(Key, kvrpcpb::Assertion)>,
         wake_up_mode: kvrpcpb::PessimisticLockWakeUpMode,
         context: &mut LockContext,
     ) -> Result<()> {
-        let locks = keys
-            .into_iter()
-            .map(|key| (key, kvrpcpb::Assertion::None))
-            .collect();
         self.pessimistic_lock_impl_blocking(
             locks,
             context.return_values,
@@ -5348,7 +5356,7 @@ impl<PdC: PdClient> Transaction<PdC> {
     #[allow(clippy::too_many_arguments)]
     fn pessimistic_lock_impl_with_retry_owner_blocking(
         &mut self,
-        mut locks: Vec<(Key, kvrpcpb::Assertion)>,
+        locks: Vec<(Key, kvrpcpb::Assertion)>,
         need_value: bool,
         lock_type: kvrpcpb::Op,
         wait_timeout: i64,
@@ -5379,17 +5387,6 @@ impl<PdC: PdClient> Transaction<PdC> {
                         }
                     }
                 }
-            }
-        }
-
-        // client-go's pessimistic-lock lowering derives Assertion_NotExist
-        // from the authoritative MemDB, including when the caller supplied a
-        // plain key. This is what makes SetPresumeKeyNotExists reject an
-        // existing snapshot value during LockKeys rather than deferring the
-        // duplicate check until prewrite.
-        for (key, assertion) in &mut locks {
-            if self.buffer.presumes_key_not_exists(key) {
-                *assertion = kvrpcpb::Assertion::NotExist;
             }
         }
 
