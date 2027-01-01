@@ -535,20 +535,32 @@ mod tests {
         let etcd = Etcd::new();
         let (owner, syncer) = fixture(&etcd, "restart");
         // The first session's lease ends at its first keepalive, once the
-        // server ID is taken under it.
+        // server ID is taken under it. The answer that ends the session waits
+        // for a refresh, which fails: the lease is gone.
         let (info_lease, first) = (syncer.session_lease().unwrap(), Arc::new(AtomicI64::new(0)));
-        let (other, ended) = (etcd.cluster.client(), Arc::clone(&first));
+        let (other, ended, late_refresh) = (etcd.cluster.client(), Arc::clone(&first), AtomicBool::new(false));
         etcd.cluster.intercept(move |call, _| {
-            if let Call::LeaseKeepAlive(request) = call {
-                let id = request.id;
-                if id != info_lease && ended.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                    eventually(|| !other.get_prefix(SERVER_ID_PATH.as_bytes()).unwrap().is_empty());
-                    other.lease_revoke(id).unwrap();
+            match call {
+                Call::LeaseKeepAlive(request) => {
+                    let id = request.id;
+                    if id != info_lease && ended.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                        eventually(|| !other.get_prefix(SERVER_ID_PATH.as_bytes()).unwrap().is_empty());
+                        other.lease_revoke(id).unwrap();
+                        late_refresh.store(false, Ordering::SeqCst);
+                        eventually(|| late_refresh.load(Ordering::SeqCst));
+                    }
                 }
+                Call::Put(request) if request.lease == ended.load(Ordering::SeqCst) => {
+                    late_refresh.store(true, Ordering::SeqCst);
+                }
+                _ => {}
             }
             Ok(())
         });
-        let policy = ServerIdIntervals { refresh: Duration::from_millis(10), ..policy() };
+        // That refresh is no lost connection: as in Go, a failure before the
+        // first success is one, unless the limit is off.
+        let policy =
+            ServerIdIntervals { refresh: Duration::from_millis(10), lost_timeout: Duration::ZERO, ..policy() };
         let keeper = ServerIdKeeper::start(owner.clone(), syncer, policy).unwrap();
         let (id, key) = (owner.id(), format!("{SERVER_ID_PATH}/{}", owner.id()));
         let lease = || etcd.value(&key).map(|entry| entry.lease);
