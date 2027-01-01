@@ -3270,6 +3270,67 @@ func TestChangeUserAuthSocket(t *testing.T) {
 	}
 }
 
+func TestAuthSocketWithoutClientPluginAuth(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("CREATE USER socket_user IDENTIFIED WITH auth_socket")
+	tk.MustExec("CREATE USER socket_mapped IDENTIFIED WITH auth_socket AS 'socket_os_user'")
+	tk.MustExec("CREATE USER native_user")
+
+	cfg := serverutil.NewTestConfig()
+	cfg.Port = 0
+	cfg.Status.StatusPort = 0
+	srv, err := NewServer(cfg, NewTiDBDriver(store))
+	require.NoError(t, err)
+	defer srv.Close()
+	t.Cleanup(func() { mockOSUserForAuthSocketTest.Store(nil) })
+
+	for _, testCase := range []struct {
+		name   string
+		user   string
+		auth   string
+		osUser string
+		plugin string
+		denied bool
+	}{
+		{name: "other_os_user", user: "socket_user", auth: "socket_user", osUser: "other_os_user", denied: true},
+		{name: "other_os_user_empty_auth", user: "socket_user", osUser: "other_os_user", denied: true},
+		{name: "other_os_user_mapping", user: "socket_mapped", auth: "socket_os_user", osUser: "other_os_user", denied: true},
+		{name: "matching_username", user: "socket_user", auth: "ignored", osUser: "socket_user", plugin: mysql.AuthSocket},
+		{name: "matching_mapping", user: "socket_mapped", osUser: "socket_os_user", plugin: mysql.AuthSocket},
+		{name: "native_password", user: "native_user", osUser: "other_os_user", plugin: mysql.AuthNativePassword},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			mockOSUserForAuthSocketTest.Store(&testCase.osUser)
+			cc := &clientConn{
+				connectionID:  1,
+				alloc:         arena.NewAllocator(1024),
+				chunkAlloc:    chunk.NewAllocator(),
+				peerHost:      "localhost",
+				collation:     mysql.DefaultCollationID,
+				capability:    mysql.ClientProtocol41,
+				pkt:           packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+				server:        srv,
+				user:          testCase.user,
+				isUnixSocket:  true,
+				socketCredUID: uint32(os.Getuid()),
+			}
+			defer func() { require.NoError(t, cc.getCtx().Close()) }()
+
+			resp := handshake.Response41{Capability: cc.capability, Auth: []byte(testCase.auth)}
+			require.NoError(t, cc.handleAuthPlugin(context.Background(), &resp))
+			err := cc.openSessionAndDoAuth(resp.Auth, resp.AuthPlugin, resp.ZstdLevel)
+			if testCase.denied {
+				require.ErrorContains(t, err, "Access denied")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, testCase.user, cc.ctx.GetSessionVars().User.Username)
+			require.Equal(t, testCase.plugin, resp.AuthPlugin)
+		})
+	}
+}
+
 func TestChangeUserAuthFailureRestoresOldSession(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 
