@@ -1523,8 +1523,12 @@ func attach2Task4PhysicalProjection(pp base.PhysicalPlan, tasks ...base.Task) ba
 	// doesn't mean its index plan can supply needed columns to proj when it's double read and index plan is not finished. When it's not, we should finish the index plan
 	// immediately and push down projection to table plan if possible. For the case of index merge, we can only push down projection to table plan since index plan and table
 	// plan will be union-ed together and the final output will be used by projection, so both of them should provide needed columns to projection.
+	// When cop.NeedExtraProj is set, the scan outputs extra columns (for example the handle columns of a clustered table
+	// read by IndexLookUp) and converting the task to a root task adds a projection of cop.OriginSchema above the reader.
+	// A projection pushed below the reader would change the reader's output, and that added projection could no longer
+	// find its columns, so keep this projection in TiDB.
 	if cop, ok := t.(*physicalop.CopTask); ok {
-		if (len(cop.RootTaskConds) == 0 && len(cop.IdxMergePartPlans) == 0) && expression.CanExprsPushDown(util.GetPushDownCtx(p.SCtx()), p.Exprs, cop.GetStoreType()) {
+		if (len(cop.RootTaskConds) == 0 && len(cop.IdxMergePartPlans) == 0) && !cop.NeedExtraProj && expression.CanExprsPushDown(util.GetPushDownCtx(p.SCtx()), p.Exprs, cop.GetStoreType()) {
 			if !cop.IndexPlanFinished {
 				// when index plan is not finished, and index plan can not supply the columns the proj needed.
 				if !canPushToIndexPlan(cop.IndexPlan, expression.ExtractColumnsFromExpressions(p.Exprs, nil)) {
