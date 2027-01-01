@@ -15,9 +15,11 @@
 package constantpropagation
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLikeColumnPropagation(t *testing.T) {
@@ -134,4 +136,30 @@ func TestConstantPropagation(t *testing.T) {
 			`└─TableReader(Probe) root  data:TableFullScan`,
 			`  └─TableFullScan cop[tikv] table:a1 keep order:true, stats:pseudo`))
 	}
+}
+
+// https://github.com/pingcap/tidb/issues/74385
+func TestEnumColumnPropagation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t, s, s2")
+	tk.MustExec("create table t (e enum('x', 'a') character set binary not null)")
+	tk.MustExec("create table s (e enum('a', 'x') character set binary not null)")
+	tk.MustExec("create table s2 (e enum('x', 'a') character set binary not null)")
+	for _, tbl := range []string{"t", "s", "s2"} {
+		tk.MustExec("insert into " + tbl + " values ('a'), ('x')")
+	}
+
+	// `e > 1` compares by element index, which differs between t.e and s.e, so it must
+	// not be copied onto s.
+	q := "select t.e, %s.e from (select * from t where e > 1) t left join %s on t.e = %s.e order by t.e"
+	tk.MustQuery(fmt.Sprintf(q, "s", "s", "s")).Check(testkit.Rows("a a"))
+	plan := tk.MustQuery("explain format='plan_tree' " + fmt.Sprintf(q, "s", "s", "s")).Rows()
+	require.NotContains(t, fmt.Sprint(plan), "gt(test.s.e")
+
+	// Same element list: the index means the same thing on both sides, so propagation still happens.
+	tk.MustQuery(fmt.Sprintf(q, "s2", "s2", "s2")).Check(testkit.Rows("a a"))
+	plan = tk.MustQuery("explain format='plan_tree' " + fmt.Sprintf(q, "s2", "s2", "s2")).Rows()
+	require.Contains(t, fmt.Sprint(plan), "gt(test.s2.e")
 }
