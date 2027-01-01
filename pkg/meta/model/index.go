@@ -485,6 +485,29 @@ func FindIndexByColumnsForForeignKey(tbInfo *TableInfo, indices []*IndexInfo, co
 	return nil
 }
 
+// FindPublicIndexByColumnsForForeignKey finds a public index that can be safely used by a foreign key.
+func FindPublicIndexByColumnsForForeignKey(tbInfo *TableInfo, indices []*IndexInfo, cols ...ast.CIStr) *IndexInfo {
+	return findIndexByColumnsForForeignKeyWithState(tbInfo, indices, StatePublic, cols...)
+}
+
+// FindPublicOrWriteReorgIndexByColumnsForForeignKey finds a public index that can be safely used by a foreign key,
+// falling back to a write-reorganization index when no public index matches.
+func FindPublicOrWriteReorgIndexByColumnsForForeignKey(tbInfo *TableInfo, indices []*IndexInfo, cols ...ast.CIStr) *IndexInfo {
+	if idx := FindPublicIndexByColumnsForForeignKey(tbInfo, indices, cols...); idx != nil {
+		return idx
+	}
+	return findIndexByColumnsForForeignKeyWithState(tbInfo, indices, StateWriteReorganization, cols...)
+}
+
+func findIndexByColumnsForForeignKeyWithState(tbInfo *TableInfo, indices []*IndexInfo, state SchemaState, cols ...ast.CIStr) *IndexInfo {
+	for _, index := range indices {
+		if index.State == state && IsIndexPrefixCoveredForForeignKey(tbInfo, index, cols...) {
+			return index
+		}
+	}
+	return nil
+}
+
 // IsIndexPrefixCoveredForForeignKey checks whether the index covers the foreign key columns
 // and whether the partial index predicate, if any, is safe for foreign key checks.
 func IsIndexPrefixCoveredForForeignKey(tbInfo *TableInfo, index *IndexInfo, cols ...ast.CIStr) bool {

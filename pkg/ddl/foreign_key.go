@@ -53,7 +53,7 @@ func (w *worker) onCreateForeignKey(jobCtx *jobContext, job *model.Job) (ver int
 	}
 	switch job.SchemaState {
 	case model.StateNone:
-		err = checkAddForeignKeyValidInOwner(jobCtx.infoCache, job.SchemaName, tblInfo, fkInfo, fkCheck)
+		err = checkAddForeignKeyValidInOwner(jobCtx.infoCache, job, job.SchemaName, tblInfo, fkInfo, fkCheck)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return ver, err
@@ -368,7 +368,7 @@ func checkTableForeignKey(referTblInfo, tblInfo *model.TableInfo, fkInfo *model.
 		}
 	}
 	// check refer columns should have index.
-	if model.FindIndexByColumnsForForeignKey(referTblInfo, referTblInfo.Indices, fkInfo.RefCols...) == nil {
+	if model.FindPublicIndexByColumnsForForeignKey(referTblInfo, referTblInfo.Indices, fkInfo.RefCols...) == nil {
 		return infoschema.ErrForeignKeyNoIndexInParent.GenWithStackByArgs(fkInfo.Name, fkInfo.RefTable)
 	}
 	return nil
@@ -520,6 +520,13 @@ func checkTableHasForeignKeyReferredInOwner(infoCache *infoschema.InfoCache, sch
 }
 
 func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, planner *multiSchemaPlanner) error {
+	return checkIndexNeededInForeignKeyWithMode(is, dbName, tbInfo, idxInfo, planner, false)
+}
+
+func checkIndexNeededInForeignKeyWithMode(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, idxInfo *model.IndexInfo, planner *multiSchemaPlanner, allowWriteReorg bool) error {
+	if idxInfo.State != model.StatePublic {
+		return nil
+	}
 	referredFKs := is.GetTableReferredForeignKeys(dbName, tbInfo.Name.L)
 	if len(tbInfo.ForeignKeys) == 0 && len(referredFKs) == 0 {
 		return nil
@@ -541,10 +548,12 @@ func checkIndexNeededInForeignKey(is infoschema.InfoSchema, dbName string, tbInf
 				return nil
 			}
 		}
-		for _, index := range remainIdxs {
-			if model.IsIndexPrefixCoveredForForeignKey(tbInfo, index, cols...) {
+		if allowWriteReorg {
+			if model.FindPublicOrWriteReorgIndexByColumnsForForeignKey(tbInfo, remainIdxs, cols...) != nil {
 				return nil
 			}
+		} else if model.FindPublicIndexByColumnsForForeignKey(tbInfo, remainIdxs, cols...) != nil {
+			return nil
 		}
 		return dbterror.ErrDropIndexNeededInForeignKey.GenWithStackByArgs(idxInfo.Name)
 	}
@@ -576,7 +585,8 @@ func checkIndexNeededInForeignKeyInOwner(infoCache *infoschema.InfoCache, job *m
 		return nil
 	}
 	is := infoCache.GetLatest()
-	err := checkIndexNeededInForeignKey(is, dbName, tbInfo, idxInfo, nil)
+	allowWriteReorg := job != nil && job.MultiSchemaInfo != nil
+	err := checkIndexNeededInForeignKeyWithMode(is, dbName, tbInfo, idxInfo, nil, allowWriteReorg)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return err
@@ -725,7 +735,7 @@ func checkAddForeignKeyValid(is infoschema.InfoSchema, schema string, tbInfo *mo
 	return nil
 }
 
-func checkAddForeignKeyValidInOwner(infoCache *infoschema.InfoCache, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool) error {
+func checkAddForeignKeyValidInOwner(infoCache *infoschema.InfoCache, job *model.Job, schema string, tbInfo *model.TableInfo, fk *model.FKInfo, fkCheck bool) error {
 	err := checkFKDupName(tbInfo, fk.Name)
 	if err != nil {
 		return err
@@ -745,7 +755,13 @@ func checkAddForeignKeyValidInOwner(infoCache *infoschema.InfoCache, schema stri
 			return nil
 		}
 	}
-	if model.FindIndexByColumnsForForeignKey(tbInfo, tbInfo.Indices, fk.Cols...) == nil {
+	var idx *model.IndexInfo
+	if job != nil && job.MultiSchemaInfo != nil {
+		idx = model.FindPublicOrWriteReorgIndexByColumnsForForeignKey(tbInfo, tbInfo.Indices, fk.Cols...)
+	} else {
+		idx = model.FindPublicIndexByColumnsForForeignKey(tbInfo, tbInfo.Indices, fk.Cols...)
+	}
+	if idx == nil {
 		return errors.Errorf("Failed to add the foreign key constraint. Missing index for '%s' foreign key columns in the table '%s'", fk.Name, tbInfo.Name)
 	}
 	return nil

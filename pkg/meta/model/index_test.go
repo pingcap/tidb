@@ -98,6 +98,64 @@ func TestIsIndexPrefixCovered(t *testing.T) {
 	require.Same(t, safePartial, FindIndexByColumnsForForeignKey(tbl, []*IndexInfo{unsafePartialOnNonFKCol, safePartial}, ast.NewCIStr("c_0"), ast.NewCIStr("c_1")))
 }
 
+func TestFindIndexByColumnsForForeignKeyByState(t *testing.T) {
+	c0 := newColumnForTest(0, 0)
+	c1 := newColumnForTest(1, 1)
+	tbl := &TableInfo{
+		ID:      1,
+		Name:    ast.NewCIStr("t"),
+		Columns: []*ColumnInfo{c0, c1},
+	}
+
+	makeIdx := func(id int64, state SchemaState, cond string) *IndexInfo {
+		idx := newIndexForTest(id, c0)
+		idx.State = state
+		idx.ConditionExprString = cond
+		return idx
+	}
+
+	idxNone := makeIdx(1, StateNone, "")
+	idxDelOnly := makeIdx(2, StateDeleteOnly, "")
+	idxWriteOnly := makeIdx(3, StateWriteOnly, "")
+	idxDelReorg := makeIdx(4, StateDeleteReorganization, "")
+	idxWriteReorg := makeIdx(5, StateWriteReorganization, "")
+	idxPublicUnsafe := makeIdx(6, StatePublic, "`c_1` is not null")
+	idxPublic := makeIdx(7, StatePublic, "")
+	idxPublicSecond := makeIdx(8, StatePublic, "")
+	idxWriteReorgUnsafe := makeIdx(9, StateWriteReorganization, "`c_1` is not null")
+
+	col := ast.NewCIStr("c_0")
+	// Non-public indexes (including write-reorg) and unsafe partial indexes are ignored by FindPublicIndexByColumnsForForeignKey.
+	require.Same(t, idxPublic, FindPublicIndexByColumnsForForeignKey(
+		tbl,
+		[]*IndexInfo{idxNone, idxDelOnly, idxWriteOnly, idxDelReorg, idxWriteReorg, idxPublicUnsafe, idxPublic, idxPublicSecond},
+		col,
+	))
+	require.Nil(t, FindPublicIndexByColumnsForForeignKey(
+		tbl,
+		[]*IndexInfo{idxNone, idxDelOnly, idxWriteOnly, idxDelReorg, idxWriteReorg, idxPublicUnsafe},
+		col,
+	))
+
+	// FindPublicOrWriteReorgIndexByColumnsForForeignKey prefers StatePublic even when StateWriteReorganization appears earlier.
+	require.Same(t, idxPublic, FindPublicOrWriteReorgIndexByColumnsForForeignKey(
+		tbl,
+		[]*IndexInfo{idxDelOnly, idxWriteReorg, idxPublicUnsafe, idxPublic},
+		col,
+	))
+	// Falls back to StateWriteReorganization when no safe StatePublic index matches.
+	require.Same(t, idxWriteReorg, FindPublicOrWriteReorgIndexByColumnsForForeignKey(
+		tbl,
+		[]*IndexInfo{idxNone, idxDelOnly, idxWriteOnly, idxDelReorg, idxWriteReorgUnsafe, idxPublicUnsafe, idxWriteReorg},
+		col,
+	))
+	require.Nil(t, FindPublicOrWriteReorgIndexByColumnsForForeignKey(
+		tbl,
+		[]*IndexInfo{idxNone, idxDelOnly, idxWriteOnly, idxDelReorg, idxWriteReorgUnsafe, idxPublicUnsafe},
+		col,
+	))
+}
+
 func TestGlobalIndexV1SupportedForNextGen(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		require.True(t, GetGlobalIndexV1Supported())
