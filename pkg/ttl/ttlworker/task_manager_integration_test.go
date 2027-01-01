@@ -478,9 +478,10 @@ func TestShrinkScanWorkerAndResignOwner(t *testing.T) {
 			stat.SuccessRows.Store(0)
 			stat.ErrorRows.Store(0)
 		case 2:
-			// all rows processed
+			// All rows processed, including a queued key that no longer matched.
 			stat.TotalRows.Store(128)
-			stat.SuccessRows.Store(128)
+			stat.SuccessRows.Store(127)
+			stat.SkippedRows.Store(1)
 			stat.ErrorRows.Store(0)
 		case 3:
 			// no enough rows processed, not timeout
@@ -496,6 +497,7 @@ func TestShrinkScanWorkerAndResignOwner(t *testing.T) {
 				TotalRows:   5,
 				SuccessRows: 2,
 				ErrorRows:   1,
+				SkippedRows: 1,
 			}
 			stat.TotalRows.Store(128)
 			stat.SuccessRows.Store(64)
@@ -533,13 +535,16 @@ func TestShrinkScanWorkerAndResignOwner(t *testing.T) {
 		Check(testkit.Rows(
 			"0 waiting <nil> 128 100 28 \"scan-manager-1\" \"timeout to cancel scan task\"",
 			"1 waiting <nil> 0 0 0 \"scan-manager-1\" \"context canceled\"",
-			"2 waiting <nil> 128 128 0 \"scan-manager-1\" \"context canceled\"",
+			"2 waiting <nil> 128 127 0 \"scan-manager-1\" \"context canceled\"",
 			"3 running scan-manager-1 <nil> <nil> <nil> <nil> <nil>",
-			"4 waiting <nil> 131 66 64 \"scan-manager-1\" \"context canceled\"",
+			"4 waiting <nil> 132 66 64 \"scan-manager-1\" \"context canceled\"",
 			"5 running scan-manager-1 <nil> <nil> <nil> <nil> <nil>",
 			"6 waiting <nil> 128 64 63 \"scan-manager-1\" \"context canceled\"",
 			"7 waiting <nil> 128 129 0 \"scan-manager-1\" \"context canceled\"",
 		))
+
+	tk.MustQuery("select scan_id, json_extract(state, '$.skipped_rows') from mysql.tidb_ttl_task where scan_id in (2, 4) order by scan_id").
+		Check(testkit.Rows("2 1", "4 1"))
 
 	// A resigned task can be obtained by other task managers
 	m2 := ttlworker.NewTaskManager(context.Background(), pool, cache.NewInfoSchemaCache(time.Minute), "scan-manager-2", store)

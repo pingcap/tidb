@@ -552,7 +552,7 @@ func TestScanTaskCheck(t *testing.T) {
 	require.Equal(t, task, result.task)
 	require.ErrorContains(t, result.err, "current expire time is after safe expire time. (161 > 160,")
 	require.Equal(t, 0, len(ch))
-	require.Equal(t, "Total Rows: 0, Success Rows: 0, Error Rows: 0", task.statistics.String())
+	require.Equal(t, "Total Rows: 0, Success Rows: 0, Error Rows: 0, Skipped Rows: 0", task.statistics.String())
 
 	task = &ttlScanTask{
 		ctx: ctx,
@@ -566,7 +566,7 @@ func TestScanTaskCheck(t *testing.T) {
 	require.Equal(t, task, result.task)
 	require.NoError(t, result.err)
 	require.Equal(t, 1, len(ch))
-	require.Equal(t, "Total Rows: 1, Success Rows: 0, Error Rows: 0", task.statistics.String())
+	require.Equal(t, "Total Rows: 1, Success Rows: 0, Error Rows: 0, Skipped Rows: 0", task.statistics.String())
 }
 
 func TestScanTaskCancelStmt(t *testing.T) {

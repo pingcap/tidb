@@ -113,7 +113,7 @@ func TestTTLDelRetryBuffer(t *testing.T) {
 	tasks := make([]*ttlDeleteTask, 0)
 	doRetrySuccess := func(item *ttlDelRetryItem) [][]types.Datum {
 		task := item.task
-		task.statistics.IncSuccessRows(len(task.rows))
+		task.statistics.recordSuccessfulDelete(uint64(len(task.rows)), uint64(len(task.rows)))
 		tasks = append(tasks, task)
 		return nil
 	}
@@ -224,6 +224,7 @@ func TestTTLDeleteTaskDoDelete(t *testing.T) {
 	var nonRetryBatches []int
 	var afterExecuteSQL func()
 	s.executeSQL = func(ctx context.Context, sql string, args ...any) ([]chunk.Row, error) {
+		s.GetSessionVars().StmtCtx.SetAffectedRows(uint64(delBatch))
 		s.sessionInfoSchema = newMockInfoSchema(t1.TableInfo)
 		sqls = append(sqls, sql)
 
@@ -391,7 +392,29 @@ func TestTTLDeleteTaskDoDelete(t *testing.T) {
 		expectedSuccessRows := uint64(len(task.rows)) - expectedErrRows - uint64(len(expectedRetryRows))
 		require.Equal(t, expectedSuccessRows, task.statistics.SuccessRows.Load())
 		require.Equal(t, expectedErrRows, task.statistics.ErrorRows.Load())
+		require.Zero(t, task.statistics.SkippedRows.Load())
 	}
+
+	// A failed COMMIT must leave both counters untouched, even if the
+	// DELETE affected rows. On retry, none of the same keys may still match.
+	globalDelRateLimiter = origGlobalDelRateLimiter
+	task := delTask(1)
+	s.sessionInfoSchema = newMockInfoSchema(t1.TableInfo)
+	affected := uint64(delBatch)
+	s.executeSQL = func(context.Context, string, ...any) ([]chunk.Row, error) {
+		s.GetSessionVars().StmtCtx.SetAffectedRows(affected)
+		return nil, nil
+	}
+	s.commitErr = errors.New("commit failed")
+	require.Equal(t, task.rows, task.doDelete(context.Background(), s))
+	require.Zero(t, task.statistics.SuccessRows.Load())
+	require.Zero(t, task.statistics.SkippedRows.Load())
+	s.commitErr = nil
+	affected = 0
+	require.Empty(t, task.doDelete(context.Background(), s))
+	require.Zero(t, task.statistics.SuccessRows.Load())
+	require.Zero(t, task.statistics.ErrorRows.Load())
+	require.Equal(t, uint64(delBatch), task.statistics.SkippedRows.Load())
 }
 
 func TestTTLDeleteRateLimiter(t *testing.T) {
@@ -456,6 +479,7 @@ func TestTTLDeleteTaskWorker(t *testing.T) {
 	t4Retried := make(chan struct{})
 	t5Executed := make(chan struct{})
 	s.executeSQL = func(ctx context.Context, sql string, args ...any) ([]chunk.Row, error) {
+		pool.lastSession.GetSessionVars().StmtCtx.SetAffectedRows(3)
 		pool.lastSession.sessionInfoSchema = newMockInfoSchema(
 			t1.TableInfo, t2.TableInfo, t3.TableInfo, t4.TableInfo, t5.TableInfo,
 		)

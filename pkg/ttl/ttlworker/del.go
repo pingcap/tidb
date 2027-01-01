@@ -174,8 +174,9 @@ func (t *ttlDeleteTask) doDelete(ctx context.Context, rawSe session.Session) (re
 		}
 		tracer.EnterPhase(metrics.PhaseOther)
 
+		failpoint.InjectCall("beforeTTLDelete")
 		sqlStart := time.Now()
-		_, needRetry, err := se.ExecuteSQLWithCheck(sqlCtx, sql)
+		result, needRetry, err := se.executeCheckedStatement(sqlCtx, sql)
 		sqlInterval := time.Since(sqlStart)
 		if err != nil {
 			metrics.DeleteErrorDuration.Observe(sqlInterval.Seconds())
@@ -199,7 +200,7 @@ func (t *ttlDeleteTask) doDelete(ctx context.Context, rawSe session.Session) (re
 		}
 
 		metrics.DeleteSuccessDuration.Observe(sqlInterval.Seconds())
-		t.statistics.IncSuccessRows(len(delBatch))
+		t.statistics.recordSuccessfulDelete(uint64(len(delBatch)), result.affectedRows)
 	}
 	return retryRows
 }

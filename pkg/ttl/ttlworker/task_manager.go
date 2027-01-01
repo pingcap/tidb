@@ -557,7 +557,7 @@ func (m *taskManager) tryResignTaskOwner(se session.Session, task *runningScanTa
 		totalRows = stats.TotalRows.Load()
 		successRows = stats.SuccessRows.Load()
 		errRows = stats.ErrorRows.Load()
-		processedRows = successRows + errRows
+		processedRows = successRows + errRows + stats.SkippedRows.Load()
 	}
 
 	var taskEndTime time.Time
@@ -764,12 +764,14 @@ func (t *runningScanTask) dumpNewTaskState() *cache.TTLTaskState {
 		TotalRows:   t.statistics.TotalRows.Load(),
 		SuccessRows: t.statistics.SuccessRows.Load(),
 		ErrorRows:   t.statistics.ErrorRows.Load(),
+		SkippedRows: t.statistics.SkippedRows.Load(),
 	}
 
 	if prevState := t.TTLTask.State; prevState != nil {
 		// If a task was timeout and taken over by the current instance,
 		// adding the previous state to the current state to make the statistics more accurate.
-		state.TotalRows += prevState.SuccessRows + prevState.ErrorRows
+		state.TotalRows += prevState.SuccessRows + prevState.ErrorRows + prevState.SkippedRows
+		state.SkippedRows += prevState.SkippedRows
 		state.SuccessRows += prevState.SuccessRows
 		state.ErrorRows += prevState.ErrorRows
 	}
@@ -790,7 +792,7 @@ func (t *runningScanTask) finished(logger *zap.Logger) bool {
 	totalRows := t.statistics.TotalRows.Load()
 	errRows := t.statistics.ErrorRows.Load()
 	successRows := t.statistics.SuccessRows.Load()
-	processedRows := successRows + errRows
+	processedRows := successRows + errRows + t.statistics.SkippedRows.Load()
 	if processedRows == totalRows {
 		// All rows are processed.
 		t.taskLogger(logger).Info(
