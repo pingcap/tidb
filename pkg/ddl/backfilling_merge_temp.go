@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
@@ -121,13 +122,33 @@ func (e *mergeTempIndexExecutor) RunSubtask(ctx context.Context, subtask *proto.
 		return errors.Trace(err)
 	}
 
+	startKey := e.loadCheckpointStartKey(ctx, subtask.ID, meta.StartKey, meta.EndKey)
+	if startKey.Cmp(meta.EndKey) >= 0 {
+		logutil.Logger(ctx).Info("merge temp index subtask already completed per checkpoint",
+			zap.Int64("jobID", e.job.ID), zap.Int64("subtaskID", subtask.ID))
+		return nil
+	}
+
 	wctx := workerpool.NewContext(ctx)
 	collector := &mergeTempIndexCollector{}
 
-	srcOp := NewTempIndexScanTaskSource(wctx, e.store, e.physicalTable, meta.StartKey, meta.EndKey)
+	srcOp := NewTempIndexScanTaskSource(wctx, e.store, e.physicalTable, startKey, meta.EndKey)
 	mergeOp := NewMergeTempIndexOperator(wctx, e.store, e.physicalTable, e.idxInfo, e.job.ID,
 		int(e.GetResource().CPU.Capacity()), e.batchCnt, e.job.ReorgMeta)
 	sinkOp := newTempIndexResultSink(wctx, e.physicalTable, collector)
+	if updateFn := e.GetCheckpointUpdateFunc(); updateFn != nil {
+		subtaskID := subtask.ID
+		sinkOp.setCheckpointCallback(execute.UpdateSubtaskSummaryInterval, func(safeKey kv.Key) bool {
+			cpCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := updateFn(cpCtx, subtaskID, mergeTempIndexCheckpoint{StartKey: safeKey}); err != nil {
+				logutil.Logger(ctx).Warn("failed to update merge temp index subtask checkpoint",
+					zap.Int64("jobID", e.job.ID), zap.Int64("subtaskID", subtaskID), zap.Error(err))
+				return false
+			}
+			return true
+		})
+	}
 
 	operator.Compose(srcOp, mergeOp)
 	operator.Compose(mergeOp, sinkOp)
@@ -144,18 +165,95 @@ func (e *mergeTempIndexExecutor) RunSubtask(ctx context.Context, subtask *proto.
 	e.mergeCounter.Add(float64(collector.addCount))
 	e.RowCnt.Add(int64(collector.addCount))
 	// Publish the committed transaction bytes of this subtask only after the
-	// whole pipeline has succeeded. This makes the merge RU accounting
-	// best-effort: if the pipeline fails after some ranges already committed,
-	// those bytes are not reported, and DXF resets the summary before retrying
-	// the subtask. The retry cannot reconstruct them either, because the merged
-	// temporary index keys have already been deleted, so only the ranges not yet
-	// merged in the failed attempt are charged again. We accept this small
-	// under-count because persisting progress after every committed range would
-	// add a durable write to the merge hot path.
+	// whole pipeline has succeeded. On failure, DXF resets the summary before
+	// retrying from the last persisted checkpoint watermark.
 	e.Processed.Add(collector.writtenBytes)
 	e.totalRows += int64(collector.scanCount)
 	logutil.Logger(ctx).Info("merge temp index executor finish subtask", zap.Int("added", collector.addCount), zap.Int("scanned", collector.scanCount))
 	return err
+}
+
+type mergeTempIndexCheckpoint struct {
+	StartKey kv.Key `json:"start_key"`
+}
+
+type mergeTaskProgress struct {
+	key  kv.Key
+	done bool
+}
+
+// mergeWatermark tracks the highest contiguous key safely committed across
+// potentially out-of-order mergeTempIndexWorker tasks.
+type mergeWatermark struct {
+	nextTaskID int
+	progress   map[int]mergeTaskProgress
+	safeKey    kv.Key
+}
+
+func (w *mergeWatermark) record(taskID int, key kv.Key, done bool) bool {
+	if taskID < w.nextTaskID || len(key) == 0 {
+		return false
+	}
+	if w.progress == nil {
+		w.progress = make(map[int]mergeTaskProgress)
+	}
+	prev := w.progress[taskID]
+	if key.Cmp(prev.key) > 0 || (done && !prev.done) {
+		if key.Cmp(prev.key) > 0 {
+			prev.key = key.Clone()
+		}
+		prev.done = prev.done || done
+		w.progress[taskID] = prev
+	}
+
+	var candidate kv.Key
+	for {
+		p, ok := w.progress[w.nextTaskID]
+		if !ok {
+			break
+		}
+		candidate = p.key
+		if !p.done {
+			break
+		}
+		delete(w.progress, w.nextTaskID)
+		w.nextTaskID++
+	}
+	if candidate.Cmp(w.safeKey) > 0 {
+		w.safeKey = candidate.Clone()
+		return true
+	}
+	return false
+}
+
+func (e *mergeTempIndexExecutor) loadCheckpointStartKey(
+	ctx context.Context,
+	subtaskID int64,
+	metaStart, metaEnd kv.Key,
+) kv.Key {
+	getFn := e.GetCheckpointFunc()
+	if getFn == nil {
+		return metaStart
+	}
+	raw, err := getFn(ctx, subtaskID)
+	if err != nil {
+		logutil.Logger(ctx).Warn("failed to load merge temp index subtask checkpoint",
+			zap.Int64("jobID", e.job.ID), zap.Int64("subtaskID", subtaskID), zap.Error(err))
+		return metaStart
+	}
+	if raw == "" {
+		return metaStart
+	}
+	var cp mergeTempIndexCheckpoint
+	if err := json.Unmarshal([]byte(raw), &cp); err != nil {
+		logutil.Logger(ctx).Warn("failed to decode merge temp index subtask checkpoint",
+			zap.Int64("jobID", e.job.ID), zap.Int64("subtaskID", subtaskID), zap.Error(err))
+		return metaStart
+	}
+	if cp.StartKey.Cmp(metaStart) > 0 && cp.StartKey.Cmp(metaEnd) <= 0 {
+		return cp.StartKey
+	}
+	return metaStart
 }
 
 type mergeTempIndexCollector struct {

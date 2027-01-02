@@ -236,6 +236,11 @@ func (w *mergeIndexWorker) BackfillData(ctx context.Context, taskRange reorgBack
 
 				taskCtx.addedCount++
 			}
+			// Skip deleting temp index keys (cleaned up by DeleteRange after merge)
+			// so single-region batches under TiKV's 16 KiB commit batch size can use 1PC.
+			if txn.Size() < mergeTempIndex1PCSizeLimit {
+				txn.SetOption(kv.Enable1PC, true)
+			}
 			return nil
 		})
 		if err != nil {
@@ -335,10 +340,16 @@ func (b *tempIdxBuffers) len() int {
 	return len(b.tmpIdxRecords)
 }
 
+// mergeTempIndex1PCSizeLimit matches client-go's default 16 KiB commit batch
+// size so 1PC is only requested when a single-region batch fits in one batch.
+const mergeTempIndex1PCSizeLimit = 16 * 1024
+
 type tempIdxResult struct {
-	nextWindow scanWindow
-	scanCount  int
-	addCount   int
+	nextWindow    scanWindow
+	taskID        int
+	checkpointKey kv.Key
+	scanCount     int
+	addCount      int
 	// writtenBytes is the size of the transaction that merged this range. It is
 	// reported up so the merge DXF task can account RU the same way the
 	// transactional backfill workers do.
