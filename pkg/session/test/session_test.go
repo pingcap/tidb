@@ -20,6 +20,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1052,4 +1053,54 @@ insert into test.t values ("abc"); -- invalid statement
 	require.Equal(t, 0, req.NumRows())
 	require.NoError(t, r.Close())
 	dom.Close()
+}
+
+type internalSessionCounter struct {
+	*testkit.MockSessionManager
+	mu       sync.Mutex
+	sessions map[any]struct{}
+}
+
+func (c *internalSessionCounter) StoreInternalSession(se any) {
+	c.mu.Lock()
+	c.sessions[se] = struct{}{}
+	c.mu.Unlock()
+	c.MockSessionManager.StoreInternalSession(se)
+}
+
+func (c *internalSessionCounter) DeleteInternalSession(se any) {
+	c.mu.Lock()
+	delete(c.sessions, se)
+	c.mu.Unlock()
+	c.MockSessionManager.DeleteInternalSession(se)
+}
+
+func (c *internalSessionCounter) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.sessions)
+}
+
+func TestAdvisoryLockTimeoutUnregistersInternalSession(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	sm := &internalSessionCounter{MockSessionManager: &testkit.MockSessionManager{}, sessions: map[any]struct{}{}}
+	dom.InfoSyncer().SetSessionManager(sm)
+	tk1 := testkit.NewTestKit(t, store)
+	tk2 := testkit.NewTestKit(t, store)
+
+	// Background workers may register internal sessions for a short time,
+	// so wait for the count to settle.
+	countIs := func(n int) {
+		require.Eventually(t, func() bool { return sm.count() == n }, 5*time.Second, 10*time.Millisecond,
+			"expected %d registered internal sessions, got %d", n, sm.count())
+	}
+	tk1.MustQuery("select get_lock('test_lock', 1)").Check(testkit.Rows("1"))
+	countIs(1)
+	for range 3 {
+		tk2.MustQuery("select get_lock('test_lock', 1)").Check(testkit.Rows("0"))
+	}
+	// The sessions of the timed-out attempts must not stay registered.
+	countIs(1)
+	tk1.MustQuery("select release_lock('test_lock')").Check(testkit.Rows("1"))
+	countIs(0)
 }
