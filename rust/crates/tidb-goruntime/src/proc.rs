@@ -1496,6 +1496,15 @@ struct Unstarted {
 /// it, and only work that queues behind a busy worker moves.
 const STEAL_AFTER_NS: u64 = 100_000;
 
+/// How long an unstarted goroutine waits for an idle worker before its own
+/// worker starts it behind what is runnable there. Each waiting one wakes an
+/// idle worker after [`STEAL_AFTER_NS`], so by now there is none. A worker
+/// that always has one more goroutine to run never gets to
+/// [`LocalSched::start_unstarted`], and is not [`saturated`] either: without
+/// a bound the status port's connections waited seconds beside 800
+/// statements.
+const START_AFTER_NS: u64 = 1_000_000;
+
 /// [`STEAL_AFTER_NS`], raised by tests that check where a helper runs (an
 /// OS scheduling delay of the caller's thread would otherwise let an idle
 /// worker take it, as designed).
@@ -2019,14 +2028,15 @@ impl Shared {
         self.injected.store(true, Ordering::Release);
     }
 
-    /// Takes the oldest unstarted goroutine. Only a thief checks its age.
-    fn take_unstarted(&self, steal_at: Option<u64>) -> Option<Unstarted> {
+    /// Takes the oldest unstarted goroutine, or with `(now, after)` only if
+    /// it has waited that long.
+    fn take_unstarted(&self, waited: Option<(u64, u64)>) -> Option<Unstarted> {
         if self.runq_len.load(Ordering::Acquire) == 0 {
             return None;
         }
         let mut runq = self.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(now) = steal_at {
-            if now.saturating_sub(runq.front()?.queued_at) < steal_after_ns() {
+        if let Some((now, after)) = waited {
+            if now.saturating_sub(runq.front()?.queued_at) < after {
                 return None;
             }
         }
@@ -2267,9 +2277,17 @@ impl LocalSched {
     /// worker kept busy never empties and no worker is idle, so a
     /// statement's helpers (a commit's per-region prewrites) waited behind
     /// every goroutine that became runnable meanwhile. Go's order then
-    /// costs nothing: nothing would have taken them elsewhere.
+    /// costs nothing: nothing would have taken them elsewhere. Without
+    /// saturation the same holds for one that waited [`START_AFTER_NS`].
     fn start_own_unstarted_in_order(&self) {
-        if self.shared.runq_len.load(Ordering::Relaxed) == 0 || !saturated() {
+        if self.shared.runq_len.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if !saturated() {
+            let now = nanotime();
+            while let Some(unstarted) = self.shared.take_unstarted(Some((now, START_AFTER_NS))) {
+                self.push_unstarted(unstarted);
+            }
             return;
         }
         let mut started = self.unstarted_spare.borrow_mut();
@@ -2312,16 +2330,22 @@ impl LocalSched {
                 .shared
                 .iter()
                 .filter(|victim| !Arc::ptr_eq(victim, &self.shared))
-                .find_map(|victim| victim.take_unstarted(Some(now)))
+                .find_map(|victim| victim.take_unstarted(Some((now, steal_after_ns()))))
         });
-        let Some(Unstarted { job, stack_bytes, spawned_at, priority, tenant, .. }) = unstarted else {
+        let Some(unstarted) = unstarted else {
             return false;
         };
+        self.push_unstarted(unstarted);
+        true
+    }
+
+    /// Starts `unstarted` on this worker, behind what is runnable here.
+    fn push_unstarted(&self, unstarted: Unstarted) {
+        let Unstarted { job, stack_bytes, spawned_at, priority, tenant, .. } = unstarted;
         match task(job, stack_bytes, spawned_at) {
             Ok(task) => self.push(G::new(task, priority, tenant, self)),
             Err(error) => eprintln!("goroutine stack: {error}"),
         }
-        true
     }
 
     /// Go's spinning M (`findRunnable` before `stopm`): a worker out of
@@ -3625,7 +3649,8 @@ where
 /// workers): queued unstarted on the caller's worker, which runs it when it
 /// has nothing else, so a short statement's helpers share its thread; an
 /// idle worker takes it once it waited [`STEAL_AFTER_NS`] (Go `runqsteal`),
-/// so a long one's run in parallel. Off a goroutine it is [`spawn`].
+/// so a long one's run in parallel; after [`START_AFTER_NS`] it takes its
+/// turn on the caller's worker. Off a goroutine it is [`spawn`].
 ///
 /// # Errors
 ///
@@ -4039,6 +4064,32 @@ mod tests {
             goroutine.join().unwrap();
         }
         result.expect("the helper started while its worker stayed busy");
+    }
+
+    /// A worker that always has one more goroutine to run, and so is neither
+    /// out of work nor saturated, still starts a goroutine's helper.
+    #[test]
+    fn a_busy_worker_that_is_not_saturated_starts_a_helper() {
+        use std::sync::atomic::AtomicBool;
+        // No idle worker takes it. (Process-wide: nextest runs it alone.)
+        STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ran, started) = std::sync::mpsc::channel();
+        let busy = {
+            let stop = Arc::clone(&stop);
+            spawn(STACK, move || {
+                drop(go(STACK, move || ran.send(saturated()).unwrap()).unwrap());
+                while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                    yield_now();
+                }
+            })
+            .unwrap()
+        };
+        let result = started.recv_timeout(Duration::from_secs(2));
+        stop.store(true, Ordering::Relaxed);
+        busy.join().unwrap();
+        assert!(!result.expect("the helper started while its worker stayed busy"));
     }
 
     /// A goroutine's helpers started with [`go`] run on its worker when it
