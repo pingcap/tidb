@@ -52,6 +52,75 @@ func TestDumpServiceMatchesSQLDump(t *testing.T) {
 	t.Run("generated", func(t *testing.T) { testDumpServiceGeneratedColumns(t, server) })
 	t.Run("preamble", func(t *testing.T) { testDumpServiceSQLPreamble(t, server) })
 	t.Run("column_filter", func(t *testing.T) { testDumpServiceColumnFilter(t, server) })
+	t.Run("session_params", func(t *testing.T) { testDumpServiceSessionParams(t, server) })
+}
+
+func testDumpServiceSessionParams(t *testing.T, server *servertestkit.TidbTestSuite) {
+	db, err := sql.Open("mysql", server.GetDSN())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	db.SetMaxOpenConns(1)
+	dbt := testkit.NewDBTestKit(t, db)
+	dbt.MustExec("set time_zone='+00:00'")
+	dbt.MustExec("create database parity")
+	t.Cleanup(func() { dbt.MustExec("drop database parity") })
+	dbt.MustExec("create table parity.t (id int primary key, observed timestamp, word varchar(16), secret int)")
+	dbt.MustExec("set tidb_row_format_version=1")
+	dbt.MustExec("insert into parity.t values (1, '2020-01-02 03:04:05', '中文', 10)")
+	dbt.MustExec("set tidb_row_format_version=2")
+	dbt.MustExec("insert into parity.t values (2, '2021-03-04 05:06:07', 'tea', 20)")
+	dbt.MustExec("alter table parity.t add column added timestamp not null default '2022-01-01 00:00:12'")
+
+	edit := func(conf *Config) {
+		conf.SessionParams = map[string]any{"time_zone": "+08:00", "sql_mode": "ANSI_QUOTES", "tidb_enable_paging": true}
+		conf.columnFilter = newColumnFilterConfigForTest(t, columnFilterRule{Matcher: []string{"parity.t"}, Columns: []string{"*", "!secret"}})
+	}
+	var serviceDir string
+	format := dumpServiceParityFormat{fileType: FileFormatSQLTextString, read: readSQLDataRows}
+	sqlRows, kvRows := dumpParityOutputs(t, server, format, edit, func(conf *Config) {
+		edit(conf)
+		serviceDir = conf.OutputDirPath
+	})
+	require.Equal(t, []string{
+		"(1,'2020-01-02 11:04:05','中文','2022-01-01 08:00:12')",
+		"(2,'2021-03-04 13:06:07','tea','2022-01-01 08:00:12')",
+	}, kvRows)
+	require.Equal(t, sqlRows, kvRows)
+	dbSchema, err := os.ReadFile(filepath.Join(serviceDir, "parity-schema-create.sql"))
+	require.NoError(t, err)
+	require.Contains(t, string(dbSchema), `CREATE DATABASE IF NOT EXISTS "parity"`)
+
+	dbt.MustExec("create database parity_restore")
+	t.Cleanup(func() { dbt.MustExec("drop database parity_restore") })
+	dbt.MustExec("use parity_restore")
+	paths := append([]string{filepath.Join(serviceDir, "parity.t-schema.sql")}, parityDataFiles(t, serviceDir, ".sql")...)
+	for _, path := range paths {
+		dbt.MustExec("set time_zone='+00:00', sql_mode=default")
+		file, err := os.ReadFile(path)
+		require.NoError(t, err)
+		for _, statement := range strings.Split(strings.TrimSpace(string(file)), ";\n") {
+			dbt.MustExec(statement)
+		}
+		var zone string
+		require.NoError(t, db.QueryRow("select @@time_zone").Scan(&zone))
+		require.Equal(t, "+08:00", zone)
+	}
+	dbt.MustExec("set time_zone='+00:00'")
+	var observed, added string
+	require.NoError(t, db.QueryRow("select observed, added from parity_restore.t where id=1").Scan(&observed, &added))
+	require.Equal(t, "2020-01-02 03:04:05", observed)
+	require.Equal(t, "2022-01-01 00:00:12", added)
+	dbt.MustExec("insert into parity_restore.t(id) values (3)")
+	require.NoError(t, db.QueryRow("select added from parity_restore.t where id=3").Scan(&added))
+	require.Equal(t, "2022-01-01 00:00:12", added)
+
+	csv := dumpServiceParityFormat{fileType: FileFormatCSVString, read: readCSVDataRows}
+	editCSV := func(conf *Config) {
+		conf.SessionParams = map[string]any{"character_set_results": "gbk", "time_zone": "+00:00"}
+	}
+	sqlRows, kvRows = dumpParityOutputs(t, server, csv, editCSV, editCSV)
+	require.Equal(t, sqlRows, kvRows)
+	require.Contains(t, strings.Join(kvRows, "\n"), "\xd6\xd0\xce\xc4")
 }
 
 func testDumpServiceColumnFilter(t *testing.T, server *servertestkit.TidbTestSuite) {

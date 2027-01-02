@@ -24,23 +24,31 @@ import (
 )
 
 // CreateDatabaseSQL renders a database schema with the offline export session settings.
-func CreateDatabaseSQL(database *model.DBInfo) (string, error) {
+func CreateDatabaseSQL(database *model.DBInfo, params SessionParams) (string, error) {
+	session, err := newOfflineContext(offlineShowCreate, params)
+	if err != nil {
+		return "", err
+	}
 	var output bytes.Buffer
-	if err := executor.ConstructResultOfShowCreateDatabase(newSchemaContext(), database, true, &output); err != nil {
+	if err := executor.ConstructResultOfShowCreateDatabase(session, database, true, &output); err != nil {
 		return "", errors.Annotatef(err, "build schema for kv database %q", database.Name.O)
 	}
 	return output.String(), nil
 }
 
 // CreateTableSQL renders a table schema using persisted snapshot AutoID bases.
-func CreateTableSQL(reader tidbmeta.Reader, database *model.DBInfo, table *model.TableInfo) (string, error) {
+func CreateTableSQL(reader tidbmeta.Reader, database *model.DBInfo, table *model.TableInfo, params SessionParams) (string, error) {
 	allocators, err := metadataAllocators(reader, database.ID, table)
 	if err != nil {
 		return "", errors.Annotatef(err, "read auto ID bases for kv table %q", table.Name.O)
 	}
+	session, err := newOfflineContext(offlineShowCreate, params)
+	if err != nil {
+		return "", err
+	}
 	var output bytes.Buffer
 	if err := executor.ConstructResultOfShowCreateTable(
-		newSchemaContext(), database.Name, table, allocators, &output,
+		session, database.Name, table, allocators, &output,
 	); err != nil {
 		return "", errors.Annotatef(err, "build schema for kv table %q", table.Name.O)
 	}
