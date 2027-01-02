@@ -36,6 +36,7 @@ import (
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	h "github.com/pingcap/tidb/pkg/util/hint"
+	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
@@ -2326,4 +2327,121 @@ func setupStarterFTSTest(t *testing.T) {
 	t.Cleanup(func() {
 		require.NoError(t, deploymode.Set(originalMode))
 	})
+}
+
+func TestSelectFTSIndexPrefersParserErrorOverUnrelatedMissingColumn(t *testing.T) {
+	newTestDS := func(bodyFirst bool) (*DataSource, intset.FastIntSet) {
+		ctx := mock.NewContext()
+		ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed = true
+
+		titleColInfo := &model.ColumnInfo{
+			ID:        2,
+			Name:      ast.NewCIStr("title"),
+			Offset:    0,
+			FieldType: *types.NewFieldType(mysql.TypeBlob),
+			State:     model.StatePublic,
+		}
+		bodyColInfo := &model.ColumnInfo{
+			ID:        3,
+			Name:      ast.NewCIStr("body"),
+			Offset:    1,
+			FieldType: *types.NewFieldType(mysql.TypeBlob),
+			State:     model.StatePublic,
+		}
+
+		ftTitle := &model.IndexInfo{
+			ID:      10,
+			Name:    ast.NewCIStr("ft_title"),
+			State:   model.StatePublic,
+			Columns: []*model.IndexColumn{{Name: titleColInfo.Name, Offset: titleColInfo.Offset}},
+			FullTextInfo: &ast.FullTextIndexInfo{
+				IndexFields: []ast.FullTextIndexFieldInfo{
+					{
+						ColumnID: titleColInfo.ID,
+						IndexFieldOption: ast.FullTextIndexFieldOption{
+							AnalyzerType: ast.FullTextParserTypeStandardV1,
+						},
+					},
+				},
+			},
+		}
+		ftBody := &model.IndexInfo{
+			ID:      11,
+			Name:    ast.NewCIStr("ft_body"),
+			State:   model.StatePublic,
+			Columns: []*model.IndexColumn{{Name: bodyColInfo.Name, Offset: bodyColInfo.Offset}},
+			FullTextInfo: &ast.FullTextIndexInfo{
+				IndexFields: []ast.FullTextIndexFieldInfo{
+					{
+						ColumnID: bodyColInfo.ID,
+						IndexFieldOption: ast.FullTextIndexFieldOption{
+							AnalyzerType: ast.FullTextParserTypeStandardV1,
+						},
+					},
+				},
+			},
+		}
+
+		indices := []*model.IndexInfo{ftTitle, ftBody}
+		if bodyFirst {
+			indices = []*model.IndexInfo{ftBody, ftTitle}
+		}
+
+		tableInfo := &model.TableInfo{
+			ID:      100,
+			Name:    ast.NewCIStr("t_diag"),
+			Columns: []*model.ColumnInfo{titleColInfo, bodyColInfo},
+			Indices: indices,
+			State:   model.StatePublic,
+		}
+
+		bodyCol := &expression.Column{
+			UniqueID: 2,
+			ID:       bodyColInfo.ID,
+			OrigName: "test.t_diag.body",
+			RetType:  bodyColInfo.FieldType.Clone(),
+		}
+
+		queryConst := &expression.Constant{
+			Value:   types.NewStringDatum("world"),
+			RetType: types.NewFieldType(mysql.TypeVarchar),
+		}
+		matchFn, err := expression.NewFunction(
+			ctx.GetExprCtx(),
+			ast.FTSMatchWord,
+			types.NewFieldType(mysql.TypeTiny),
+			queryConst,
+			bodyCol,
+			mustFTSParserArg(t, string(ast.FullTextParserTypeNgramV1)),
+		)
+		require.NoError(t, err)
+
+		paths := make([]*util.AccessPath, 0, len(indices))
+		for _, idx := range indices {
+			paths = append(paths, &util.AccessPath{Index: idx})
+		}
+
+		ds := DataSource{
+			TableInfo:           tableInfo,
+			PushedDownConds:     []expression.Expression{matchFn},
+			PossibleAccessPaths: paths,
+		}.Init(ctx, 0)
+
+		conds := intset.NewFastIntSet(0)
+		return ds, conds
+	}
+
+	for _, bodyFirst := range []bool{false, true} {
+		ds, conds := newTestDS(bodyFirst)
+		selected, err := selectFTSIndex(ds, conds)
+		require.Nil(t, selected)
+		require.Error(t, err)
+		require.Contains(
+			t,
+			err.Error(),
+			"full-text index ft_body does not provide parser NGRAM_V1 for column test.t_diag.body",
+			"bodyFirst=%v",
+			bodyFirst,
+		)
+	}
 }
