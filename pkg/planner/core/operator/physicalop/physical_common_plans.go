@@ -168,10 +168,6 @@ type Update struct {
 	// It records the column position of each related table.
 	TblColPosInfos TblColPosInfoSlice `plan-cache-clone:"shallow"`
 
-	// Used when partition sets are given.
-	// e.g. update t partition(p0) set a = 1;
-	PartitionedTable []table.PartitionedTable `plan-cache-clone:"shallow"`
-
 	// TblID2Table stores related tables' info of this Update statement.
 	TblID2Table map[int64]table.Table `plan-cache-clone:"shallow"`
 
@@ -191,8 +187,8 @@ func (p *Update) MemoryUsage() (sum int64) {
 		return
 	}
 
-	sum = p.SimpleSchemaProducer.MemoryUsage() + size.SizeOfSlice*3 + int64(cap(p.OrderedList))*size.SizeOfPointer +
-		size.SizeOfBool + size.SizeOfInt + size.SizeOfInterface + int64(cap(p.PartitionedTable))*size.SizeOfInterface +
+	sum = p.SimpleSchemaProducer.MemoryUsage() + size.SizeOfSlice*2 + int64(cap(p.OrderedList))*size.SizeOfPointer +
+		size.SizeOfBool + size.SizeOfInt + size.SizeOfInterface +
 		int64(len(p.TblID2Table))*(size.SizeOfInt64+size.SizeOfInterface)
 	if p.SelectPlan != nil {
 		sum += p.SelectPlan.MemoryUsage()
@@ -301,6 +297,10 @@ type TblColPosInfo struct {
 	// IndexesRowLayout store the row layout of indexes. We need it if column pruning happens.
 	// If it's nil, means no column pruning happens.
 	IndexesRowLayout table.IndexesLayout
+
+	// PartitionedTable is only set for a partitioned table in UPDATE. It has the partition set given to this alias,
+	// e.g. update t partition(p0) set a = 1;
+	PartitionedTable table.PartitionedTable
 }
 
 // MemoryUsage return the memory usage of TblColPosInfo
@@ -309,7 +309,7 @@ func (t *TblColPosInfo) MemoryUsage() (sum int64) {
 		return
 	}
 
-	sum = size.SizeOfInt64 + size.SizeOfInt*2
+	sum = size.SizeOfInt64 + size.SizeOfInt*2 + size.SizeOfInterface
 	if t.HandleCols != nil {
 		sum += t.HandleCols.MemoryUsage()
 	}

@@ -5626,6 +5626,12 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	handleMap := make(map[int64][]util.HandleCols)
 	handleMap[tableInfo.ID] = []util.HandleCols{handleCols}
 	b.handleHelper.pushMap(handleMap)
+	if b.inUpdateStmt && len(samplePartitions) > 0 {
+		if b.updatePartitionedTables == nil {
+			b.updatePartitionedTables = make(map[int64]table.PartitionedTable)
+		}
+		b.updatePartitionedTables[handleCols.GetCol(0).UniqueID] = samplePartitions[0]
+	}
 	ds.SetSchema(schema)
 	ds.SetOutputNames(names)
 	setTiFlashLMFilterColumns(ds, b.TableHints())
@@ -6742,7 +6748,10 @@ func (b *PlanBuilder) buildUpdate(ctx context.Context, update *ast.UpdateStmt) (
 	if err != nil {
 		return nil, err
 	}
-	updt.PartitionedTable = b.partitionedTable
+	for i := range updt.TblColPosInfos {
+		info := &updt.TblColPosInfos[i]
+		info.PartitionedTable = b.updatePartitionedTables[info.HandleCols.GetCol(0).UniqueID]
+	}
 	updt.TblID2Table = tblID2table
 	err = updt.BuildOnUpdateFKTriggers(b.ctx, b.is, tblID2table)
 	return updt, err

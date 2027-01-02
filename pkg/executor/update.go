@@ -153,7 +153,7 @@ func (e *UpdateExec) partitionRowKey(content physicalop.TblColPosInfo, handle kv
 		return nil
 	}
 	// Aliases of a table share this table object, which has only one alias's PARTITION () set,
-	// so locate the row without it.
+	// so locate the row without it. updateRecord checks the set of the alias.
 	p, err := pt.GetPartitionedTable().GetPartitionByRow(e.Ctx().GetExprCtx().GetEvalCtx(), row[content.Start:content.End])
 	if err != nil {
 		// Keep the plain handle, updateRecord reports the error where UPDATE IGNORE handles it.
@@ -315,6 +315,11 @@ func (e *UpdateExec) exec(
 			}
 		}
 		tbl := e.tblID2table[content.TblID]
+		if content.PartitionedTable != nil {
+			// Aliases of a table can have different PARTITION () sets.
+			// e.g. update t partition (p0) set a = 1, it returns an error if the new row is not in p0.
+			tbl = content.PartitionedTable
+		}
 		handle := e.handles[i]
 
 		oldData := row[content.Start:content.End]
