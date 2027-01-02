@@ -3954,6 +3954,29 @@ func (s *SessionVars) GetRelatedTableForMDL() *sync.Map {
 	return s.TxnCtx.relatedTableForMDL
 }
 
+// SnapshotRelatedTableForMDL copies the table ID -> schema version records of
+// the metadata locks held by this transaction. It returns nil when the
+// transaction holds no table-level metadata lock. The copy lets the caller keep
+// blocking DDL after the transaction context is cleaned up, e.g. when the
+// commit result is undetermined and a delayed prewrite can still land.
+func (tc *TransactionContext) SnapshotRelatedTableForMDL() map[int64]int64 {
+	tc.tdmLock.Lock()
+	defer tc.tdmLock.Unlock()
+	related := tc.relatedTableForMDL
+	if related == nil {
+		return nil
+	}
+	var snapshot map[int64]int64
+	related.Range(func(tblID, ver any) bool {
+		if snapshot == nil {
+			snapshot = make(map[int64]int64, 4)
+		}
+		snapshot[tblID.(int64)] = ver.(int64)
+		return true
+	})
+	return snapshot
+}
+
 // GetRelatedTableForReadOnly gets the MDL-independent table-access set used to
 // drain transactions before a database read-only transition finishes.
 func (s *SessionVars) GetRelatedTableForReadOnly() *sync.Map {

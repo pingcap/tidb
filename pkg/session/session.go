@@ -632,9 +632,34 @@ func (s *session) doCommit(ctx context.Context) error {
 
 	err = s.commitTxnWithTemporaryData(tikvutil.SetSessionID(ctx, sessVars.ConnectionID), &s.txn)
 	if err != nil {
+		s.retainMDLForUndeterminedCommit(err)
 		err = s.handleAssertionFailure(ctx, err)
 	}
 	return err
+}
+
+// retainMDLForUndeterminedCommit hands the table-level metadata locks held by
+// this transaction over to the info schema syncer when the commit result is
+// undetermined, e.g. the connection is killed or the commit RPC times out after
+// an async-commit/1PC prewrite was already sent. The syncer keeps blocking the
+// MDL synchronization of DDL jobs on those tables for the async commit safe
+// window, so the delayed prewrite cannot commit with an old schema after the
+// DDL job has moved on.
+//
+// It must be called before TxnCtx.Cleanup wipes the MDL records: doCommit is
+// shared by CommitTxn, the auto-retry path and RefreshTxnCtx, and the retry
+// defer calls RollbackTxn (which cleans up TxnCtx) on failure, so registering
+// here is early enough for all of them.
+func (s *session) retainMDLForUndeterminedCommit(err error) {
+	if !terror.ErrResultUndetermined.Equal(err) || !vardef.IsMDLEnabled() {
+		return
+	}
+	dom := domain.GetDomain(s)
+	if dom == nil {
+		// NextGen cross-keyspace sessions may not bind a domain.
+		return
+	}
+	dom.RetainMDLForUndeterminedTxn(s.sessionVars.TxnCtx.SnapshotRelatedTableForMDL())
 }
 
 type cachedTableRenewLease struct {

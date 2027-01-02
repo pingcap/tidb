@@ -26,6 +26,7 @@ import (
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/ddl/schemaver"
 	"github.com/pingcap/tidb/pkg/ddl/systable"
@@ -77,11 +78,34 @@ type Syncer struct {
 	loader            *Loader
 	logger            *zap.Logger
 	crossKS           bool
+	// undeterminedCommitMDL retains the table-level metadata locks of
+	// transactions whose commit result is undetermined, so that a delayed
+	// async-commit/1PC prewrite cannot commit after a DDL job passes the MDL
+	// barrier while those transactions were still using an older schema.
+	undeterminedCommitMDL undeterminedCommitMDLRecords
+	// nowFn overrides the clock used by MDL retention. Tests set it to drive
+	// expiry without waiting on the real clock. A nil value means time.Now.
+	nowFn func() time.Time
 
 	// below fields are set when running background routines
 	isCoordinatorGetter func() sessmgr.InfoSchemaCoordinator
 	schemaVerSyncer     schemaver.Syncer
 	minJobIDRefresher   *systable.MinJobIDRefresher
+}
+
+func (s *Syncer) currentTime() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+// mdlCheckLoopState holds the per-loop bookkeeping that must survive across
+// MDL check rounds, including the retry flag used after a retained MDL expires.
+type mdlCheckLoopState struct {
+	lastCheckedVersion int64
+	haveJobToCheck     bool
+	jobCache           map[int64]int64
 }
 
 // New creates a new Syncer instance.
@@ -214,12 +238,111 @@ func (s *Syncer) skipMDLCheck(tableIDs map[int64]struct{}, is infoschema.InfoSch
 	return true
 }
 
+// undeterminedCommitMDLRecord holds the table-level metadata locks (table ID ->
+// held schema version) of one transaction whose commit result is undetermined.
+type undeterminedCommitMDLRecord struct {
+	tableVers map[int64]int64
+	expiresAt time.Time
+}
+
+// undeterminedCommitMDLRecords is a mutex-protected short-term list of
+// undeterminedCommitMDLRecord. Records are expected to live only for the async
+// commit safe window (a few seconds), so a plain slice is enough.
+type undeterminedCommitMDLRecords struct {
+	mu      sync.Mutex
+	records []undeterminedCommitMDLRecord
+}
+
+// RetainMDLForUndeterminedTxn records the table-level metadata locks held by a
+// transaction whose commit result is undetermined. The MDL check loop keeps
+// blocking DDL jobs on those tables until the retention expires, covering the
+// window in which a delayed async-commit/1PC prewrite can still commit with the
+// old schema. The retention follows the same safe window convention as
+// delayForAsyncCommit in DDL.
+// The syncer takes ownership of tableVers. Callers must not modify it after this call.
+func (s *Syncer) RetainMDLForUndeterminedTxn(tableVers map[int64]int64) {
+	cfg := config.GetGlobalConfig().TiKVClient.AsyncCommit
+	s.retainMDLForUndeterminedTxn(tableVers, cfg.SafeWindow+cfg.AllowedClockDrift)
+}
+
+func (s *Syncer) retainMDLForUndeterminedTxn(tableVers map[int64]int64, retention time.Duration) {
+	if len(tableVers) == 0 || retention <= 0 {
+		return
+	}
+	s.undeterminedCommitMDL.mu.Lock()
+	s.undeterminedCommitMDL.records = append(s.undeterminedCommitMDL.records, undeterminedCommitMDLRecord{
+		tableVers: tableVers,
+		expiresAt: s.currentTime().Add(retention),
+	})
+	s.undeterminedCommitMDL.mu.Unlock()
+}
+
+// UndeterminedCommitMDLRecords returns a snapshot of the retained records as
+// table ID -> held schema version maps. It is exported for testing.
+func (s *Syncer) UndeterminedCommitMDLRecords() []map[int64]int64 {
+	s.undeterminedCommitMDL.mu.Lock()
+	defer s.undeterminedCommitMDL.mu.Unlock()
+	records := make([]map[int64]int64, 0, len(s.undeterminedCommitMDL.records))
+	for _, r := range s.undeterminedCommitMDL.records {
+		records = append(records, maps.Clone(r.tableVers))
+	}
+	return records
+}
+
+// pruneUndeterminedCommitMDL drops expired retention records. It runs on every
+// MDL check tick so records are reclaimed even when there is no DDL job.
+func (s *Syncer) pruneUndeterminedCommitMDL(now time.Time) {
+	s.undeterminedCommitMDL.mu.Lock()
+	defer s.undeterminedCommitMDL.mu.Unlock()
+	records := s.undeterminedCommitMDL.records
+	if len(records) == 0 {
+		return
+	}
+	kept := records[:0]
+	for _, r := range records {
+		if now.Before(r.expiresAt) {
+			kept = append(kept, r)
+		}
+	}
+	// Clear the tail so the expired maps are not retained by the backing array.
+	for i := len(kept); i < len(records); i++ {
+		records[i] = undeterminedCommitMDLRecord{}
+	}
+	s.undeterminedCommitMDL.records = kept
+}
+
+// filterJobsBlockedByUndeterminedCommit removes from jobs the DDL jobs that are
+// still blocked by the retained metadata locks of transactions whose commit
+// result is undetermined. A job is blocked only while the retention is alive,
+// one of its tables is held, and the held schema version is older than the
+// job's version. When several transactions hold the same table, each record's
+// version and expiry is evaluated on its own.
+func (s *Syncer) filterJobsBlockedByUndeterminedCommit(jobs map[int64]*mdldef.JobMDL, now time.Time) {
+	s.undeterminedCommitMDL.mu.Lock()
+	defer s.undeterminedCommitMDL.mu.Unlock()
+	for _, record := range s.undeterminedCommitMDL.records {
+		if !now.Before(record.expiresAt) {
+			continue
+		}
+		for tblID, heldVer := range record.tableVers {
+			for jobID, jobMDL := range jobs {
+				if _, ok := jobMDL.TableIDs[tblID]; ok && heldVer < jobMDL.Ver {
+					delete(jobs, jobID)
+					s.logger.Debug("DDL job blocked by retained MDL of a transaction with undetermined commit result",
+						zap.Int64("jobID", jobID),
+						zap.Int64("table ID", tblID),
+						zap.Int64("held version", heldVer),
+						zap.Int64("job version", jobMDL.Ver))
+				}
+			}
+		}
+	}
+}
+
 // MDLCheckLoop is a loop that checks the MDL locks periodically.
 func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 	ticker := time.Tick(mdlCheckLookDuration)
-	var lastCheckedVersion int64
-	haveJobToCheck := false
-	jobCache := make(map[int64]int64, 1000)
+	state := mdlCheckLoopState{jobCache: make(map[int64]int64, 1000)}
 
 	for {
 		// Wait for channels
@@ -230,67 +353,86 @@ func (s *Syncer) MDLCheckLoop(ctx context.Context) {
 			return
 		}
 
-		if !vardef.IsMDLEnabled() {
-			continue
-		}
+		s.checkMDLOnce(&state)
+	}
+}
 
-		s.mdlCheckTableInfo.mu.Lock()
-		maxVer := s.mdlCheckTableInfo.newestVer
-		if maxVer > lastCheckedVersion {
-			lastCheckedVersion = maxVer
-		} else if !haveJobToCheck {
-			// Schema doesn't change, and no job to check in the last run.
-			s.mdlCheckTableInfo.mu.Unlock()
-			continue
-		}
+// checkMDLOnce runs one MDL check round. Tests call it directly so assertions
+// can wait for a completed round instead of a real-time window.
+func (s *Syncer) checkMDLOnce(state *mdlCheckLoopState) {
+	// Reclaim expired records even if MDL was disabled after the handoff.
+	now := s.currentTime()
+	s.pruneUndeterminedCommitMDL(now)
 
-		checkingJobCnt := len(s.mdlCheckTableInfo.jobs)
-		if checkingJobCnt == 0 {
-			haveJobToCheck = false
-			s.mdlCheckTableInfo.mu.Unlock()
-			continue
-		}
+	if !vardef.IsMDLEnabled() {
+		return
+	}
 
-		jobs := maps.Clone(s.mdlCheckTableInfo.jobs)
+	s.mdlCheckTableInfo.mu.Lock()
+	maxVer := s.mdlCheckTableInfo.newestVer
+	if maxVer > state.lastCheckedVersion {
+		state.lastCheckedVersion = maxVer
+	} else if !state.haveJobToCheck {
+		// Schema doesn't change, and no job to check in the last run.
 		s.mdlCheckTableInfo.mu.Unlock()
+		return
+	}
 
-		haveJobToCheck = true
+	checkingJobCnt := len(s.mdlCheckTableInfo.jobs)
+	if checkingJobCnt == 0 {
+		state.haveJobToCheck = false
+		s.mdlCheckTableInfo.mu.Unlock()
+		return
+	}
 
-		coordinator := s.isCoordinatorGetter()
-		if coordinator == nil {
-			s.logger.Info("session manager is nil")
+	jobs := maps.Clone(s.mdlCheckTableInfo.jobs)
+	s.mdlCheckTableInfo.mu.Unlock()
+
+	state.haveJobToCheck = true
+
+	coordinator := s.isCoordinatorGetter()
+	if coordinator == nil {
+		s.logger.Info("session manager is nil")
+	} else {
+		coordinator.CheckOldRunningTxn(jobs)
+	}
+
+	// The commit path registers retained MDL before TxnCtx.Cleanup drops the
+	// session-held locks. Check active transactions first, then retained
+	// records, so a transaction that hands off between the two scans is still
+	// observed by at least one of them.
+	s.filterJobsBlockedByUndeterminedCommit(jobs, now)
+
+	// if there are sessions using older schema version to access tables
+	// involved in a DDL job, CheckOldRunningTxn will remove it from 'jobs',
+	// so the remaining items are the jobs that can proceed to the next step.
+	// Jobs filtered out above also keep haveJobToCheck set, so the loop
+	// retries reporting them after the retention expires even if no new
+	// schema version arrives.
+	if len(jobs) == checkingJobCnt {
+		state.haveJobToCheck = false
+	}
+
+	// Try to gc jobCache.
+	if len(state.jobCache) > 1000 {
+		state.jobCache = make(map[int64]int64, 1000)
+	}
+
+	for jobID, jMDL := range jobs {
+		ver := jMDL.Ver
+		if cver, ok := state.jobCache[jobID]; ok && cver >= ver {
+			// Already update, skip it.
+			continue
+		}
+		s.logger.Info("mdl gets lock, update self version to owner",
+			zap.Int64("jobID", jobID), zap.Int64("version", ver))
+		err := s.schemaVerSyncer.UpdateSelfVersion(context.Background(), jobID, ver)
+		if err != nil {
+			state.haveJobToCheck = true
+			s.logger.Warn("mdl gets lock, update self version to owner failed",
+				zap.Int64("jobID", jobID), zap.Int64("version", ver), zap.Error(err))
 		} else {
-			coordinator.CheckOldRunningTxn(jobs)
-		}
-
-		// if there are sessions using older schema version to access tables
-		// involved in a DDL job, CheckOldRunningTxn will remove it from 'jobs',
-		// so the remaining items are the jobs that can proceed to the next step.
-		if len(jobs) == checkingJobCnt {
-			haveJobToCheck = false
-		}
-
-		// Try to gc jobCache.
-		if len(jobCache) > 1000 {
-			jobCache = make(map[int64]int64, 1000)
-		}
-
-		for jobID, jMDL := range jobs {
-			ver := jMDL.Ver
-			if cver, ok := jobCache[jobID]; ok && cver >= ver {
-				// Already update, skip it.
-				continue
-			}
-			s.logger.Info("mdl gets lock, update self version to owner",
-				zap.Int64("jobID", jobID), zap.Int64("version", ver))
-			err := s.schemaVerSyncer.UpdateSelfVersion(context.Background(), jobID, ver)
-			if err != nil {
-				haveJobToCheck = true
-				s.logger.Warn("mdl gets lock, update self version to owner failed",
-					zap.Int64("jobID", jobID), zap.Int64("version", ver), zap.Error(err))
-			} else {
-				jobCache[jobID] = ver
-			}
+			state.jobCache[jobID] = ver
 		}
 	}
 }

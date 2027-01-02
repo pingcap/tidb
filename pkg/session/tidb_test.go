@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
@@ -30,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
@@ -42,7 +44,10 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/breakpoint"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/tikvrpc/interceptor"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/tests/v3/integration"
@@ -537,4 +542,113 @@ func TestSchemaCacheSizeVar(t *testing.T) {
 	require.Equal(t, size, uint64(vardef.DefTiDBSchemaCacheSize))
 	require.Equal(t, isNull, false)
 	require.NoError(t, txn.Rollback())
+}
+
+// TestRetainMDLForUndeterminedCommit verifies the MDL handoff when a fast
+// commit's prewrite succeeds in TiKV but its response does not reach TiDB.
+func TestRetainMDLForUndeterminedCommit(t *testing.T) {
+	originalMDL := vardef.IsMDLEnabled()
+	t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
+	vardef.SetEnableMDL(true)
+	// Keep the record alive through the assertions even on a slow test runner.
+	// The syncer tests cover expiry with a controlled clock.
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.AsyncCommit.SafeWindow = time.Hour
+	})
+
+	store, dom := CreateStoreAndBootstrap(t)
+	defer func() { require.NoError(t, store.Close()) }()
+	defer dom.Close()
+
+	se := CreateSessionAndSetID(t, store)
+	defer se.Close()
+
+	MustExec(t, se, "create table test.t (a int primary key)")
+	tblID := dom.MustGetTableID(t, "test", "t")
+	verAfterCreate := dom.InfoSchema().SchemaMetaVersion()
+
+	// A normal commit does not retain any MDL.
+	MustExec(t, se, "begin")
+	MustExec(t, se, "insert into test.t values (1)")
+	MustExec(t, se, "commit")
+	require.Empty(t, dom.UndeterminedCommitMDLRecords())
+
+	for i, mode := range []struct {
+		name  string
+		sql   string
+		onePC bool
+	}{
+		{"1PC", "set tidb_enable_1pc=on, tidb_enable_async_commit=off", true},
+		{"AsyncCommit", "set tidb_enable_1pc=off, tidb_enable_async_commit=on", false},
+	} {
+		for j, fault := range []string{"kill", "timeout"} {
+			t.Run(mode.name+"/"+fault, func(t *testing.T) {
+				se := CreateSessionAndSetID(t, store)
+				defer se.Close()
+				MustExec(t, se, mode.sql)
+				MustExec(t, se, "begin optimistic")
+				MustExec(t, se, "insert into test.t values (?)", 2+i*2+j)
+
+				txn, err := se.Txn(true)
+				require.NoError(t, err)
+				vars := se.GetSessionVars()
+				txnCtx := vars.TxnCtx
+				wantMDL := map[int64]int64{tblID: verAfterCreate}
+				require.Equal(t, wantMDL, txnCtx.SnapshotRelatedTableForMDL())
+				recordCount := len(dom.UndeterminedCommitMDLRecords())
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if fault == "timeout" {
+					// Keep the response loss terminal so it cannot be resolved by a retry.
+					testfailpoint.Enable(t, "tikvclient/noRetryOnRpcError", "return(true)")
+				}
+
+				var tryOnePC, useAsyncCommit bool
+				var prewrite *kvrpcpb.PrewriteResponse
+				txn.SetOption(kv.RPCInterceptor, interceptor.NewRPCInterceptor("losePrewriteResponse", func(next interceptor.RPCInterceptorFunc) interceptor.RPCInterceptorFunc {
+					return func(target string, req *tikvrpc.Request) (*tikvrpc.Response, error) {
+						if req.Type != tikvrpc.CmdPrewrite {
+							return next(target, req)
+						}
+						tryOnePC = req.Prewrite().GetTryOnePc()
+						useAsyncCommit = req.Prewrite().GetUseAsyncCommit()
+						resp, err := next(target, req)
+						if err != nil {
+							return nil, err
+						}
+						prewrite = resp.Resp.(*kvrpcpb.PrewriteResponse)
+						// The server has processed the request, but TiDB is still
+						// waiting for its response. Mirror the KILL signal and
+						// dispatch cancellation for a single connection.
+						if fault == "kill" {
+							vars.SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
+							cancel()
+							return nil, ctx.Err()
+						}
+						return nil, context.DeadlineExceeded
+					}
+				}))
+
+				_, err = se.Execute(ctx, "commit")
+				require.NotNil(t, prewrite, "the transaction must reach TiKV's prewrite")
+				require.Nil(t, prewrite.GetRegionError())
+				require.Empty(t, prewrite.GetErrors())
+				require.Equal(t, mode.onePC, tryOnePC)
+				require.Equal(t, !mode.onePC, useAsyncCommit)
+				if mode.onePC {
+					require.Positive(t, prewrite.GetOnePcCommitTs())
+				} else {
+					require.Positive(t, prewrite.GetMinCommitTs())
+					require.Zero(t, prewrite.GetOnePcCommitTs())
+				}
+				require.True(t, terror.ErrResultUndetermined.Equal(err), "%v", err)
+				require.Nil(t, txnCtx.SnapshotRelatedTableForMDL())
+
+				records := dom.UndeterminedCommitMDLRecords()
+				require.Len(t, records, recordCount+1)
+				require.Equal(t, wantMDL, records[recordCount])
+			})
+		}
+	}
 }

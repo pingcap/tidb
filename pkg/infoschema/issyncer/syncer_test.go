@@ -20,10 +20,12 @@ import (
 	"time"
 
 	"github.com/ngaut/pools"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/schemaver"
 	"github.com/pingcap/tidb/pkg/ddl/systable"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/infoschema/issyncer/mdldef"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
@@ -33,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/session/sessmgr"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
@@ -173,6 +176,140 @@ func TestSyncerMDLForNewLegacySystemTable(t *testing.T) {
 	defer waitCancel()
 	_, err = versionSyncer.WaitVersionSynced(waitCtx, builtinJobID, 2, true)
 	require.NoError(t, err, "the assumed server must acknowledge the newly discovered built-in")
+}
+
+func TestFilterJobsBlockedByUndeterminedCommit(t *testing.T) {
+	newJobs := func() map[int64]*mdldef.JobMDL {
+		return map[int64]*mdldef.JobMDL{
+			1: {Ver: 20, TableIDs: map[int64]struct{}{100: {}}},
+			2: {Ver: 20, TableIDs: map[int64]struct{}{200: {}}},
+		}
+	}
+
+	// Empty snapshots and non-positive retentions record nothing.
+	syncer := New(nil, nil, 0, nil, nil, nil)
+	syncer.retainMDLForUndeterminedTxn(nil, time.Second)
+	syncer.retainMDLForUndeterminedTxn(map[int64]int64{}, time.Second)
+	syncer.retainMDLForUndeterminedTxn(map[int64]int64{100: 10}, 0)
+	require.Empty(t, syncer.UndeterminedCommitMDLRecords())
+
+	// A live record blocks only the jobs whose tables it holds with an older
+	// schema version.
+	syncer.retainMDLForUndeterminedTxn(map[int64]int64{100: 10}, time.Hour)
+	jobs := newJobs()
+	syncer.filterJobsBlockedByUndeterminedCommit(jobs, time.Now())
+	require.NotContains(t, jobs, int64(1))
+	require.Contains(t, jobs, int64(2))
+
+	// A held version not older than the job's version does not block.
+	syncer = New(nil, nil, 0, nil, nil, nil)
+	syncer.retainMDLForUndeterminedTxn(map[int64]int64{100: 20}, time.Hour)
+	jobs = newJobs()
+	syncer.filterJobsBlockedByUndeterminedCommit(jobs, time.Now())
+	require.Len(t, jobs, 2)
+
+	// A record stops blocking and can be pruned exactly at expiry.
+	syncer = New(nil, nil, 0, nil, nil, nil)
+	now := time.Unix(1_700_000_000, 0)
+	syncer.nowFn = func() time.Time { return now }
+	syncer.retainMDLForUndeterminedTxn(map[int64]int64{100: 10}, time.Hour)
+	now = now.Add(time.Hour)
+	jobs = newJobs()
+	syncer.filterJobsBlockedByUndeterminedCommit(jobs, now)
+	require.Len(t, jobs, 2)
+	syncer.pruneUndeterminedCommitMDL(now)
+	require.Empty(t, syncer.UndeterminedCommitMDLRecords())
+}
+
+type mdlHandoffCoordinator struct {
+	sessmgr.InfoSchemaCoordinator
+	handoff func()
+}
+
+func (c *mdlHandoffCoordinator) CheckOldRunningTxn(_ map[int64]*mdldef.JobMDL) {
+	if c.handoff != nil {
+		c.handoff()
+		c.handoff = nil
+	}
+}
+
+type mdlVersionRecorder struct {
+	schemaver.Syncer
+	reported map[int64]int64
+}
+
+func (s *mdlVersionRecorder) UpdateSelfVersion(_ context.Context, jobID, version int64) error {
+	s.reported[jobID] = version
+	return nil
+}
+
+// TestMDLCheckLoopRetainUndeterminedCommit verifies that an MDL handoff during
+// the active transaction scan blocks the job until the retention expires,
+// even without a new schema version.
+func TestMDLCheckLoopRetainUndeterminedCommit(t *testing.T) {
+	originalMDL := vardef.IsMDLEnabled()
+	t.Cleanup(func() { vardef.SetEnableMDL(originalMDL) })
+	vardef.SetEnableMDL(true)
+
+	const safeWindow, clockDrift = 2 * time.Second, 500 * time.Millisecond
+	t.Cleanup(config.RestoreFunc())
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.AsyncCommit.SafeWindow = safeWindow
+		conf.TiKVClient.AsyncCommit.AllowedClockDrift = clockDrift
+	})
+
+	now := time.Unix(1_700_000_000, 0)
+	syncer := New(nil, nil, 0, nil, nil, nil)
+	syncer.nowFn = func() time.Time { return now }
+	versionSyncer := &mdlVersionRecorder{reported: make(map[int64]int64)}
+	coordinator := &mdlHandoffCoordinator{}
+	syncer.InitRequiredFields(func() sessmgr.InfoSchemaCoordinator { return coordinator }, versionSyncer, nil, nil)
+	state := &mdlCheckLoopState{jobCache: make(map[int64]int64, 1000)}
+
+	const baselineJobID, retainedJobID, unrelatedJobID = int64(1), int64(2), int64(3)
+	syncer.mdlCheckTableInfo.mu.Lock()
+	syncer.mdlCheckTableInfo.newestVer = 10
+	syncer.mdlCheckTableInfo.jobs[baselineJobID] = &mdldef.JobMDL{Ver: 10, TableIDs: map[int64]struct{}{100: {}}}
+	syncer.mdlCheckTableInfo.mu.Unlock()
+
+	// Baseline: without any retention record one completed round reports the job.
+	syncer.checkMDLOnce(state)
+	require.Equal(t, map[int64]int64{baselineJobID: 10}, versionSyncer.reported)
+
+	// Simulate a transaction that hands off its MDL and cleans up before the
+	// active scan reaches it. Only a subsequent retained MDL scan can block the job.
+	coordinator.handoff = func() {
+		syncer.RetainMDLForUndeterminedTxn(map[int64]int64{100: 10})
+	}
+	syncer.mdlCheckTableInfo.mu.Lock()
+	syncer.mdlCheckTableInfo.newestVer = 11
+	syncer.mdlCheckTableInfo.jobs[retainedJobID] = &mdldef.JobMDL{Ver: 11, TableIDs: map[int64]struct{}{100: {}}}
+	syncer.mdlCheckTableInfo.jobs[unrelatedJobID] = &mdldef.JobMDL{Ver: 11, TableIDs: map[int64]struct{}{200: {}}}
+	syncer.mdlCheckTableInfo.mu.Unlock()
+
+	// The unrelated job can proceed immediately, while the retained job waits.
+	syncer.checkMDLOnce(state)
+	require.Equal(t, map[int64]int64{baselineJobID: 10, unrelatedJobID: 11}, versionSyncer.reported)
+
+	// The job is still blocked after SafeWindow, until AllowedClockDrift elapses.
+	now = now.Add(safeWindow)
+	syncer.checkMDLOnce(state)
+	require.NotContains(t, versionSyncer.reported, retainedJobID)
+
+	now = now.Add(clockDrift)
+	syncer.checkMDLOnce(state)
+	require.Equal(t, map[int64]int64{baselineJobID: 10, retainedJobID: 11, unrelatedJobID: 11}, versionSyncer.reported)
+
+	if kerneltype.IsClassic() {
+		// Disabling MDL must not prevent previously retained records from expiring.
+		syncer.RetainMDLForUndeterminedTxn(map[int64]int64{100: 10})
+		vardef.SetEnableMDL(false)
+		syncer.checkMDLOnce(state)
+		require.Len(t, syncer.UndeterminedCommitMDLRecords(), 1)
+		now = now.Add(safeWindow + clockDrift)
+		syncer.checkMDLOnce(state)
+		require.Empty(t, syncer.UndeterminedCommitMDLRecords())
+	}
 }
 
 // mdlTestSession supplies the persisted MDL rows without starting a SQL server.
