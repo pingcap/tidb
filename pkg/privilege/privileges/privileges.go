@@ -352,13 +352,13 @@ func (p *UserPrivileges) isValidHash(record *UserRecord) bool {
 		logutil.BgLogger().Error("the password from the mysql.user table does not match the definition of a mysql_native_password", zap.String("user", record.User), zap.String("plugin", record.AuthPlugin), zap.Int("hash_length", len(pwd)))
 		return false
 	case mysql.AuthCachingSha2Password:
-		if len(pwd) == mysql.SHAPWDHashLen {
+		if auth.IsValidHashingPasswordHash(pwd) {
 			return true
 		}
 		logutil.BgLogger().Error("the password from the mysql.user table does not match the definition of a caching_sha2_password", zap.String("user", record.User), zap.String("plugin", record.AuthPlugin), zap.Int("hash_length", len(pwd)))
 		return false
 	case mysql.AuthTiDBSM3Password:
-		if len(pwd) == mysql.SM3PWDHashLen {
+		if auth.IsValidHashingPasswordHash(pwd) {
 			return true
 		}
 		logutil.BgLogger().Error("the password from the mysql.user table does not match the definition of a tidb_sm3_password", zap.String("user", record.User), zap.String("plugin", record.AuthPlugin), zap.Int("hash_length", len(pwd)))

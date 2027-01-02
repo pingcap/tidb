@@ -186,12 +186,8 @@ func encodedPassword(n *ast.UserSpec, defaultPlugin string) (string, bool) {
 
 	// Not a legal password string.
 	switch authPlugin {
-	case mysql.AuthCachingSha2Password:
-		if len(opt.HashString) != mysql.SHAPWDHashLen {
-			return "", false
-		}
-	case mysql.AuthTiDBSM3Password:
-		if len(opt.HashString) != mysql.SM3PWDHashLen {
+	case mysql.AuthCachingSha2Password, mysql.AuthTiDBSM3Password:
+		if !auth.IsValidHashingPasswordHash(opt.HashString) {
 			return "", false
 		}
 	case "", mysql.AuthNativePassword:
