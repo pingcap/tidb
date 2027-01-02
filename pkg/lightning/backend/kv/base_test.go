@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/meta/model"
@@ -85,4 +86,54 @@ func TestLogKVConvertFailed(t *testing.T) {
 func TestDatumToValueStringForCastError(t *testing.T) {
 	require.Equal(t, "\"hello\"", datumToValueStringForCastError(types.NewStringDatum("hello")))
 	require.Equal(t, "0x000102", datumToValueStringForCastError(types.NewBytesDatum([]byte{0x00, 0x01, 0x02})))
+}
+
+// HasDirectRowEncoderForTest reports whether the encoder uses directRowEncoder.
+func HasDirectRowEncoderForTest(encoder encode.Encoder) bool {
+	return encoder.(*tableKVEncoder).direct != nil
+}
+
+// DisableDirectRowEncoderForTest forces the encoder onto Table.AddRecord for parity tests.
+func DisableDirectRowEncoderForTest(encoder encode.Encoder) {
+	encoder.(*tableKVEncoder).direct = nil
+}
+
+// BaseHasDirectRowEncoderForTest reports whether a BaseKVEncoder uses directRowEncoder.
+func (e *BaseKVEncoder) BaseHasDirectRowEncoderForTest() bool {
+	return e.direct != nil
+}
+
+// DisableBaseDirectRowEncoderForTest forces a BaseKVEncoder onto Table.AddRecord for parity tests.
+func DisableBaseDirectRowEncoderForTest(e *BaseKVEncoder) {
+	e.direct = nil
+}
+
+func TestIndexEncoderReleaseOversizedIteratorScratch(t *testing.T) {
+	small := indexEncoder{
+		useIndexIterator: true,
+		entries: []kv.Entry{
+			{Key: make([]byte, 32), Value: make([]byte, 16)},
+			{Key: make([]byte, 32), Value: make([]byte, 16)},
+		},
+	}
+	small.releaseOversizedIteratorScratch()
+	require.NotNil(t, small.entries)
+	require.Equal(t, 2, cap(small.entries))
+
+	manyEntries := indexEncoder{
+		useIndexIterator: true,
+		entries:          make([]kv.Entry, maxRetainedIteratorEntries+1),
+	}
+	manyEntries.releaseOversizedIteratorScratch()
+	require.Nil(t, manyEntries.entries)
+
+	wideEntry := indexEncoder{
+		useIndexIterator: true,
+		entries: []kv.Entry{
+			{Key: make([]byte, maxRetainedIteratorBytes+1)},
+		},
+	}
+	wideEntry.entries = wideEntry.entries[:0]
+	wideEntry.releaseOversizedIteratorScratch()
+	require.Nil(t, wideEntry.entries)
 }

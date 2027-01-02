@@ -49,11 +49,11 @@ func (b *EncodeRowBuffer) AddColVal(colID int64, val types.Datum) {
 	b.row = append(b.row, val)
 }
 
-// WriteMemBufferEncoded writes the encoded row to the memBuffer.
-func (b *EncodeRowBuffer) WriteMemBufferEncoded(
-	cfg RowEncodingConfig, loc *time.Location, ec errctx.Context,
-	memBuffer kv.MemBuffer, key kv.Key, handle kv.Handle, flags ...kv.FlagsOp,
-) error {
+// Encode encodes the buffered row columns and returns the encoded value slice.
+// The returned slice is backed by the session's reusable RowValBuf.
+func (b *EncodeRowBuffer) Encode(
+	cfg RowEncodingConfig, loc *time.Location, ec errctx.Context, handle kv.Handle,
+) ([]byte, error) {
 	var checksum rowcodec.Checksum
 	if cfg.IsRowLevelChecksumEnabled {
 		checksum = rowcodec.RawChecksum{Handle: handle}
@@ -72,10 +72,21 @@ func (b *EncodeRowBuffer) WriteMemBufferEncoded(
 		loc, b.row, b.colIDs, stmtBufs.RowValBuf, stmtBufs.AddRowValues, checksum, cfg.RowEncoder,
 	)
 	if err = ec.HandleError(err); err != nil {
-		return err
+		return nil, err
 	}
 	stmtBufs.RowValBuf = encoded
+	return encoded, nil
+}
 
+// WriteMemBufferEncoded writes the encoded row to the memBuffer.
+func (b *EncodeRowBuffer) WriteMemBufferEncoded(
+	cfg RowEncodingConfig, loc *time.Location, ec errctx.Context,
+	memBuffer kv.MemBuffer, key kv.Key, handle kv.Handle, flags ...kv.FlagsOp,
+) error {
+	encoded, err := b.Encode(cfg, loc, ec, handle)
+	if err != nil {
+		return err
+	}
 	if len(flags) == 0 {
 		return memBuffer.Set(key, encoded)
 	}
