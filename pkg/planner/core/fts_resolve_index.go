@@ -80,6 +80,10 @@ func invalidFTSWhereShapeError() error {
 	return plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD() must be a direct top-level conjunct owned by one data source")
 }
 
+func unresolvedFTSWhereError() error {
+	return plannererrors.ErrWrongUsage.FastGen(logicalop.FTSWhereSingleIndexErrMsg)
+}
+
 func ftsScoreExprMatchesDataSource(ds *logicalop.DataSource, expr expression.Expression) bool {
 	if ds == nil || ds.FTSQueryInfo() == nil || len(ds.FTSQueryInfo().MatchExpr) != 1 ||
 		len(ds.PossibleAccessPaths) != 1 || ds.PossibleAccessPaths[0].FTSQueryInfo == nil {
@@ -273,6 +277,13 @@ func (o *FullTextIndexResolverRejectRemaining) Optimize(
 }
 
 func (o *FullTextIndexResolverRejectRemaining) visit(plan base.LogicalPlan) error {
+	// A failed WHERE binding also leaves score expressions unresolved in
+	// Projection and TopN. Report the underlying error before checking them.
+	for _, child := range plan.Children() {
+		if err := o.visit(child); err != nil {
+			return err
+		}
+	}
 	switch p := plan.(type) {
 	case *logicalop.LogicalProjection:
 		for _, expr := range p.Exprs {
@@ -296,7 +307,7 @@ func (o *FullTextIndexResolverRejectRemaining) visit(plan base.LogicalPlan) erro
 			conditions = p.PossibleAccessPaths[0].TableFilters
 		}
 		if containsFullTextSearchFn(conditions) || p.FTSQueryInfo() == nil && containsFullTextSearchFn(p.PushedDownConds) {
-			return plannererrors.ErrWrongUsage.FastGen("Currently 'FTS_MATCH_WORD()' must be used alone. It cannot be placed inside any other function or expression as a parameter, or used multiple times. A valid example: SELECT * FROM <TABLE> WHERE FTS_MATCH_WORD(...)")
+			return unresolvedFTSWhereError()
 		}
 	case *logicalop.LogicalApply:
 		if joinContainsFullTextSearch(&p.LogicalJoin) {
@@ -313,7 +324,7 @@ func (o *FullTextIndexResolverRejectRemaining) visit(plan base.LogicalPlan) erro
 			}
 		}
 		if containsFullTextSearchFn(p.Conditions) {
-			return plannererrors.ErrWrongUsage.FastGen("Currently 'FTS_MATCH_WORD()' must be used alone. It cannot be placed inside any other function or expression as a parameter, or used multiple times. A valid example: SELECT * FROM <TABLE> WHERE FTS_MATCH_WORD(...)")
+			return unresolvedFTSWhereError()
 		}
 	case *logicalop.LogicalAggregation:
 		if containsFullTextSearchFn(p.GroupByItems) {
@@ -341,7 +352,10 @@ func (o *FullTextIndexResolverRejectRemaining) visit(plan base.LogicalPlan) erro
 				if i > 0 {
 					return plannererrors.ErrWrongUsage.FastGen("FTS_MATCH_WORD() must be used as the first item in ORDER BY. A valid example: SELECT * FROM <TABLE> WHERE FTS_MATCH_WORD(...) ORDER BY FTS_MATCH_WORD(...) LIMIT ..")
 				}
-				return plannererrors.ErrWrongUsage.FastGen("Unsupported 'FTS_MATCH_WORD()' usage. It must be used with a WHERE clause and must be used alone. A valid example: SELECT * FROM <TABLE> WHERE FTS_MATCH_WORD(...) ORDER BY FTS_MATCH_WORD(...) LIMIT ..")
+				if expression.InterpretFullTextSearchExpr(item.Expr) == nil {
+					return plannererrors.ErrWrongUsage.FastGen("'FTS_MATCH_WORD()' in ORDER BY must not be wrapped in expressions")
+				}
+				return plannererrors.ErrWrongUsage.FastGen("'FTS_MATCH_WORD()' in ORDER BY requires a matching 'FTS_MATCH_WORD()' in WHERE. A valid example: SELECT * FROM <TABLE> WHERE FTS_MATCH_WORD(...) ORDER BY FTS_MATCH_WORD(...) LIMIT ..")
 			}
 		}
 	case *logicalop.LogicalSort:
@@ -349,11 +363,6 @@ func (o *FullTextIndexResolverRejectRemaining) visit(plan base.LogicalPlan) erro
 			if expression.ContainsFullTextSearchFn(item.Expr) {
 				return plannererrors.ErrWrongUsage.FastGen("Currently 'FTS_MATCH_WORD()' in ORDER BY without a LIMIT clause is not supported, try specify a very large LIMIT as a workaround")
 			}
-		}
-	}
-	for _, child := range plan.Children() {
-		if err := o.visit(child); err != nil {
-			return err
 		}
 	}
 	return nil

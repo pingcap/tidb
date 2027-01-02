@@ -44,6 +44,9 @@ import (
 // searches against transaction-local changes.
 const FTSMatchWordDirtyTxnErrMsg = "FTS_MATCH_WORD() cannot be used in a transaction with uncommitted changes"
 
+// FTSWhereSingleIndexErrMsg describes the coverage required for one table scan.
+const FTSWhereSingleIndexErrMsg = "All FTS_MATCH_WORD() predicates in WHERE must be fully executable by a single full-text index."
+
 var ftsScoreFieldType = func() types.FieldType {
 	tp := *types.NewFieldType(mysql.TypeFloat)
 	tp.SetFlag(mysql.NotNullFlag)
@@ -55,7 +58,7 @@ func NewFTSScoreFieldType() *types.FieldType {
 	return ftsScoreFieldType.Clone()
 }
 
-// resolveFTSWherePredicate binds the one legal FTS predicate owned by this
+// resolveFTSWherePredicate binds all FTS predicates owned by this
 // DataSource, preserving the logical conditions independently of which ones
 // the selected index executes. Unsupported bindings are rejected by the final rule.
 func (ds *DataSource) resolveFTSWherePredicate() error {
@@ -85,17 +88,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 		return nil
 	}
 	ftsCondIndexes := collectFTSConditionIndexes(ds.PushedDownConds)
-	// TODO: we only support single search function in this phase,
-	// we will extend this in the next dev round.
-	if ftsCondIndexes.Len() != 1 {
-		return nil
-	}
-	matchedCondIndex, ok := ftsCondIndexes.Next(0)
-	if !ok {
-		return nil
-	}
-	searchExpr := unwrapFTSPredicate(ds.PushedDownConds[matchedCondIndex])
-	if searchExpr == nil {
+	if ftsCondIndexes.IsEmpty() {
 		return nil
 	}
 	if !ftsConditionsOwned(ds, ftsCondIndexes) {
@@ -127,9 +120,6 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	if selected == nil || !selected.matchedCondIndexes.Equals(ftsCondIndexes) {
 		return nil
 	}
-	if _, ok := selected.requiredRebuilt[matchedCondIndex]; !ok {
-		return plannererrors.ErrWrongUsage.FastGen("failed to rebuild the full-text query expression")
-	}
 	removableCondIndexes := selected.removableCondIndexes
 	rebuiltConds := selected.rebuiltConds
 	if len(rebuiltConds) == 0 {
@@ -138,7 +128,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	if removableCondIndexes.Len() > ftsCondIndexes.Len() {
 		if !ftsConditionsOwned(ds, removableCondIndexes) {
 			// Keep all rebuilt conditions as safe FTS prefilters, but fall back to
-			// marking only the explicit lossless FTS predicate as exact. Exact rewrites
+			// marking only the explicit lossless FTS predicates as exact. Exact rewrites
 			// are still necessary conditions when their originals remain residual.
 			removableCondIndexes = ftsCondIndexes
 		}
@@ -344,10 +334,15 @@ func resolveFTSQueryClause(index *model.IndexInfo, info *expression.FTSInfo) (*e
 				return nil, errors.Errorf("unknown full-text parser type %q", storedType)
 			}
 		}
-		if parserType == ast.FullTextParserTypeExactV1 {
-			return nil, errors.NewNoStackError(
-				"FTS_MATCH_WORD does not support fields using the EXACT parser; use = or IN predicates instead",
-			)
+		switch parserType {
+		case ast.FullTextParserTypeExactV1:
+			if column.RetType == nil || !types.IsNonBinaryStr(column.RetType) {
+				return nil, errors.Errorf("FTS_MATCH_WORD requires a text column for the EXACT parser, got %s", column.OrigName)
+			}
+		case ast.FullTextParserTypeNgramV1, ast.FullTextParserTypePathHierarchyV1:
+			if clause.MatchOptions.Distance > 0 || clause.MatchOptions.LastAsPrefix {
+				return nil, errors.Errorf("FTS_MATCH_WORD distance > 0 or last_as_prefix = TRUE is not supported by the %s parser for column %s", parserType.SQLName(), column.OrigName)
+			}
 		}
 
 		clause.Fields = append(clause.Fields, expression.QueryField{
@@ -388,7 +383,6 @@ type ftsIndexCandidate struct {
 	index                *model.IndexInfo
 	path                 *util.AccessPath
 	matchedCondIndexes   intset.FastIntSet
-	requiredRebuilt      map[int]expression.Expression
 	removableCondIndexes intset.FastIntSet
 	coveredCondIndexes   intset.FastIntSet
 	rebuiltConds         []expression.Expression
@@ -397,6 +391,22 @@ type ftsIndexCandidate struct {
 // ftsIndexBindings holds each match leaf's native query and analyzer choices while
 // evaluating one candidate index. Only the winning bindings are serialized.
 type ftsIndexBindings map[*expression.ScalarFunction]*expression.QueryClause
+
+// hasExactWordMatch excludes native filters generated from SQL predicates.
+// An explicit EXACT selector requires that analyzer on every eligible path.
+func (bindings ftsIndexBindings) hasExactWordMatch() bool {
+	for _, clause := range bindings {
+		if clause.ScoreMode != expression.FtsScoreModeInherit {
+			continue
+		}
+		for _, field := range clause.Fields {
+			if field.IndexField == string(ast.FullTextParserTypeExactV1) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // additionalCoveredConditionCount excludes the required FTS predicates,
 // which every eligible candidate must already cover.
@@ -424,11 +434,17 @@ func selectFTSIndex(
 		return nil, errors.NewNoStackError("invalid full-text pushed-down condition index")
 	}
 
-	// Evaluate every current FTS path. A greater covered-condition count wins;
-	// retaining the existing winner on ties makes metadata order deterministic.
+	// Before text EXACT was supported, a parser-less match could only use a
+	// tokenizing index. Preserve that choice even when EXACT covers more filters.
+	// Within each group prefer greater coverage, then metadata order.
 	var bindingErr error
+	var matchedAcrossIndexes intset.FastIntSet
 	var best *ftsIndexCandidate
+	var bestUsesExact bool
 	for _, index := range ds.TableInfo.Indices {
+		if index == nil || !index.IsPublic() || index.FullTextInfo == nil {
+			continue
+		}
 		path := findCurrentFTSPath(ds.PossibleAccessPaths, index.ID)
 		if path == nil {
 			continue
@@ -453,6 +469,7 @@ func selectFTSIndex(
 			rebuiltExprs[i] = rebuiltExpr
 		})
 		if !fullyCovered {
+			matchedAcrossIndexes.UnionWith(matchedCondIndexes)
 			continue
 		}
 		removableCondIndexes, coveredCondIndexes, rebuiltConds := bindings.collectFTSIndexCoveredConditions(
@@ -463,13 +480,15 @@ func selectFTSIndex(
 			index:                index,
 			path:                 path,
 			matchedCondIndexes:   matchedCondIndexes,
-			requiredRebuilt:      rebuiltExprs,
 			removableCondIndexes: removableCondIndexes,
 			coveredCondIndexes:   coveredCondIndexes,
 			rebuiltConds:         rebuiltConds,
 		}
-		if best == nil || candidate.additionalCoveredConditionCount() > best.additionalCoveredConditionCount() {
+		usesExact := bindings.hasExactWordMatch()
+		if best == nil || (bestUsesExact && !usesExact) ||
+			(usesExact == bestUsesExact && candidate.additionalCoveredConditionCount() > best.additionalCoveredConditionCount()) {
 			best = candidate
+			bestUsesExact = usesExact
 		}
 	}
 	if best != nil {
@@ -498,6 +517,11 @@ func selectFTSIndex(
 		if fullyCovered {
 			return nil, errors.NewNoStackError("full text search can only be used with a matching current TiFlash full-text index path")
 		}
+	}
+	// Each predicate can bind on its own, but no single index covers them all.
+	// Naming the first index's missing column would hide that distinction.
+	if matchedAcrossIndexes.Equals(ftsCondIndexes) {
+		return nil, errors.NewNoStackError(FTSWhereSingleIndexErrMsg)
 	}
 	if bindingErr != nil {
 		return nil, bindingErr

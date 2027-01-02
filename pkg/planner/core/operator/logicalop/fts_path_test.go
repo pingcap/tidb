@@ -621,11 +621,23 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 
 	t.Run("match word rejects an explicit exact analyzer", func(t *testing.T) {
 		ds, _, _, _ := newMultiColumnFTSDataSource("STANDARD", "EXACT")
+		// An EXACT index on a non-text column only supports native equality.
+		ds.Schema().Columns[1].RetType = types.NewFieldType(mysql.TypeLonglong)
 
-		require.ErrorContains(t, resolveFTS(ds), "does not support fields using the EXACT parser")
+		require.ErrorContains(t, resolveFTS(ds), "requires a text column for the EXACT parser")
 		require.NotEmpty(t, ds.AllConds)
 		require.NotEmpty(t, ds.PushedDownConds)
 		require.Nil(t, ds.FTSQueryInfo())
+	})
+
+	t.Run("match word supports explicit and implicit exact text fields", func(t *testing.T) {
+		for _, parser := range []string{"EXACT", ""} {
+			ds, _, _, body := newMultiColumnFTSDataSource("STANDARD", parser)
+			require.NoError(t, resolveFTS(ds))
+			clause := decodeQueryClause(t, ds.FTSQueryInfo())
+			require.Len(t, clause.Fields, 2)
+			require.Equal(t, expression.QueryField{ColID: body.ID, IndexField: string(ast.FullTextParserTypeExactV1)}, clause.Fields[1])
+		}
 	})
 
 	t.Run("compound full-text query serializes the rebuilt expression tree", func(t *testing.T) {
@@ -951,15 +963,6 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Nil(t, ds.FTSQueryInfo())
 	})
 
-	t.Run("match word rejects an implicitly selected exact analyzer", func(t *testing.T) {
-		ds, _, _, _ := newMultiColumnFTSDataSource("", "")
-
-		require.ErrorContains(t, resolveFTS(ds), "does not support fields using the EXACT parser")
-		require.NotEmpty(t, ds.AllConds)
-		require.NotEmpty(t, ds.PushedDownConds)
-		require.Nil(t, ds.FTSQueryInfo())
-	})
-
 	t.Run("planner truth wrapper eligibility checks only the direct child", func(t *testing.T) {
 		ds, canonical, _ := newDataSource()
 		canonical.ForceKeepOrder = false
@@ -994,6 +997,18 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, indexA.ID, ds.FTSQueryInfo().IndexId)
 		require.Equal(t, string(ast.FullTextParserTypeStandardV1), decodeQueryClause(t, ds.FTSQueryInfo()).Fields[0].IndexField)
 		require.Equal(t, []*util.AccessPath{pathA}, ds.PossibleAccessPaths)
+	})
+
+	t.Run("an implicit exact match does not displace a word index", func(t *testing.T) {
+		ds, wordPath, columnInfo := newDataSource()
+		exact := newIndex(columnInfo, 22, "ft_title_exact", ast.FullTextParserTypeExactV1)
+		exactPath := newPath(exact)
+		ds.TableInfo.Indices = []*model.IndexInfo{exact, wordPath.Index}
+		ds.PossibleAccessPaths = []*util.AccessPath{exactPath, wordPath}
+
+		require.NoError(t, resolveFTS(ds))
+		require.Equal(t, wordPath.Index.ID, ds.FTSQueryInfo().IndexId)
+		require.Equal(t, string(ast.FullTextParserTypeStandardV1), decodeQueryClause(t, ds.FTSQueryInfo()).Fields[0].IndexField)
 	})
 
 	t.Run("index covering more pushed-down conditions wins", func(t *testing.T) {
@@ -1058,7 +1073,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, 2, selected.removableCondIndexes.Len())
 		require.Equal(t, 2, selected.coveredCondIndexes.Len())
 		require.Equal(t, 1, selected.additionalCoveredConditionCount())
-		requiredClause := selected.bindings[selected.requiredRebuilt[0].(*expression.ScalarFunction)]
+		require.Len(t, selected.rebuiltConds, 2)
+		requiredClause := selected.bindings[selected.rebuiltConds[0].(*expression.ScalarFunction)]
 		require.NotNil(t, requiredClause)
 		require.Equal(t, string(ast.FullTextParserTypeMultilingualV1), requiredClause.Fields[0].IndexField)
 
@@ -1088,6 +1104,10 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.True(t, selected.matchedCondIndexes.Has(1))
 		require.Equal(t, 2, selected.coveredCondIndexes.Len())
 		require.Equal(t, paths, ds.PossibleAccessPaths)
+
+		ds.AllConds = ds.PushedDownConds
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, ds.PushedDownConds, pathA.AccessConds)
 	})
 
 	for _, testCase := range []struct {
@@ -1190,18 +1210,35 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		})
 	}
 
-	t.Run("distinct direct predicates consume neither", func(t *testing.T) {
-		ds, canonical, columnInfo := newDataSource()
+	t.Run("distinct direct predicates form one AND query", func(t *testing.T) {
+		ds, canonical, _ := newDataSource()
 		second := newFTSExpr(ds, "world")
 		ds.AllConds = append(ds.AllConds, second)
 		ds.PushedDownConds = append(ds.PushedDownConds, second)
 
 		require.NoError(t, resolveFTS(ds))
-		require.Len(t, ds.AllConds, 2)
-		require.Len(t, ds.PushedDownConds, 2)
-		require.Nil(t, ds.FTSQueryInfo())
-		require.Equal(t, []*util.AccessPath{canonical}, ds.PossibleAccessPaths)
-		require.Equal(t, []*model.ColumnInfo{columnInfo}, ds.Columns)
+		info := ds.FTSQueryInfo()
+		require.NotNil(t, info)
+		require.Equal(t, tipb.ScalarFuncSig_FTSMatchExpression, info.QueryFunc)
+		require.Len(t, info.MatchExpr, 1)
+		root := info.MatchExpr[0]
+		require.Equal(t, tipb.ScalarFuncSig_LogicalAnd, root.Sig)
+		require.Len(t, root.Children, 2)
+		for i, word := range []string{"hello", "world"} {
+			clause, err := expression.DecodeFTSQueryClause(*root.Children[i])
+			require.NoError(t, err)
+			require.Equal(t, word, clause.Query)
+			require.Equal(t, expression.FtsScoreModeInherit, clause.ScoreMode)
+		}
+		requireExpressionSliceIdentity(t, ds.PushedDownConds, canonical.AccessConds)
+
+		// Repeating predicate pushdown must reuse the query and its single score column.
+		require.NoError(t, resolveFTS(ds))
+		require.Same(t, info, ds.FTSQueryInfo())
+		requireExpressionSliceIdentity(t, ds.AllConds, canonical.AccessConds)
+		require.Empty(t, canonical.TableFilters)
+		require.Len(t, ds.Columns, 2)
+		require.Equal(t, model.VirtualColFTSScoreID, ds.Columns[1].ID)
 	})
 
 	t.Run("data sources resolve independently", func(t *testing.T) {
@@ -2039,15 +2076,15 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		require.Nil(t, rebuilt)
 	})
 
-	t.Run("match word rejects exact and resolves supported analyzers", func(t *testing.T) {
+	t.Run("match word resolves text analyzers including exact", func(t *testing.T) {
 		query := expression.NewStrConst("hello")
 		singleAnalyzerColumn := exactColumn.Clone().(*expression.Column)
 		for _, parser := range []string{"", "EXACT"} {
 			input := newFTSMatchWord([]string{parser}, query, singleAnalyzerColumn)
 			rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
-			require.False(t, ok)
-			require.Nil(t, rebuilt)
-			require.ErrorContains(t, err, "does not support fields using the EXACT parser")
+			require.NoError(t, err)
+			require.True(t, ok)
+			requireBoundParser(t, rebuilt, ast.FullTextParserTypeExactV1)
 		}
 
 		input := newFTSMatchWord([]string{"NGRAM"}, query, textColumn)
@@ -2067,7 +2104,7 @@ func TestCheckExprCoveredByColumnarFTSAndRebuild(t *testing.T) {
 		rebuilt, ok, err := bindings.checkExprCoveredByColumnarFTSAndRebuild(ctx, input, table, index)
 		require.False(t, ok)
 		require.Nil(t, rebuilt)
-		require.ErrorContains(t, err, "FTS_MATCH_WORD does not support fields using the EXACT parser")
+		require.ErrorContains(t, err, "FTS_MATCH_WORD requires a text column for the EXACT parser")
 	})
 
 	t.Run("match word keeps parser selections scoped to field occurrences", func(t *testing.T) {
