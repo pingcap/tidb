@@ -898,8 +898,19 @@ func getIndexJoinCostVer24PhysicalIndexJoin(pp base.PhysicalPlan, taskType prope
 	//  `innerCostPerBatch * numberOfBatches` instead of `innerCostPerRow * numberOfOuterRow`.
 	// Use an empirical value batchRatio to handle this now.
 	// TODO: remove this empirical value.
-	batchRatio := 6.0
+	const batchRatio = 6.0
 	probeCost := costusage.DivCostVer2(costusage.MulCostVer2(probeChildCost, buildRows), batchRatio)
+	if useIndexJoinProbeEstimates(p.SCtx()) {
+		probeInputs := buildRows
+		if !hasCostFlag(option.CostFlag, costusage.CostFlagUseTrueCardinality) {
+			// getCardinality rounds a zero estimate up for operator costing.
+			// An empty build side never schedules a probe.
+			probeInputs = max(0, build.StatsCount())
+		}
+		// The first nonempty probe cannot run concurrently with itself. The
+		// common division by probeConcurrency below applies to this term too.
+		probeCost = costusage.MulCostVer2(probeChildCost, max(min(1, probeInputs)*probeConcurrency, probeInputs/batchRatio))
+	}
 	// For semi/anti-semi joins, all IndexJoin variants batch lookup keys and read
 	// ALL matching inner rows for the entire batch. Unlike Apply which executes
 	// per outer row and can short-circuit
