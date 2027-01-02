@@ -58,35 +58,28 @@ func handleDroppingForRange(pi *tmodel.PartitionInfo, partitionNames []ast.CIStr
 			}
 		}
 		ret := make([]int, 0, len(usedPartitions))
-		for i := range usedPartitions {
-			idx := pi.GetOverlappingDroppingPartitionIdx(usedPartitions[i])
+		// usedPartitions is in ascending order, but the dropping partitions among them
+		// do not need to be consecutive.
+		last := -1
+		for _, used := range usedPartitions {
+			if used <= last {
+				// already covered by the overlapping partition of an earlier dropping partition
+				continue
+			}
+			idx := pi.GetOverlappingDroppingPartitionIdx(used)
 			if idx == -1 {
-				// dropped without overlapping partition, skip it
-				continue
+				// dropped without overlapping partition, which means all later partitions are also dropped
+				break
 			}
-			if idx == usedPartitions[i] {
-				// non-dropped partition
-				ret = append(ret, idx)
-				continue
-			}
-			// partition being dropped, remove the consecutive range of dropping partitions
-			// and add the overlapping partition.
-			end := i + 1
-			for ; end < len(usedPartitions) && usedPartitions[end] < idx; end++ {
-				continue
-			}
-			// add the overlapping partition, if not already included
-			if end >= len(usedPartitions) || usedPartitions[end] != idx {
-				// It must also match partitionNames if explicitly given
+			last = idx
+			if idx != used && len(partitionNames) > 0 {
+				// The overlapping partition must also match partitionNames if explicitly given
 				s := rule.PartitionProcessor{}
-				if len(partitionNames) == 0 || s.FindByName(partitionNames, pi.Definitions[idx].Name.L) {
-					ret = append(ret, idx)
+				if !s.FindByName(partitionNames, pi.Definitions[idx].Name.L) {
+					continue
 				}
 			}
-			if end < len(usedPartitions) {
-				ret = append(ret, usedPartitions[end:]...)
-			}
-			break
+			ret = append(ret, idx)
 		}
 		usedPartitions = ret
 	}

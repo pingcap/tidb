@@ -136,6 +136,62 @@ func TestMultiSchemaDropRangePartition(t *testing.T) {
 		}
 	}
 	runMultiSchemaTest(t, createSQL, alterSQL, initFn, nil, loopFn, false)
+
+	// Drop partitions that are not consecutive, including the last one.
+	createSQL = `create table t (a int, b int) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than (30), partition p3 values less than (40), partition p4 values less than (50))`
+	initFn = func(tkO *testkit.TestKit) {
+		tkO.MustExec(`insert into t values (5,1),(15,1),(25,1),(35,1),(45,1)`)
+	}
+	alterSQL = `alter table t drop partition p0, p2, p4`
+	loopFn = func(tkO, tkNO *testkit.TestKit) {
+		res := tkO.MustQuery(`select schema_state from information_schema.DDL_JOBS where table_name = 't' order by job_id desc limit 1`)
+		switch res.Rows()[0][0].(string) {
+		case "write only":
+			// tkNO is unaware of the DDL, tkO should not read any of the dropping partitions.
+			tkNO.MustQuery(`select a from t`).Sort().Check(testkit.Rows("15", "25", "35", "45", "5"))
+			tkO.MustQuery(`select a from t`).Sort().Check(testkit.Rows("15", "35"))
+			tkO.MustQuery(`explain select * from t where a = 5 or a = 25`).CheckContain("partition:p1,p3")
+			tkO.MustQuery(`select a from t where a = 5 or a = 25`).Check(testkit.Rows())
+			tkO.MustQuery(`select a from t where a in (5, 45)`).Check(testkit.Rows())
+			tkO.MustQuery(`select a from t partition (p0, p2)`).Check(testkit.Rows())
+			tkO.MustQuery(`select a from t partition (p0, p2, p3)`).Check(testkit.Rows("35"))
+		case "delete only":
+			// tkO inserts into the overlapping partitions, tkNO should read the new rows from there.
+			tkO.MustExec(`insert into t values (5,2),(25,2)`)
+			tkNO.MustQuery(`select * from t where a = 5 or a = 25`).Sort().Check(testkit.Rows("25 2", "5 2"))
+			tkNO.MustQuery(`select * from t`).Sort().Check(testkit.Rows("15 1", "25 2", "35 1", "5 2"))
+			tkNO.MustQuery(`select * from t partition (p0, p2, p3)`).Sort().Check(testkit.Rows("25 2", "35 1"))
+		}
+	}
+	runMultiSchemaTest(t, createSQL, alterSQL, initFn, nil, loopFn, false)
+
+	// Drop several runs of consecutive partitions, including the last ones.
+	createSQL = `create table t (a int, b int) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than (30), partition p3 values less than (40), partition p4 values less than (50), partition p5 values less than (60), partition p6 values less than (70), partition p7 values less than (80), partition p8 values less than (90), partition p9 values less than (100))`
+	initFn = func(tkO *testkit.TestKit) {
+		tkO.MustExec(`insert into t values (5,1),(15,1),(25,1),(35,1),(45,1),(55,1),(65,1),(75,1),(85,1),(95,1)`)
+	}
+	alterSQL = `alter table t drop partition p0, p1, p2, p5, p6, p8, p9`
+	loopFn = func(tkO, tkNO *testkit.TestKit) {
+		res := tkO.MustQuery(`select schema_state from information_schema.DDL_JOBS where table_name = 't' order by job_id desc limit 1`)
+		switch res.Rows()[0][0].(string) {
+		case "write only":
+			tkNO.MustQuery(`select count(*) from t`).Check(testkit.Rows("10"))
+			tkO.MustQuery(`select a from t`).Sort().Check(testkit.Rows("35", "45", "75"))
+			tkO.MustQuery(`explain select * from t`).CheckContain("partition:p3,p4,p7")
+			tkO.MustQuery(`explain select * from t where a < 30`).CheckContain("partition:p3")
+			tkO.MustQuery(`explain select * from t where a = 15 or a = 25 or a = 55 or a = 65 or a = 95`).CheckContain("partition:p3,p7")
+			tkO.MustQuery(`select a from t where a >= 80`).Check(testkit.Rows())
+			// The overlapping partition of the first run is not selected, but the one of the second run is.
+			tkO.MustQuery(`select a from t partition (p0, p1, p2, p5, p6, p7, p8)`).Check(testkit.Rows("75"))
+		case "delete only":
+			// tkO inserts into the overlapping partitions, tkNO should read the new rows from there.
+			tkO.MustExec(`insert into t values (5,2),(25,2),(65,2)`)
+			tkNO.MustQuery(`select * from t`).Sort().Check(testkit.Rows("25 2", "35 1", "45 1", "5 2", "65 2", "75 1"))
+			tkNO.MustQuery(`select * from t where a < 30`).Sort().Check(testkit.Rows("25 2", "5 2"))
+			tkNO.MustQuery(`select * from t partition (p0, p1, p2, p5, p6, p7, p8)`).Sort().Check(testkit.Rows("65 2", "75 1"))
+		}
+	}
+	runMultiSchemaTest(t, createSQL, alterSQL, initFn, nil, loopFn, false)
 }
 
 func TestMultiSchemaDropListDefaultPartition(t *testing.T) {
