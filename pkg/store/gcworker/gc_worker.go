@@ -539,19 +539,36 @@ func (w *GCWorker) checkPrepare(ctx context.Context) (bool, uint64, error) {
 	if err != nil || !ok {
 		return false, 0, errors.Trace(err)
 	}
-	newSafePoint, newSafePointValue, err := w.calcNewTxnSafePoint(ctx, now)
-	if err != nil || newSafePoint == nil {
+	advanced, safePoint, err := w.calcNewTxnSafePoint(ctx, now)
+	if err != nil {
+		return false, 0, errors.Trace(err)
+	}
+	if !advanced {
+		if safePoint == 0 {
+			return false, 0, nil
+		}
+		hasPending, err := w.hasPendingDeleteRanges(ctx, safePoint)
+		if err != nil {
+			return false, 0, errors.Trace(err)
+		}
+		if !hasPending {
+			return false, 0, nil
+		}
+		logutil.Logger(ctx).Info("retrying pending delete ranges under stalled txn safe point",
+			zap.String("category", "gc worker"),
+			zap.String("uuid", w.uuid),
+			zap.Uint64("txnSafePoint", safePoint))
+	}
+	safePointTime := oracle.GetTimeFromTS(safePoint)
+	err = w.saveTimeIfNewer(ctx, gcSafePointKey, safePointTime)
+	if err != nil {
 		return false, 0, errors.Trace(err)
 	}
 	err = w.saveTime(gcLastRunTimeKey, now)
 	if err != nil {
 		return false, 0, errors.Trace(err)
 	}
-	err = w.saveTime(gcSafePointKey, *newSafePoint)
-	if err != nil {
-		return false, 0, errors.Trace(err)
-	}
-	return true, newSafePointValue, nil
+	return true, safePoint, nil
 }
 
 func (w *GCWorker) getOracleTime() (time.Time, error) {
@@ -672,56 +689,55 @@ func (w *GCWorker) validateGCLifeTime(lifeTime time.Duration) (time.Duration, er
 	return gcMinLifeTime, err
 }
 
-func (w *GCWorker) calcNewTxnSafePoint(ctx context.Context, now time.Time) (*time.Time, uint64, error) {
+func (w *GCWorker) calcNewTxnSafePoint(ctx context.Context, now time.Time) (advanced bool, safePoint uint64, err error) {
 	lifeTime, err := w.loadDurationWithDefault(gcLifeTimeKey, gcDefaultLifeTime)
 	if err != nil {
-		return nil, 0, errors.Trace(err)
+		return false, 0, errors.Trace(err)
 	}
 	*lifeTime, err = w.validateGCLifeTime(*lifeTime)
 	if err != nil {
-		return nil, 0, err
+		return false, 0, err
 	}
 	metrics.GCConfigGauge.WithLabelValues(gcLifeTimeKey).Set(lifeTime.Seconds())
 
 	// The target value we try to advance the txn safe point.
 	target := oracle.GoTimeToTS(now.Add(-*lifeTime))
 
-	newTxnSafePoint, err := w.advanceTxnSafePoint(ctx, target)
+	newTxnSafePoint, oldTxnSafePoint, err := w.advanceTxnSafePoint(ctx, target)
 	if err != nil {
 		// Temporary solution. This code should be refactored when errors returned by PD client can be typed.
 		if strings.Contains(err.Error(), "PD:gc:ErrDecreasingTxnSafePoint") {
-			logutil.BgLogger().Info("set gc worker service safe point is causing decreasing, the GC will be skipped", zap.Error(err))
-			return nil, 0, nil
+			logutil.BgLogger().Info("txn safe point target is smaller than current value", zap.Error(err))
+			persistedSP, spErr := w.currentPersistedTxnSafePoint(ctx)
+			if spErr != nil {
+				return false, 0, errors.Trace(spErr)
+			}
+			return false, persistedSP, nil
 		}
-		return nil, 0, errors.Trace(err)
+		return false, 0, errors.Trace(err)
 	}
 	if newTxnSafePoint == 0 {
-		return nil, 0, nil
+		return false, oldTxnSafePoint, nil
 	}
 
-	// safe point is recorded in time.Time format which strips the logical part of the timestamp.
-	// To prevent the GC worker from keeping working due to the loss of logical part when the
-	// safe point isn't changed, we should compare them in time.Time format.
-	txnSafePointTime := oracle.GetTimeFromTS(newTxnSafePoint)
-	// We should never decrease safePoint.
-	return &txnSafePointTime, newTxnSafePoint, nil
+	return true, newTxnSafePoint, nil
 }
 
-func (w *GCWorker) advanceTxnSafePoint(ctx context.Context, target uint64) (newTxnSafePoint uint64, err error) {
+func (w *GCWorker) advanceTxnSafePoint(ctx context.Context, target uint64) (newTxnSafePoint, oldTxnSafePoint uint64, err error) {
 	result, err := w.pdGCControllerClient.AdvanceTxnSafePoint(ctx, target)
 	if err != nil {
-		return 0, errors.Trace(err)
+		return 0, 0, errors.Trace(err)
 	}
 
 	if result.NewTxnSafePoint <= result.OldTxnSafePoint {
-		logutil.BgLogger().Info("txn safe point not advanced, GC will be skipped. this may be caused by GC being blocked, or user enlarged GC life time.",
+		logutil.BgLogger().Info("txn safe point not advanced. this may be caused by GC being blocked, or user enlarged GC life time.",
 			zap.String("category", "gc worker"),
 			zap.String("uuid", w.uuid),
 			zap.Uint64("target", target),
 			zap.Uint64("oldTxnSafePoint", result.OldTxnSafePoint),
 			zap.Uint64("newTxnSafePoint", result.NewTxnSafePoint),
 			zap.String("blockerDesc", result.BlockerDescription))
-		return 0, nil
+		return 0, result.OldTxnSafePoint, nil
 	} else if result.NewTxnSafePoint != target {
 		logutil.BgLogger().Info("txn safe point not advanced to the expected value",
 			zap.String("category", "gc worker"),
@@ -732,7 +748,7 @@ func (w *GCWorker) advanceTxnSafePoint(ctx context.Context, target uint64) (newT
 			zap.String("blockerDesc", result.BlockerDescription))
 	}
 
-	return result.NewTxnSafePoint, nil
+	return result.NewTxnSafePoint, result.OldTxnSafePoint, nil
 }
 
 // setGCWorkerServiceSafePoint sets the given safePoint as TiDB's service safePoint to PD, and returns the current minimal
@@ -1585,6 +1601,90 @@ func (w *GCWorker) saveTime(key string, t time.Time) error {
 	return errors.Trace(err)
 }
 
+// saveTimeIfNewer atomically persists t under key in mysql.tidb only if no
+// valid timestamp is stored yet or the stored timestamp is strictly earlier than t.
+func (w *GCWorker) saveTimeIfNewer(ctx context.Context, key string, t time.Time) error {
+	t = t.Truncate(time.Millisecond)
+	value := t.Format(tikvutil.GCTimeFormat)
+	se := createSession(w.store)
+	defer se.Close()
+	execCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnGC)
+
+	const maxAttempts = 5
+	for attempt := range maxAttempts {
+		if _, err := se.ExecuteInternal(execCtx, "BEGIN PESSIMISTIC"); err != nil {
+			return errors.Trace(err)
+		}
+		rs, err := se.ExecuteInternal(execCtx, `SELECT HIGH_PRIORITY (variable_value) FROM mysql.tidb WHERE variable_name=%? FOR UPDATE`, key)
+		if err != nil {
+			if rs != nil {
+				terror.Call(rs.Close)
+			}
+			se.RollbackTxn(execCtx)
+			if kv.IsTxnRetryableError(err) && attempt+1 < maxAttempts {
+				continue
+			}
+			return errors.Trace(err)
+		}
+		req := rs.NewChunk(nil)
+		err = rs.Next(execCtx, req)
+		terror.Call(rs.Close)
+		if err != nil {
+			se.RollbackTxn(execCtx)
+			if kv.IsTxnRetryableError(err) && attempt+1 < maxAttempts {
+				continue
+			}
+			return errors.Trace(err)
+		}
+
+		if req.NumRows() == 0 {
+			// Use plain INSERT instead of ON DUPLICATE KEY UPDATE so a concurrent
+			// writer inserting a newer timestamp causes ErrKeyExists rather than
+			// being overwritten; the next attempt then locks and compares the row.
+			_, err = se.ExecuteInternal(execCtx, `INSERT HIGH_PRIORITY INTO mysql.tidb VALUES (%?, %?, %?)`,
+				key, value, gcVariableComments[key])
+		} else {
+			if !req.GetRow(0).IsNull(0) {
+				curStr := req.GetRow(0).GetString(0)
+				if curStr != "" {
+					curTime, parseErr := tikvutil.CompatibleParseGCTime(curStr)
+					if parseErr != nil {
+						logutil.Logger(execCtx).Warn("overwrite unparsable gc time",
+							zap.String("category", "gc worker"),
+							zap.String("key", key),
+							zap.String("value", curStr),
+							zap.Error(parseErr))
+					} else if !curTime.Before(t) {
+						se.RollbackTxn(execCtx)
+						return nil
+					}
+				}
+			}
+			_, err = se.ExecuteInternal(execCtx, `UPDATE HIGH_PRIORITY mysql.tidb SET variable_value = %?, comment = %? WHERE variable_name = %?`,
+				value, gcVariableComments[key], key)
+		}
+		if err != nil {
+			se.RollbackTxn(execCtx)
+			if (kv.ErrKeyExists.Equal(err) || kv.IsTxnRetryableError(err)) && attempt+1 < maxAttempts {
+				continue
+			}
+			return errors.Trace(err)
+		}
+		if err = se.CommitTxn(execCtx); err != nil {
+			se.RollbackTxn(execCtx)
+			if (kv.ErrKeyExists.Equal(err) || kv.IsTxnRetryableError(err)) && attempt+1 < maxAttempts {
+				continue
+			}
+			return errors.Trace(err)
+		}
+		logutil.BgLogger().Debug("save kv if newer", zap.String("category", "gc worker"),
+			zap.String("key", key),
+			zap.String("value", value))
+		return nil
+	}
+	return errors.Errorf("failed to atomically advance %s after %d attempts", key, maxAttempts)
+}
+
 func (w *GCWorker) loadTime(key string) (*time.Time, error) {
 	str, err := w.loadValueFromSysTable(key)
 	if err != nil {
@@ -1988,6 +2088,32 @@ func (w *GCWorker) doGCAffinityGroups(ctx context.Context, se sessionapi.Session
 	return errors.Trace(affinity.DeleteGroups(ctx, groupIDs))
 }
 
+func (w *GCWorker) currentPersistedTxnSafePoint(ctx context.Context) (uint64, error) {
+	state, err := w.pdClient.GetGCStatesClient(w.keyspaceID).GetGCState(ctx)
+	if err != nil {
+		return 0, errors.Trace(err)
+	}
+	return state.TxnSafePoint, nil
+}
+
+func (w *GCWorker) hasPendingDeleteRanges(ctx context.Context, safePoint uint64) (bool, error) {
+	se := createSession(w.store)
+	defer se.Close()
+	execCtx := kv.WithInternalSourceType(ctx, kv.InternalTxnGC)
+	rs, err := se.ExecuteInternal(execCtx, `SELECT HIGH_PRIORITY 1 FROM mysql.gc_delete_range WHERE ts < %? LIMIT 1`, safePoint)
+	if rs != nil {
+		defer terror.Call(rs.Close)
+	}
+	if err != nil {
+		return false, errors.Trace(err)
+	}
+	req := rs.NewChunk(nil)
+	if err := rs.Next(execCtx, req); err != nil {
+		return false, errors.Trace(err)
+	}
+	return req.NumRows() > 0, nil
+}
+
 func getGCRules(ids []int64, rules map[string]*label.Rule) []string {
 	oldRange := make(map[string]struct{})
 	for _, id := range ids {
@@ -2035,7 +2161,7 @@ func RunDistributedGCJob(ctx context.Context, regionLockResolver tikv.RegionLock
 		regionLockResolver:   regionLockResolver,
 	}
 
-	newTxnSafePoint, err := gcWorker.advanceTxnSafePoint(ctx, safePoint)
+	newTxnSafePoint, _, err := gcWorker.advanceTxnSafePoint(ctx, safePoint)
 	if err != nil {
 		return errors.Trace(err)
 	}
