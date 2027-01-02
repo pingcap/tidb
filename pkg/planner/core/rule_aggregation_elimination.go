@@ -100,6 +100,11 @@ func (*aggregationEliminateChecker) tryToEliminateDistinct(agg *logicalop.Logica
 				}
 				cols = append(cols, col)
 			}
+			// COUNT(DISTINCT a, b) skips the rows in which any argument is NULL, but COUNT without DISTINCT only checks
+			// its first argument. So DISTINCT can be removed only when no argument can be NULL.
+			if canEliminate && af.Name == ast.AggFuncCount && len(cols) > 1 {
+				canEliminate = allColumnsNotNull(agg.Children()[0].Schema(), cols)
+			}
 			if canEliminate {
 				distinctByUniqueKey := false
 				schemaByDistinct := expression.NewSchema(cols...)
@@ -121,6 +126,17 @@ func (*aggregationEliminateChecker) tryToEliminateDistinct(agg *logicalop.Logica
 			}
 		}
 	}
+}
+
+// allColumnsNotNull reports whether every column is NOT NULL in the schema.
+func allColumnsNotNull(schema *expression.Schema, cols []*expression.Column) bool {
+	for _, col := range cols {
+		schemaCol := schema.RetrieveColumn(col)
+		if schemaCol == nil || !mysql.HasNotNullFlag(schemaCol.RetType.GetFlag()) {
+			return false
+		}
+	}
+	return true
 }
 
 // canEliminateSemiJoinInnerDistinct reports whether agg is a duplicate-elimination
