@@ -419,6 +419,7 @@ func TestSinglePointAllocTransfer(t *testing.T) {
 			rebaseResp: &autoid.RebaseResponse{},
 		}
 		allocator := newTestSinglePointAlloc(mockCli)
+		allocator.keyspaceID = 7
 
 		require.NoError(t, allocator.Transfer(2, 1))
 		require.Equal(t, int64(2), allocator.dbID)
@@ -426,8 +427,10 @@ func TestSinglePointAllocTransfer(t *testing.T) {
 		require.NotNil(t, mockCli.allocReq)
 		require.Equal(t, int64(1), mockCli.allocReq.DbID)
 		require.Equal(t, uint64(0), mockCli.allocReq.N)
+		require.Equal(t, uint32(7), mockCli.allocReq.GetKeyspaceID())
 		require.NotNil(t, mockCli.rebaseReq)
 		require.Equal(t, int64(2), mockCli.rebaseReq.Base)
+		require.Equal(t, uint32(7), mockCli.rebaseReq.GetKeyspaceID())
 	})
 
 	t.Run("uses one deadline for transfer RPCs", func(t *testing.T) {
