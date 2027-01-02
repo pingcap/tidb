@@ -2660,6 +2660,18 @@ func TestCollectSSTFileSets(t *testing.T) {
 		},
 	}
 
+	t.Run("compaction time bounds do not leak into a copied SST with unchanged table ID", func(t *testing.T) {
+		copied := &logclient.CopiedSST{File: &backuppb.File{
+			StartKey: fakeRowRawKey(1, 1), EndKey: fakeRowRawKey(1, 9),
+		}}
+		compacted := fakeSubCompactionWithOneSst(1, 2, 100, 1)
+		sets, _, err := client.CollectSSTFileSets(ctx, iter.FromSlice([]logclient.SSTs{copied, compacted}), rules)
+		require.NoError(t, err)
+		require.Len(t, sets, 2)
+		require.False(t, sets[0].RewriteRules.HasSetTs())
+		require.True(t, sets[1].RewriteRules.HasSetTs())
+	})
+
 	t.Run("skips ssts without rewrite rule", func(t *testing.T) {
 		fileSets, totalKVs, err := client.CollectSSTFileSets(ctx, iter.FromSlice([]logclient.SSTs{
 			fakeSubCompactionWithOneSst(1, 100, 16*units.MiB, 100),

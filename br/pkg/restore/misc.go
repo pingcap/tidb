@@ -29,7 +29,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
-	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/log"
 	berrors "github.com/pingcap/tidb/br/pkg/errors"
 	"github.com/pingcap/tidb/br/pkg/logutil"
@@ -566,68 +565,45 @@ func GroupOverlappedBackupFileSetsIter(ctx context.Context, regionClient split.S
 		return startKeyCmp
 	})
 	regionScanner := NewRegionScanner(regionClient, 64)
-	var thisBackupFileSet *BackupFileSet = nil
-	thisBatchBackupFileSet := make([]BackupFileSet, 0)
-	lastEndKey := []byte{}
+	var batch BatchBackupFileSet
+	var lastEndKey []byte
+	flush := func(nextKey []byte) {
+		log.Info("generating one batch.", zap.Int("size", len(batch)),
+			logutil.Key("from", lastEndKey), logutil.Key("to", nextKey))
+		fn(batch)
+		batch = nil
+	}
 	for _, file := range backupFileSetWithKeyRanges {
-		if bytes.Compare(lastEndKey, file.startKey) < 0 {
-			// the next file is not overlapped with this backup file set anymore, so add the set
-			// into the batch set.
-			if thisBackupFileSet != nil {
-				thisBatchBackupFileSet = append(thisBatchBackupFileSet, *thisBackupFileSet)
-				thisBackupFileSet = nil
+		set := file.backupFileSet
+		if len(batch) > 0 && bytes.Compare(lastEndKey, file.startKey) >= 0 {
+			last := &batch[len(batch)-1]
+			if last.TableID == set.TableID && last.RewriteRules.Equal(set.RewriteRules) {
+				last.SSTFiles = append(last.SSTFiles, set.SSTFiles...)
+				if bytes.Compare(lastEndKey, file.endKey) < 0 {
+					lastEndKey = file.endKey
+				}
+				continue
 			}
-			// create new this backup file set
-			thisBackupFileSet = &BackupFileSet{
-				TableID:      file.backupFileSet.TableID,
-				SSTFiles:     make([]*backuppb.File, 0),
-				RewriteRules: file.backupFileSet.RewriteRules,
-			}
-			thisBackupFileSet.SSTFiles = append(thisBackupFileSet.SSTFiles, file.backupFileSet.SSTFiles...)
-			// check whether [lastEndKey, file.startKey] is in the one region
+			// Copied and compacted SSTs can overlap after rewriting to the same
+			// table. They need distinct download rules and separate MultiIngest calls.
+			flush(file.startKey)
+		} else if len(batch) > 0 {
 			inOneRegion, err := regionScanner.IsKeyRangeInOneRegion(ctx, lastEndKey, file.startKey)
 			if err != nil {
 				return errors.Trace(err)
 			}
-			if !inOneRegion && len(thisBatchBackupFileSet) > 0 {
-				// not in the same region, so this batch backup file set can be output
-				log.Info("generating one batch.", zap.Int("size", len(thisBatchBackupFileSet)),
-					logutil.Key("from", lastEndKey),
-					logutil.Key("to", file.startKey))
-				fn(thisBatchBackupFileSet)
-				thisBatchBackupFileSet = make([]BackupFileSet, 0)
-			}
-			lastEndKey = file.endKey
-		} else {
-			// the next file is overlapped with this backup file set, so add the file
-			// into the set.
-			thisBackupFileSet.SSTFiles = append(thisBackupFileSet.SSTFiles, file.backupFileSet.SSTFiles...)
-			if thisBackupFileSet.TableID != file.backupFileSet.TableID || !thisBackupFileSet.RewriteRules.Equal(file.backupFileSet.RewriteRules) {
-				log.Error("the overlapped SST must have the same table id and rewrite rules",
-					zap.Int64("set table id", thisBackupFileSet.TableID),
-					zap.Int64("file table id", file.backupFileSet.TableID),
-					zap.Reflect("set rewrite rule", thisBackupFileSet.RewriteRules),
-					zap.Reflect("file rewrite rule", file.backupFileSet.RewriteRules),
-				)
-				return errors.Errorf("the overlapped SST must have the same table id(%d<>%d) and rewrite rules",
-					thisBackupFileSet.TableID, file.backupFileSet.TableID)
-			}
-			// update lastEndKey if file.endKey is larger
-			if bytes.Compare(lastEndKey, file.endKey) < 0 {
-				lastEndKey = file.endKey
+			if !inOneRegion {
+				flush(file.startKey)
 			}
 		}
+
+		// Merging more files must not overwrite the caller's backing array.
+		set.SSTFiles = slices.Clip(set.SSTFiles)
+		batch = append(batch, set)
+		lastEndKey = file.endKey
 	}
-	// add the set into the batch set.
-	if thisBackupFileSet != nil {
-		thisBatchBackupFileSet = append(thisBatchBackupFileSet, *thisBackupFileSet)
-	}
-	// output the last batch backup file set
-	if len(thisBatchBackupFileSet) > 0 {
-		log.Info("generating one batch.", zap.Int("size", len(thisBatchBackupFileSet)),
-			logutil.Key("from", lastEndKey),
-			logutil.Key("to", []byte{}))
-		fn(thisBatchBackupFileSet)
+	if len(batch) > 0 {
+		flush(nil)
 	}
 	return nil
 }
