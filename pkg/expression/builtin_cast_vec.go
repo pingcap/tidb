@@ -1853,7 +1853,7 @@ func (b *builtinCastDecimalAsIntSig) vecEvalInt(ctx EvalContext, input *chunk.Ch
 
 		if types.ErrOverflow.Equal(err) {
 			ec := errCtx(ctx)
-			warnErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("DECIMAL", d64s[i])
+			warnErr := types.ErrTruncatedWrongVal.GenWithStackByArgs("DECIMAL", d64s[i].String())
 			err = ec.HandleErrorWithAlias(err, err, warnErr)
 		}
 

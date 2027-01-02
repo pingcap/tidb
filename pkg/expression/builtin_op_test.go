@@ -478,6 +478,38 @@ func TestBitNeg(t *testing.T) {
 
 	_, err = funcs[ast.BitNeg].getFunction(ctx, []Expression{NewZero()})
 	require.NoError(t, err)
+
+	t.Run("decimal overflow warning", func(t *testing.T) {
+		ctx := createContext(t)
+		const value = "12345678901234567890.12"
+		tp := types.NewFieldTypeBuilder().SetType(mysql.TypeNewDecimal).SetFlen(22).SetDecimal(2).BuildP()
+		input := chunk.NewChunkWithCapacity([]*types.FieldType{tp}, 1)
+		input.AppendMyDecimal(0, types.NewDecFromStringForTest(value))
+
+		f, err := newFunctionForTest(ctx, ast.BitNeg, &Column{RetType: tp})
+		require.NoError(t, err)
+		require.True(t, f.Vectorized())
+		expectedResult := uint64(9223372036854775808)
+		expectedWarning := types.ErrTruncatedWrongVal.GenWithStackByArgs("DECIMAL", value).Error()
+		sc := ctx.GetSessionVars().StmtCtx
+
+		scalarResult, isNull, err := f.EvalInt(ctx, input.GetRow(0))
+		require.NoError(t, err)
+		require.False(t, isNull)
+		require.Equal(t, expectedResult, uint64(scalarResult))
+		warnings := sc.GetWarnings()
+		require.Len(t, warnings, 1)
+		require.EqualError(t, warnings[0].Err, expectedWarning)
+
+		sc.SetWarnings(nil)
+		result := chunk.NewColumn(types.NewFieldType(mysql.TypeLonglong), 1)
+		require.NoError(t, f.VecEvalInt(ctx, input, result))
+		require.False(t, result.IsNull(0))
+		require.Equal(t, expectedResult, uint64(result.Int64s()[0]))
+		warnings = sc.GetWarnings()
+		require.Len(t, warnings, 1)
+		require.EqualError(t, warnings[0].Err, expectedWarning)
+	})
 }
 
 func TestUnaryNot(t *testing.T) {
