@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 )
 
@@ -141,6 +142,14 @@ func genHintsFromSingle(p base.PhysicalPlan, nodeType h.NodeType, storeType kv.S
 			}
 		}
 	case *physicalop.PhysicalIndexLookUpReader:
+		if pp.Helper != nil {
+			// The helper only exists with tidb_enable_adaptive_plan on, so the hints
+			// need the variable to reproduce this plan.
+			res = append(res, &ast.TableOptimizerHint{
+				HintName: ast.NewCIStr("set_var"),
+				HintData: ast.HintSetVar{VarName: vardef.TiDBEnableAdaptivePlan, Value: vardef.On},
+			})
+		}
 		index := pp.IndexPlans[0].(*physicalop.PhysicalIndexScan)
 		res = append(res, &ast.TableOptimizerHint{
 			QBName:   qbName,

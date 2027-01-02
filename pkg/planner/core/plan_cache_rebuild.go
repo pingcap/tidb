@@ -121,6 +121,13 @@ func rebuildRange(p base.Plan) error {
 		if err != nil {
 			return err
 		}
+		if x.Helper != nil {
+			// The helper plan is not a child. Its range must follow the parameters too: the
+			// executor drops every row whose handle is not in it.
+			if err = rebuildRange(x.Helper.Plan); err != nil {
+				return err
+			}
+		}
 	case *physicalop.PointGetPlan:
 		if err = buildRangesForPointGet(sctx, x); err != nil {
 			return err

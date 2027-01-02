@@ -373,6 +373,8 @@ func (t *MppTask) SetPlan(p base.PhysicalPlan) {
 type CopTask struct {
 	IndexPlan base.PhysicalPlan
 	TablePlan base.PhysicalPlan
+	// IndexLookUpHelper (PROTOTYPE) is passed on to the PhysicalIndexLookUpReader.
+	IndexLookUpHelper *IndexLookUpHelper
 	// Whether tries to push down index lookup to TiKV and where this action comes
 	IndexLookUpPushDownBy util.IndexLookUpPushDownByType
 	// IndexPlanFinished means we have finished index plan.

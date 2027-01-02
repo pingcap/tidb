@@ -16,6 +16,7 @@ package physicalop
 
 import (
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -68,6 +69,72 @@ type PhysicalIndexLookUpReader struct {
 	// required by cost calculation
 	ExpectedCnt uint64
 	KeepOrder   bool
+
+	// Helper (PROTOTYPE) is set for an ordered scan that stops early and has table filters.
+	Helper *IndexLookUpHelper
+}
+
+// IndexLookUpHelper (PROTOTYPE) describes a second index of the same table whose access
+// conditions are part of the filters of an ordered IndexLookUp. How many index entries such
+// a scan reads before its parent has enough rows depends on how many rows pass the filters,
+// which is what a wrong estimate gets wrong. The executor therefore reads the handles in
+// the helper index range concurrently with the ordered scan. Once it has them all it either
+// skips the table lookup for every ordered entry whose handle is not among them, or, when
+// they are few, stops the ordered scan, looks those handles up and sorts the result.
+type IndexLookUpHelper struct {
+	// Plan reads the handle columns of the helper index range, in primary key order.
+	Plan base.PhysicalPlan
+	// IndexName is the helper index, for EXPLAIN.
+	IndexName string
+	// SortCols / SortDesc are the order the IndexLookUp must output. SortColIdxs are their
+	// offsets in the IndexLookUp schema; it is nil when one of them is not in the schema,
+	// in which case the executor cannot sort and never falls back.
+	SortCols    []*expression.Column
+	SortDesc    []bool
+	SortColIdxs []int
+	// Fallback says whether the executor may stop the ordered scan and look the helper's
+	// handles up instead. That is only correct when every condition the ordered index applies
+	// is also applied to those rows, by the helper index range or by the table side.
+	Fallback bool
+	// ExpectedCnt is the number of rows the parent needs, IndexRows the estimated number of
+	// entries in the ordered index range.
+	ExpectedCnt float64
+	IndexRows   float64
+	// StartAfter is the number of ordered index entries the walk consumes before the helper
+	// scan is started; 0 starts it with the walk. A walk that ends as estimated never
+	// starts one, so it adds no load to a plan whose estimates hold.
+	StartAfter float64
+}
+
+// MemoryUsage returns the memory usage of the helper, which the plan cache counts as part of
+// the reader's plan.
+func (h *IndexLookUpHelper) MemoryUsage() (sum int64) {
+	if h == nil {
+		return
+	}
+	sum = size.SizeOfInterface + size.SizeOfString + int64(len(h.IndexName)) + size.SizeOfBool + size.SizeOfFloat64*3 +
+		size.SizeOfSlice*3 + int64(cap(h.SortCols))*size.SizeOfPointer + int64(cap(h.SortDesc))*size.SizeOfBool +
+		int64(cap(h.SortColIdxs))*size.SizeOfInt
+	if h.Plan != nil {
+		sum += h.Plan.MemoryUsage()
+	}
+	return
+}
+
+// cloneForPlanCache clones the helper for a plan taken from the plan cache. The helper plan
+// carries ranges that are rebuilt from the statement's parameters.
+func (h *IndexLookUpHelper) cloneForPlanCache(newCtx base.PlanContext) (*IndexLookUpHelper, bool) {
+	cloned := new(IndexLookUpHelper)
+	*cloned = *h
+	plan, ok := h.Plan.CloneForPlanCache(newCtx)
+	if !ok {
+		return nil, false
+	}
+	cloned.Plan = plan.(base.PhysicalPlan)
+	cloned.SortCols = utilfuncp.CloneColumnsForPlanCache(h.SortCols, nil)
+	cloned.SortDesc = slices.Clone(h.SortDesc)
+	cloned.SortColIdxs = slices.Clone(h.SortColIdxs)
+	return cloned, true
 }
 
 // Clone implements op.PhysicalPlan interface.
@@ -154,6 +221,7 @@ func (p *PhysicalIndexLookUpReader) MemoryUsage() (sum int64) {
 	if p.PushedLimit != nil {
 		sum += p.PushedLimit.MemoryUsage()
 	}
+	sum += p.Helper.MemoryUsage()
 
 	// since IndexPlans and TablePlans are the flats of indexPlan and tablePlan, so we don't count it
 	for _, col := range p.CommonHandleCols {
@@ -196,7 +264,25 @@ func (p *PhysicalIndexLookUpReader) ExplainInfo() string {
 		str.WriteString(strconv.FormatUint(p.PushedLimit.Count, 10))
 		str.WriteString(")")
 	}
+	if p.Helper != nil {
+		str.WriteString("helper:")
+		str.WriteString(p.Helper.IndexName)
+		if p.Helper.StartAfter > 0 {
+			// The helper scan is deferred until the walk has consumed this many entries.
+			str.WriteString(", helper start after:")
+			str.WriteString(strconv.FormatFloat(p.Helper.StartAfter, 'f', 2, 64))
+		}
+	}
 	return str.String()
+}
+
+// ExplainNormalizedInfo implements Plan interface. It only marks the helper, to keep the
+// plan digest apart from the same reader without one.
+func (p *PhysicalIndexLookUpReader) ExplainNormalizedInfo() string {
+	if p.Helper != nil {
+		return "helper"
+	}
+	return ""
 }
 
 // Init initializes PhysicalIndexLookUpReader.
@@ -291,6 +377,7 @@ func BuildIndexLookUpTask(ctx base.PlanContext, t *CopTask) *RootTask {
 		ExpectedCnt:      t.ExpectCnt,
 		KeepOrder:        t.KeepOrder,
 		PlanPartInfo:     t.PhysPlanPartInfo,
+		Helper:           t.IndexLookUpHelper,
 	}.Init(ctx, t.TablePlan.QueryBlockOffset(), t.IndexLookUpPushDownBy)
 	// Do not inject the extra Projection even if t.needExtraProj is set, or the schema between the phase-1 agg and
 	// the final agg would be broken. Please reference comments for the similar logic in
