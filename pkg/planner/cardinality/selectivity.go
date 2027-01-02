@@ -29,6 +29,7 @@ import (
 	planutil "github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/statistics"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
@@ -1043,7 +1044,7 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 		}
 	} else if topn != nil {
 		for _, item := range topn.TopN {
-			_, val, err := codec.DecodeOne(item.Encoded)
+			val, err := decodeStatsValue(sctx, item.Encoded, tp)
 			if err != nil {
 				return false, 0, err
 			}
@@ -1088,6 +1089,18 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 				selected = append(selected, keyMatcher.match(key))
 			}
 		} else {
+			if isIndex {
+				// The bounds of an index histogram are encoded index keys, like the TopN values.
+				decoded := chunk.NewChunkWithCapacity([]*types.FieldType{tp}, histBounds.NumRows())
+				for i := range histBounds.NumRows() {
+					val, err := decodeStatsValue(sctx, histBounds.GetRow(i).GetBytes(0), tp)
+					if err != nil {
+						return false, 0, err
+					}
+					decoded.AppendDatum(0, &val)
+				}
+				histBounds = decoded
+			}
 			selected, err = expression.VectorizedFilter(sctx.GetExprCtx().GetEvalCtx(), vecEnabled, []expression.Expression{filters}, chunk.NewIterator4Chunk(histBounds), selected)
 			if err != nil {
 				return false, 0, err
@@ -1137,6 +1150,17 @@ func GetSelectivityByFilter(sctx planctx.PlanContext, coll *statistics.HistColl,
 	// 6. Get the final result.
 	res := topNSel + histSel + nullSel
 	return true, res, err
+}
+
+// decodeStatsValue restores a column value of type tp from its encoded form in the stats.
+// The encoding flattens some types, for example an ENUM or a BIT to an integer, so the
+// decoded datum cannot be put into a chunk column of type tp before it is unflattened.
+func decodeStatsValue(sctx planctx.PlanContext, encoded []byte, tp *types.FieldType) (types.Datum, error) {
+	_, val, err := codec.DecodeOne(encoded)
+	if err != nil {
+		return val, err
+	}
+	return tablecodec.Unflatten(val, tp, sctx.GetSessionVars().Location())
 }
 
 // sortKeyLikeMatcher evaluates `col [NOT] LIKE 'pattern'` on the sort keys kept in the
