@@ -153,10 +153,15 @@ type AddRecordOpt struct {
 // NewAddRecordOpt creates a new AddRecordOpt with options.
 func NewAddRecordOpt(opts ...AddRecordOption) *AddRecordOpt {
 	opt := &AddRecordOpt{}
+	opt.Apply(opts...)
+	return opt
+}
+
+// Apply applies additional AddRecordOption values to opt.
+func (opt *AddRecordOpt) Apply(opts ...AddRecordOption) {
 	for _, o := range opts {
 		o.applyAddRecordOpt(opt)
 	}
-	return opt
 }
 
 // IsUpdate indicates whether the `AddRecord` operation is in an update statement.

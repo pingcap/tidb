@@ -937,7 +937,7 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 			}
 		}
 	})
-	if setPresume && !txn.IsPessimistic() {
+	if t.skipAssert || (setPresume && !txn.IsPessimistic()) {
 		err = setAssertion(txn, key, kv.AssertUnknown)
 	} else {
 		err = setAssertion(txn, key, kv.AssertNotExist)
