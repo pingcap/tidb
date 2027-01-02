@@ -562,11 +562,19 @@ func TestScanTaskCheck(t *testing.T) {
 		tbl:        tbl,
 		statistics: &ttlStatistics{},
 	}
+	var capturedSQL string
+	pool.se.executeSQL = func(ctx context.Context, sql string, args ...any) ([]chunk.Row, error) {
+		capturedSQL = sql
+		return newMockRows(t, types.NewFieldType(mysql.TypeInt24)).Append(12).Rows(), nil
+	}
 	result = task.doScan(context.Background(), ch, pool)
 	require.Equal(t, task, result.task)
 	require.NoError(t, result.err)
 	require.Equal(t, 1, len(ch))
 	require.Equal(t, "Total Rows: 1, Success Rows: 0, Error Rows: 0", task.statistics.String())
+	require.Contains(t, capturedSQL, "1970-01-01 00:01:40")
+	require.NotContains(t, capturedSQL, "1970-01-01 00:02:40")
+	require.Equal(t, time.Unix(100, 0).UTC(), (<-ch).expire.UTC())
 }
 
 func TestScanTaskCancelStmt(t *testing.T) {
