@@ -1268,6 +1268,12 @@ func (b *Builder) InitWithDBInfos(dbInfos []*model.DBInfo, policies []*model.Pol
 	return nil
 }
 
+// NewTableFromMeta builds a table using the InfoSchema's allocators and internal session factory.
+func NewTableFromMeta(is InfoSchema, dbID int64, tblInfo *model.TableInfo) (table.Table, error) {
+	allocs := autoid.NewAllocatorsFromTblInfo(is.GetAutoIDRequirement(), dbID, tblInfo)
+	return tableFromMeta(allocs, is.base().factory, tblInfo)
+}
+
 func tableFromMeta(alloc autoid.Allocators, factory func() (pools.Resource, error), tblInfo *model.TableInfo) (table.Table, error) {
 	ret, err := tables.TableFromMeta(alloc, tblInfo)
 	if err != nil {
