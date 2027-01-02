@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime/pprof"
 	"strings"
 	"testing"
@@ -1224,4 +1225,45 @@ func TestIssue54324(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, lines, 2)
 	require.Equal(t, readBytes, 8192+4096)
+}
+
+func TestSlowQueryFilesWithUncleanPath(t *testing.T) {
+	// Every spelling below names the same slow log file, so each one must find
+	// the active file and its rotated sibling. See issue #75149.
+	active := "tidb-slow-unclean-path.log"
+	rotated := "tidb-slow-unclean-path-2025-01-01T00-00-00.000.log"
+	fileNames := []string{active, rotated}
+	prepareLogs(t, []string{
+		"# Time: 2025-01-01T00:02:00.000000+00:00\nselect 2;",
+		"# Time: 2025-01-01T00:01:00.000000+00:00\nselect 1;",
+	}, fileNames)
+	defer removeFiles(fileNames)
+
+	absPath, err := filepath.Abs(active)
+	require.NoError(t, err)
+	dir := filepath.Dir(absPath)
+	sep := string(filepath.Separator)
+
+	paths := []string{
+		active,
+		"." + sep + active,
+		"." + sep + sep + active,
+		absPath,
+		dir + sep + "." + sep + active,
+		dir + sep + sep + active,
+		dir + sep + ".." + sep + filepath.Base(dir) + sep + active,
+	}
+	for _, path := range paths {
+		sctx := mock.NewContext()
+		retriever, err := newSlowQueryRetriever()
+		require.NoError(t, err)
+		retriever.checker = &slowLogChecker{}
+		files, err := retriever.getAllFiles(context.Background(), sctx, path)
+		require.NoError(t, err, path)
+		for _, f := range files {
+			require.NoError(t, f.file.Close())
+		}
+		require.Len(t, files, len(fileNames), path)
+		require.Zero(t, sctx.GetSessionVars().StmtCtx.WarningCount(), path)
+	}
 }
