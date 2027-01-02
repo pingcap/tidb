@@ -1290,8 +1290,11 @@ func AddGcColumnCond(sctx *rangerctx.RangerContext,
 func AddGcColumn4InCond(sctx *rangerctx.RangerContext,
 	cols []*expression.Column,
 	accessesCond []expression.Expression) ([]expression.Expression, error) {
+	if len(cols) < 2 || len(accessesCond) < 2 {
+		return accessesCond, nil
+	}
 	var errRes error
-	var newAccessCond []expression.Expression
+	newAccessCond := make([]expression.Expression, 0, len(accessesCond)-1)
 	record := make([]types.Datum, 1)
 
 	expr := cols[0].VirtualExpr.Clone()
@@ -1346,6 +1349,12 @@ func AddGcColumn4InCond(sctx *rangerctx.RangerContext,
 	}
 
 	newAccessCond = append(newAccessCond, andOrExpr)
+	// Preserve conditions on any remaining index columns that were extracted into accessesCond.
+	for _, cond := range accessesCond[2:] {
+		if cond != nil {
+			newAccessCond = append(newAccessCond, cond)
+		}
+	}
 
 	return newAccessCond, nil
 }
