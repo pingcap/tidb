@@ -261,9 +261,7 @@ impl SharedStats {
     }
 
     /// Go `StatsCache.WaitForAsyncUpdates`: the cache's buffered admissions
-    /// are applied, so a later `Get` sees them and a later put of a table
-    /// still queued is an update rather than a second admission (which the
-    /// LFU rejects, keeping the first object).
+    /// are applied, so a later `Get` sees them.
     pub fn wait_for_async_updates(&self) {
         self.cache.wait_for_async_updates();
     }
@@ -312,11 +310,7 @@ impl SharedStats {
         }
         let mut table = pseudo_table();
         table.hist_coll.physical_id = physical_id;
-        self.cache.update_stats_cache(CacheUpdate {
-            updated: vec![Arc::new(table)],
-            deleted: Vec::new(),
-            options: UpdateOptions::default(),
-        });
+        self.cache.put_pseudo(Arc::new(table));
         None
     }
 

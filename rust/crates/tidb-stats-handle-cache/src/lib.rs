@@ -209,10 +209,8 @@ impl StatsCacheImpl {
     /// Go `UpdateStatsCache`: applies the updates and deletions to the
     /// current cache in place.
     ///
-    /// The LFU admits a new table in the background and rejects a second
-    /// write of a table it has not admitted yet, keeping the older one, as
-    /// Go's does. A test build waits for the admission, so tests see what
-    /// they wrote last.
+    /// The LFU admits a new table in the background. A test build waits for
+    /// the admission, so tests see what they wrote last.
     pub fn update_stats_cache(&self, update: CacheUpdate) {
         let cache = self.load();
         cache.update(
@@ -220,6 +218,17 @@ impl StatsCacheImpl {
             &update.deleted,
             update.options.skip_move_forward,
         );
+        if tidb_intest::in_test() {
+            cache.wait_for_async_updates();
+        }
+    }
+
+    /// Caches the `PseudoTable` of a table the cache does not hold. A table
+    /// ANALYZE published meanwhile stays.
+    pub fn put_pseudo(&self, table: Arc<Table>) {
+        metrics::update_counter().inc();
+        let cache = self.load();
+        cache.inner.put_if_absent(table.hist_coll.physical_id, table);
         if tidb_intest::in_test() {
             cache.wait_for_async_updates();
         }
@@ -590,10 +599,10 @@ impl StatsCache {
             self.inner
                 .put(table.hist_coll.physical_id, Arc::clone(table));
         }
-        for id in deleted_ids {
+        for _ in deleted_ids {
             metrics::del_counter().inc();
-            self.inner.del(*id);
         }
+        self.inner.del_all(deleted_ids);
         if !skip_move_forward {
             for table in tables {
                 let old_version = self.max_table_stats_version.load(Ordering::Acquire);
