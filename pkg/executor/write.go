@@ -104,7 +104,8 @@ func updateRecord(
 	changed, handleChanged := false, false
 	// onUpdateNeedModify is for "UPDATE SET ts_field = old_value".
 	// If the on-update-now timestamp field is explicitly set, we don't need to update it again.
-	onUpdateNeedModify := make(map[int]bool)
+	// Lazily allocated only when a column actually has OnUpdateNowFlag.
+	var onUpdateNeedModify map[int]bool
 
 	// We can iterate on public columns not writable columns,
 	// because all of them are sorted by their `Offset`, which
@@ -120,7 +121,16 @@ func updateRecord(
 
 		// modified[i] == false means this on-update-now field is not explicited set.
 		if mysql.HasOnUpdateNowFlag(col.GetFlag()) {
+			if onUpdateNeedModify == nil {
+				onUpdateNeedModify = make(map[int]bool, 2)
+			}
 			onUpdateNeedModify[i] = !modified[i]
+		}
+
+		// Fast path: for regular UPDATE on non-generated columns that were not assigned,
+		// newData[i] is an unmodified copy of oldData[i], so comparison is guaranteed equal.
+		if skipGenerated && !onDup && !modified[i] {
+			return nil
 		}
 
 		// We should use binary collation to compare datum, otherwise the result will be incorrect.
