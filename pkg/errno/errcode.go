@@ -946,6 +946,7 @@ const (
 	ErUserAccessDeniedForUserAccountBlockedByPasswordLock    = 3955
 	ErrDependentByCheckConstraint                            = 3959
 	ErrEngineAttributeNotSupported                           = 3981
+	ErrInvalidUserAttributeJSON                              = 3982
 	ErrJSONInBooleanContext                                  = 3986
 	ErrSchemaInReadOnlyMode                                  = 3989
 	ErrTableWithoutPrimaryKey                                = 3750

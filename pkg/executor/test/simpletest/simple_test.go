@@ -528,6 +528,24 @@ func TestUser(t *testing.T) {
 
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'india'").Check(testkit.Rows())
 	tk.MustQuery("select user from mysql.user where user='engineering' and host = 'us'").Check(testkit.Rows())
+
+	// The user ATTRIBUTE must be a JSON object. A rejected statement keeps the existing metadata.
+	tk.MustExec(`create user attr_plain, attr_dual comment 'keep';`)
+	tk.MustExec(`alter user attr_plain attribute '{}';`)
+	tk.MustExec(`alter user attr_dual discard old password attribute '{}';`)
+	for _, attr := range []string{`[]`, `[{"a": 1}]`, `"str"`, `1`, `null`, `true`} {
+		tk.MustGetDBError(fmt.Sprintf(`alter user attr_plain attribute '%s';`, attr), exeerrors.ErrInvalidUserAttributeJSON)
+		tk.MustGetDBError(fmt.Sprintf(`alter user attr_dual discard old password attribute '%s';`, attr), exeerrors.ErrInvalidUserAttributeJSON)
+		tk.MustGetDBError(fmt.Sprintf(`create user attr_new attribute '%s';`, attr), exeerrors.ErrInvalidUserAttributeJSON)
+	}
+	tk.MustContainErrMsg(`alter user attr_plain attribute '{}, "resource_group": "rg1"';`, "Invalid JSON text")
+	tk.MustContainErrMsg(`create user attr_new attribute 'not json';`, "Invalid JSON text")
+	tk.MustQuery(`select user, user_attributes from mysql.user where user like 'attr\_%' order by user`).Check(testkit.Rows(
+		`attr_dual {"metadata": {"comment": "keep"}}`,
+		`attr_plain {"metadata": {"comment": "keep"}}`))
+	tk.MustExec(`alter user attr_plain attribute '{"k": "v"}';`)
+	tk.MustQuery(`select user_attributes from mysql.user where user = 'attr_plain'`).Check(testkit.Rows(
+		`{"metadata": {"comment": "keep", "k": "v"}}`))
 }
 
 func TestAlterUserPreservesRequire(t *testing.T) {

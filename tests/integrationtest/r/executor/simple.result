@@ -406,6 +406,20 @@ ALTER USER testuser1 ATTRIBUTE '{"comment": null}';
 SELECT attribute FROM information_schema.user_attributes WHERE user = 'testuser1';
 attribute
 {"age": 20, "name": "Tom"}
+ALTER USER testuser1 ATTRIBUTE '[]';
+Error 3982 (HY000): The user attribute must be a valid JSON object
+ALTER USER testuser1 DISCARD OLD PASSWORD ATTRIBUTE '[]';
+Error 3982 (HY000): The user attribute must be a valid JSON object
+ALTER USER testuser1 ATTRIBUTE '"abc"';
+Error 3982 (HY000): The user attribute must be a valid JSON object
+CREATE USER testuser3 ATTRIBUTE '[]';
+Error 3982 (HY000): The user attribute must be a valid JSON object
+SELECT attribute FROM information_schema.user_attributes WHERE user = 'testuser1';
+attribute
+{"age": 20, "name": "Tom"}
+SELECT count(*) FROM mysql.user WHERE user = 'testuser3';
+count(*)
+0
 SELECT user, host, attribute FROM information_schema.user_attributes where user in ('testuser', 'testuser1', 'testuser2') ORDER BY user;
 user	host	attribute
 testuser1	%	{"age": 20, "name": "Tom"}
