@@ -15,12 +15,21 @@
 package rule
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/planner"
+	"github.com/pingcap/tidb/pkg/planner/core"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
+	"github.com/pingcap/tidb/pkg/util/sqlkiller"
 	"github.com/stretchr/testify/require"
 )
 
@@ -425,5 +434,106 @@ func TestDPJoinReorderLeadingHint(tt *testing.T) {
 			}
 		}
 		require.Truef(t, found, "expected warning about leading hint being inapplicable for DP, got: %v", warnings)
+	})
+}
+
+// TestDPJoinReorderSearchSize verifies that the DP join reorder search stays
+// small: it does not build the joins it would cost +Inf, and a search with too
+// many candidate joins is handed to the greedy algorithm.
+func TestDPJoinReorderSearchSize(tt *testing.T) {
+	testkit.RunTestUnderCascades(tt, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		const tables = 18
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_opt_enable_advanced_join_reorder = 1")
+		// The variable takes at most 17, the largest group the DP search takes.
+		tk.MustExec("set @@tidb_opt_join_reorder_threshold = 63")
+		tk.MustQuery("show warnings").Check(testkit.Rows("Warning 1292 Truncated incorrect tidb_opt_join_reorder_threshold value: '63'"))
+		tk.MustQuery("select @@tidb_opt_join_reorder_threshold").Check(testkit.Rows("17"))
+		var factCols, names, chainConds, starConds []string
+		tk.MustExec("drop table if exists f")
+		for i := 1; i < tables; i++ {
+			tk.MustExec(fmt.Sprintf("drop table if exists d%d", i))
+			tk.MustExec(fmt.Sprintf("create table d%d (id int primary key, next_id int, v int)", i))
+			tk.MustExec(fmt.Sprintf("insert into d%d values (1, 1, 1), (2, 2, 2)", i))
+			factCols = append(factCols, fmt.Sprintf("d%d_id int", i))
+			names = append(names, fmt.Sprintf("d%d", i))
+			starConds = append(starConds, fmt.Sprintf("f.d%d_id = d%d.id", i, i))
+			if i > 1 {
+				chainConds = append(chainConds, fmt.Sprintf("d%d.next_id = d%d.id", i-1, i))
+			}
+		}
+		tk.MustExec("create table f (" + strings.Join(factCols, ", ") + ")")
+		tk.MustExec("insert into f values (" + strings.TrimSuffix(strings.Repeat("1, ", tables-1), ", ") + ")")
+
+		tooLarge := func() bool {
+			for _, w := range tk.MustQuery("show warnings").Rows() {
+				if strings.Contains(fmt.Sprintf("%v", w), "the DP join reorder search of") {
+					return true
+				}
+			}
+			return false
+		}
+
+		// A chain of 17 tables has 3^17/2 pairs of subsets but fewer than a
+		// thousand joins with an EQ edge, so the DP search finishes.
+		chain := "select count(*) from " + strings.Join(names, ", ") + " where " + strings.Join(chainConds, " and ")
+		tk.MustQuery(chain).Check(testkit.Rows("2"))
+		require.False(t, tooLarge())
+
+		// A star of 16 tables has hundreds of thousands of connected pairs.
+		star := func(dims int) string {
+			return "select count(*) from f, " + strings.Join(names[:dims], ", ") + " where " + strings.Join(starConds[:dims], " and ")
+		}
+		tk.MustQuery(star(15)).Check(testkit.Rows("1"))
+		require.True(t, tooLarge())
+
+		// 18 tables are more than the search takes, whatever the shape. Only a
+		// value that was not validated asks for it, such as one stored by an
+		// earlier version, where the maximum was 63.
+		tk.Session().GetSessionVars().TiDBOptJoinReorderThreshold = 63
+		tk.MustQuery(star(17)).Check(testkit.Rows("1"))
+		require.True(t, tooLarge())
+		tk.MustQuery("select count(*) from f, " + strings.Join(names, ", ") + " where f.d1_id = d1.id and " + strings.Join(chainConds, " and ")).
+			Check(testkit.Rows("1"))
+		require.True(t, tooLarge())
+
+		// The greedy algorithm applies the leading hint, so the DP warning about it must not appear.
+		tk.MustQuery(strings.Replace(star(17), "select", "select /*+ leading(d3, f) */", 1)).Check(testkit.Rows("1"))
+		for _, w := range tk.MustQuery("show warnings").Rows() {
+			require.NotContains(t, fmt.Sprintf("%v", w), "leading hint is inapplicable")
+		}
+
+		tk.MustExec("set @@tidb_opt_join_reorder_threshold = 17")
+
+		// A killed statement leaves the search with the interruption, also when
+		// nearly all of the pairs it visits are skipped, as in the chain, and
+		// when the search is too large before its first kill check, as in the
+		// cartesian join of 10 tables. The planner is called directly, because
+		// running a statement resets the kill signal first.
+		planKilled := func(sql string) error {
+			stmt, err := parser.New().ParseOneStmt(sql, "", "")
+			require.NoError(t, err)
+			require.NoError(t, executor.ResetContextOfStmt(tk.Session(), stmt))
+			killer := &tk.Session().GetSessionVars().SQLKiller
+			killer.SendKillSignal(sqlkiller.QueryInterrupted)
+			defer killer.Reset()
+			nodeW := resolve.NewNodeW(stmt)
+			is := domain.GetDomain(tk.Session()).InfoSchema()
+			require.NoError(t, core.Preprocess(context.Background(), tk.Session(), nodeW, core.WithPreprocessorReturn(&core.PreprocessorReturn{InfoSchema: is})))
+			_, _, err = planner.Optimize(context.Background(), tk.Session(), nodeW, is)
+			return err
+		}
+		require.ErrorIs(t, planKilled(chain), exeerrors.ErrQueryInterrupted)
+		tk.MustExec("set @@tidb_opt_cartesian_join_order_threshold = 100")
+		require.ErrorIs(t, planKilled("select count(*) from "+strings.Join(names[:10], ", ")), exeerrors.ErrQueryInterrupted)
+		// 9 tables: 18660 pairs and 9330 candidate joins, fewer than a kill check
+		// by pairs and than the limit on candidate joins.
+		require.ErrorIs(t, planKilled("select count(*) from "+strings.Join(names[:9], ", ")), exeerrors.ErrQueryInterrupted)
+		tk.MustExec("set @@tidb_opt_cartesian_join_order_threshold = default")
+
+		// A small star still gets the full search.
+		tk.MustQuery("select count(*) from f, d1, d2, d3 where f.d1_id = d1.id and f.d2_id = d2.id and f.d3_id = d3.id").
+			Check(testkit.Rows("1"))
+		require.False(t, tooLarge())
 	})
 }
