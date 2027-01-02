@@ -319,7 +319,7 @@ func resolveFTSQueryClause(index *model.IndexInfo, info *expression.FTSInfo) (*e
 	for i, column := range info.Columns {
 		indexFields := index.FullTextInfo.IndexFieldsForColumn(column.ID)
 		if len(indexFields) == 0 {
-			return nil, errors.Errorf("full-text search index does not cover column %s", column.OrigName)
+			return nil, ftsMissingColumnError{err: errors.Errorf("full-text search index does not cover column %s", column.OrigName)}
 		}
 
 		var parserType ast.FullTextParserType
@@ -404,6 +404,18 @@ func (c *ftsIndexCandidate) additionalCoveredConditionCount() int {
 	return c.coveredCondIndexes.Len() - c.matchedCondIndexes.Len()
 }
 
+type ftsMissingColumnError struct {
+	err error
+}
+
+func (e ftsMissingColumnError) Error() string {
+	return e.err.Error()
+}
+
+func (e ftsMissingColumnError) Unwrap() error {
+	return e.err
+}
+
 func selectFTSIndex(
 	ds *DataSource,
 	ftsCondIndexes intset.FastIntSet,
@@ -427,6 +439,7 @@ func selectFTSIndex(
 	// Evaluate every current FTS path. A greater covered-condition count wins;
 	// retaining the existing winner on ties makes metadata order deterministic.
 	var bindingErr error
+	var missingColErr error
 	var best *ftsIndexCandidate
 	for _, index := range ds.TableInfo.Indices {
 		path := findCurrentFTSPath(ds.PossibleAccessPaths, index.ID)
@@ -443,8 +456,14 @@ func selectFTSIndex(
 				ds.SCtx().GetExprCtx(), searchExpr, ds.TableInfo, index,
 			)
 			if !ok {
-				if bindingErr == nil && err != nil {
-					bindingErr = err
+				if err != nil {
+					if _, isMissingCol := err.(ftsMissingColumnError); isMissingCol {
+						if missingColErr == nil {
+							missingColErr = err
+						}
+					} else if bindingErr == nil {
+						bindingErr = err
+					}
 				}
 				fullyCovered = false
 				return
@@ -501,6 +520,9 @@ func selectFTSIndex(
 	}
 	if bindingErr != nil {
 		return nil, bindingErr
+	}
+	if missingColErr != nil {
+		return nil, missingColErr
 	}
 	return nil, errors.NewNoStackError("full text search can only be used with a matching current TiFlash full-text index path")
 }
@@ -1355,7 +1377,7 @@ func (bindings ftsIndexBindings) bindFTSMatchWord(
 	}
 	for _, column := range info.Columns {
 		if !ftsIndexContainsColumn(table, index, column.ID) {
-			return nil, errors.Errorf("full-text search index %s does not cover column %s", index.Name, column.OrigName)
+			return nil, ftsMissingColumnError{err: errors.Errorf("full-text search index %s does not cover column %s", index.Name, column.OrigName)}
 		}
 	}
 	clause, err := resolveFTSQueryClause(index, info)
