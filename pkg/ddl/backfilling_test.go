@@ -543,10 +543,13 @@ func TestReorgExprContext(t *testing.T) {
 func TestReorgTableMutateContext(t *testing.T) {
 	originalRowFmt := vardef.GetDDLReorgRowFormat()
 	defer vardef.SetDDLReorgRowFormat(originalRowFmt)
+	originalChecksum := vardef.EnableRowLevelChecksum.Load()
+	defer vardef.EnableRowLevelChecksum.Store(originalChecksum)
 
 	exprCtx := exprstatic.NewExprContext()
 
-	assertTblCtxMatchSessionCtx := func(ctx table.MutateContext, sctx sessionctx.Context) {
+	assertTblCtxMatchSessionCtx := func(t *testing.T, ctx table.MutateContext, sctx sessionctx.Context) {
+		t.Helper()
 		sctxTblCtx := sctx.GetTableCtx()
 		require.Equal(t, uint64(0), ctx.ConnectionID())
 		require.Equal(t, sctxTblCtx.ConnectionID(), ctx.ConnectionID())
@@ -557,7 +560,6 @@ func TestReorgTableMutateContext(t *testing.T) {
 		require.Equal(t, variable.AssertionLevelOff, ctx.TxnAssertionLevel())
 		require.Equal(t, sctxTblCtx.TxnAssertionLevel(), ctx.TxnAssertionLevel())
 
-		require.Equal(t, vardef.GetDDLReorgRowFormat() != vardef.DefTiDBRowFormatV1, ctx.GetRowEncodingConfig().IsRowLevelChecksumEnabled)
 		require.Equal(t, vardef.GetDDLReorgRowFormat() != vardef.DefTiDBRowFormatV1, ctx.GetRowEncodingConfig().RowEncoder.Enable)
 		require.Equal(t, sctxTblCtx.GetRowEncodingConfig(), ctx.GetRowEncodingConfig())
 
@@ -590,13 +592,27 @@ func TestReorgTableMutateContext(t *testing.T) {
 		require.Nil(t, dml)
 	}
 
-	// test when the row format is v1
-	vardef.SetDDLReorgRowFormat(vardef.DefTiDBRowFormatV1)
-	sctx := newMockReorgSessCtx(&mockStorage{client: &mock.Client{}})
-	require.NoError(t, initSessCtx(sctx, &model.DDLReorgMeta{}))
-	ctx := newReorgTableMutateContext(exprCtx)
-	require.Same(t, exprCtx, ctx.GetExprCtx())
-	assertTblCtxMatchSessionCtx(ctx, sctx)
+	for _, tc := range []struct {
+		rowFormat      int64
+		enableChecksum bool
+		expectChecksum bool
+	}{
+		{rowFormat: vardef.DefTiDBRowFormatV1, enableChecksum: false, expectChecksum: false},
+		{rowFormat: vardef.DefTiDBRowFormatV1, enableChecksum: true, expectChecksum: false},
+		{rowFormat: vardef.DefTiDBRowFormatV2, enableChecksum: false, expectChecksum: false},
+		{rowFormat: vardef.DefTiDBRowFormatV2, enableChecksum: true, expectChecksum: true},
+	} {
+		t.Run(fmt.Sprintf("row format v%d, checksum %v", tc.rowFormat, tc.enableChecksum), func(t *testing.T) {
+			vardef.SetDDLReorgRowFormat(tc.rowFormat)
+			vardef.EnableRowLevelChecksum.Store(tc.enableChecksum)
+			sctx := newMockReorgSessCtx(&mockStorage{client: &mock.Client{}})
+			require.NoError(t, initSessCtx(sctx, &model.DDLReorgMeta{}))
+			ctx := newReorgTableMutateContext(exprCtx)
+			require.Same(t, exprCtx, ctx.GetExprCtx())
+			require.Equal(t, tc.expectChecksum, ctx.GetRowEncodingConfig().IsRowLevelChecksumEnabled)
+			assertTblCtxMatchSessionCtx(t, ctx, sctx)
+		})
+	}
 }
 
 type mockStorage struct {

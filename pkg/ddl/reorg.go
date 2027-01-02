@@ -257,7 +257,7 @@ func newReorgTableMutateContext(exprCtx exprctx.ExprContext) table.MutateContext
 	}
 
 	encodingConfig := tblctx.RowEncodingConfig{
-		IsRowLevelChecksumEnabled: rowEncoder.Enable,
+		IsRowLevelChecksumEnabled: rowEncoder.Enable && vardef.EnableRowLevelChecksum.Load(),
 		RowEncoder:                rowEncoder,
 	}
 
