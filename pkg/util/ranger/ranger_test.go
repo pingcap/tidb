@@ -1660,6 +1660,31 @@ func TestTableShardIndex(t *testing.T) {
 			accessConds: "[eq(tidb_shard(test.test5.a), 8) eq(test.test5.a, 100) eq(test.test5.b, 100)]",
 			tableName:   "test5",
 		},
+		{
+			exprStr: "a in (1, 2) and b = 6",
+			accessConds: "[or(and(eq(tidb_shard(test.test5.a), 214), eq(test.test5.a, 1)), " +
+				"and(eq(tidb_shard(test.test5.a), 143), eq(test.test5.a, 2))) eq(test.test5.b, 6)]",
+			tableName: "test5",
+		},
+		{
+			exprStr: "a in (1, 2) and b in (5, 6)",
+			accessConds: "[or(and(eq(tidb_shard(test.test5.a), 214), eq(test.test5.a, 1)), " +
+				"and(eq(tidb_shard(test.test5.a), 143), eq(test.test5.a, 2))) in(test.test5.b, 5, 6)]",
+			tableName: "test5",
+		},
+		{
+			exprStr: "a in (1, 2) and b is null",
+			accessConds: "[or(and(eq(tidb_shard(test.test5.a), 214), eq(test.test5.a, 1)), " +
+				"and(eq(tidb_shard(test.test5.a), 143), eq(test.test5.a, 2))) isnull(test.test5.b)]",
+			tableName: "test5",
+		},
+		{
+			exprStr: "(a in (1, 2) and b = 6) or (a = 3 and b = 7)",
+			accessConds: "[or(and(or(and(eq(tidb_shard(test.test5.a), 214), eq(test.test5.a, 1)), " +
+				"and(eq(tidb_shard(test.test5.a), 143), eq(test.test5.a, 2))), eq(test.test5.b, 6)), " +
+				"and(eq(tidb_shard(test.test5.a), 156), and(eq(test.test5.a, 3), eq(test.test5.b, 7))))]",
+			tableName: "test5",
+		},
 		// don't add prefix
 		{
 			exprStr:     "a=100",
@@ -1767,6 +1792,46 @@ func TestTableShardIndex(t *testing.T) {
 		proj := del.SelectPlan.(*physicalop.PhysicalProjection)
 		//nolint: printexpression
 		require.Equal(t, "[test.test6.id test.test6.a tidb_shard(test.test6.a)]", fmt.Sprintf("%v", proj.Exprs))
+	})
+
+	// Regression test for issue #76188: composite TIDB_SHARD unique index must preserve
+	// predicates on trailing index columns when the sharded column uses an IN predicate.
+	t.Run("issue 76188", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("drop table if exists t_shard_in, t_shard_in_3col, t_shard_in_2idx")
+		tk.MustExec("create table t_shard_in(a int, b int, unique key k((tidb_shard(a)), a, b))")
+		tk.MustExec("insert into t_shard_in values (1, 5), (2, 6), (3, null)")
+
+		tk.MustQuery("select a, b from t_shard_in where a in (1, 2) and b = 6").Check(testkit.Rows("2 6"))
+		tk.MustQuery("select a, b from t_shard_in where a in (1, 2) and b = 99").Check(testkit.Rows())
+		tk.MustQuery("select a, b from t_shard_in where a in (1, 2) and b <=> 6").Check(testkit.Rows("2 6"))
+		tk.MustQuery("select a, b from t_shard_in where a in (1, 2) and b <=> 99").Check(testkit.Rows())
+		tk.MustQuery("select a, b from t_shard_in where a in (1, 2) and b in (6, 7)").Check(testkit.Rows("2 6"))
+		tk.MustQuery("select a, b from t_shard_in where a in (1, 3) and b is null").Check(testkit.Rows("3 <nil>"))
+		tk.MustQuery("select a, b from t_shard_in where a in (1, 2) and (b = 6 or b = 7)").Check(testkit.Rows("2 6"))
+		tk.MustQuery("select a, b from t_shard_in where (a in (1, 2) and b = 6) or (a = 3 and b = 7)").Check(testkit.Rows("2 6"))
+		tk.MustHavePlan("select a, b from t_shard_in where a in (1, 2) and b = 6", "Batch_Point_Get")
+
+		// UPDATE and DELETE must not modify or remove non-matching rows.
+		tk.MustExec("update t_shard_in set b = 99 where a in (1, 2) and b = 7")
+		tk.MustQuery("select a, b from t_shard_in order by a, b").Check(testkit.Rows("1 5", "2 6", "3 <nil>"))
+		tk.MustExec("delete from t_shard_in where a in (1, 2) and b = 7")
+		tk.MustQuery("select a, b from t_shard_in order by a, b").Check(testkit.Rows("1 5", "2 6", "3 <nil>"))
+
+		// Composite index with multiple trailing columns, a gap, and a non-index predicate.
+		tk.MustExec("create table t_shard_in_3col(a int, b int, c int, d int, unique key k((tidb_shard(a)), a, b, c))")
+		tk.MustExec("insert into t_shard_in_3col values (1, 10, 5, 100), (2, 20, 6, 100), (2, 20, 7, 200)")
+		tk.MustQuery("select a, b, c from t_shard_in_3col where a in (1, 2) and c = 6").Check(testkit.Rows("2 20 6"))
+		tk.MustQuery("select a, b, c from t_shard_in_3col where a in (1, 2) and c = 99").Check(testkit.Rows())
+		tk.MustQuery("select a, b, c, d from t_shard_in_3col where a in (1, 2) and b = 20 and c = 6 and d = 100").Check(testkit.Rows("2 20 6 100"))
+		tk.MustQuery("select a, b, c, d from t_shard_in_3col where a in (1, 2) and b = 20 and c = 6 and d = 999").Check(testkit.Rows())
+
+		// Two composite shard indexes on the same table.
+		tk.MustExec("create table t_shard_in_2idx(a int, b int, unique key ka((tidb_shard(a)), a, b), unique key kb((tidb_shard(b)), b, a))")
+		tk.MustExec("insert into t_shard_in_2idx values (1, 5), (2, 6)")
+		tk.MustQuery("select a, b from t_shard_in_2idx where a in (1, 2) and b in (6, 7)").Check(testkit.Rows("2 6"))
+		tk.MustQuery("select a, b from t_shard_in_2idx where a in (1, 2) and b = 99").Check(testkit.Rows())
 	})
 }
 
@@ -1897,6 +1962,42 @@ func TestShardIndexFuncSuites(t *testing.T) {
 		newConds, _ := ranger.AddExpr4EqAndInCondition(sctx.GetRangerCtx(), tt.inputConds, shardIndexCols)
 		require.Equal(t, expression.StringifyExpressionsWithCtx(ectx, newConds), tt.outputConds)
 	}
+
+	// Composite shard index: [tidb_shard(col0), col0, col1, col4]
+	compositeShardIndexCols := []*expression.Column{col2, col0, col1, col4}
+	exprEqCol1 := expression.NewFunctionInternal(sctx.GetExprCtx(), ast.EQ, col1.RetType, col1, con1)
+	exprEqCol4 := expression.NewFunctionInternal(sctx.GetExprCtx(), ast.EQ, col4.RetType, col4, con5)
+	compositeTests := []struct {
+		inputConds  []expression.Expression
+		outputConds string
+	}{
+		{
+			inputConds: []expression.Expression{exprIn, exprEqCol1},
+			outputConds: "[or(and(eq(Column#2, 214), eq(Column#0, 1)), " +
+				"and(eq(Column#2, 122), eq(Column#0, 5))) eq(Column#1, 1)]",
+		},
+		{
+			// Gap on col1: accesses[2] is nil, accesses[3] is eq(col4, 5).
+			inputConds: []expression.Expression{exprIn, exprEqCol4},
+			outputConds: "[or(and(eq(Column#2, 214), eq(Column#0, 1)), " +
+				"and(eq(Column#2, 122), eq(Column#0, 5))) eq(Column#4, 5)]",
+		},
+		{
+			inputConds: []expression.Expression{exprIn, exprIn2},
+			outputConds: "[or(and(eq(Column#2, 214), eq(Column#0, 1)), " +
+				"and(eq(Column#2, 122), eq(Column#0, 5))) in(Column#1, 1, 5)]",
+		},
+	}
+	for _, tt := range compositeTests {
+		newConds, err := ranger.AddExpr4EqAndInCondition(sctx.GetRangerCtx(), tt.inputConds, compositeShardIndexCols)
+		require.NoError(t, err)
+		require.Equal(t, tt.outputConds, expression.StringifyExpressionsWithCtx(ectx, newConds))
+	}
+
+	// Direct guard check on exported AddGcColumn4InCond with insufficient columns/conditions.
+	shortConds, err := ranger.AddGcColumn4InCond(sctx.GetRangerCtx(), nil, nil)
+	require.NoError(t, err)
+	require.Nil(t, shortConds)
 }
 
 func getSelectionFromQuery(t *testing.T, sctx sessionctx.Context, sql string) *logicalop.LogicalSelection {
