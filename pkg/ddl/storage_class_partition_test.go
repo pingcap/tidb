@@ -392,4 +392,45 @@ partition p0 values less than (100), partition p1 values less than (200))`)
 		&model.StorageClassDef{Tier: std, NamesIn: []string{"part1", "part2", "part3"}}, &model.StorageClassDef{Tier: ia, LessThan: &interval}))
 	require.ErrorContains(t, BuildStorageClassForPartitions(rangeTable.Partition.Definitions, rangeTable,
 		&model.StorageClassSettings{Defs: []*model.StorageClassDef{{Tier: ia, LessThan: &interval}}}), "interval only supports")
+
+	// A RANGE COLUMNS 'less_than' value that merely starts and ends with a
+	// quote is a raw string boundary, not a SQL expression: it must be escaped
+	// before comparison instead of being parsed (issue #76212). As a literal,
+	// "'a' < 'b'" starts with a quote, which sorts before '0', so no partition
+	// matches; evaluated as SQL it would be 1 and would match p0.
+	for value, expected := range map[string]string{
+		"2":            "'2'",
+		"'2'":          "'2'",
+		"''":           "''",
+		"'o''reilly'":  "'o''reilly'",
+		`'a\'b'`:       `'a\'b'`,
+		"'a' < 'b'":    "'''a'' < ''b'''",
+		"'o'reilly'":   "'''o''reilly'''",
+		"'a' OR 'b'":   "'''a'' OR ''b'''",
+		"'":            "''''",
+		`'a\'`:         `'''a\\'''`,
+		"MAXVALUE":     "'MAXVALUE'",
+		"'MAXVALUE'":   "'MAXVALUE'",
+		"2026-05-01":   "'2026-05-01'",
+		"'2026-05-01'": "'2026-05-01'",
+	} {
+		require.Equal(t, expected, quoteStorageClassLessThanValue(value), value)
+	}
+	numericStringTable := buildStorageClassTableInfo(t, ctx, `create table t (c varchar(64)) partition by range columns (c) (
+partition p0 values less than ('0'), partition p1 values less than ('2'))`)
+	for _, lessThan := range []string{"'a' < 'b'", "'o'reilly'", "'a' OR c OR 'b'"} {
+		value := lessThan
+		require.Equal(t, map[string]string{"p0": std, "p1": std},
+			tiers(numericStringTable, &model.StorageClassDef{Tier: ia, LessThan: &value}), lessThan)
+		require.NoError(t, checkStorageClassLessThanValue(numericStringTable, lessThan), lessThan)
+	}
+	// Unquoted and already-quoted boundaries keep their existing meaning.
+	for _, lessThan := range []string{"2", "'2'"} {
+		value := lessThan
+		require.Equal(t, map[string]string{"p0": ia, "p1": ia},
+			tiers(numericStringTable, &model.StorageClassDef{Tier: ia, LessThan: &value}), lessThan)
+	}
+	escapedQuote := "'B''x'"
+	require.Equal(t, map[string]string{"p0": ia, "p1": std},
+		tiers(stringTable, &model.StorageClassDef{Tier: ia, LessThan: &escapedQuote}))
 }

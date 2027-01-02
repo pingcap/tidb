@@ -565,8 +565,8 @@ func checkStorageClassLessThanValue(tbInfo *model.TableInfo, lessThan string) er
 	left := "0"
 	if len(tbInfo.Partition.Columns) > 0 {
 		left = lessThan
-		if !isSingleQuotedPartitionValue(left) && !strings.EqualFold(left, partitionMaxValue) {
-			left = driver.WrapInSingleQuotes(left)
+		if !strings.EqualFold(left, partitionMaxValue) {
+			left = quoteStorageClassLessThanValue(left)
 		}
 	}
 	_, err := compareRangePartitionValues(tbInfo, left, lessThan)
@@ -646,9 +646,10 @@ func compareRangeColumnsPartitionValues(tbInfo *model.TableInfo, left, right str
 		return 0, dbterror.ErrStorageClassInvalidSpec.GenWithStackByArgs("'less_than' can not find RANGE COLUMNS partition column")
 	}
 	ctx := exprstatic.NewExprContext()
-	if !isSingleQuotedPartitionValue(right) {
-		right = driver.WrapInSingleQuotes(right)
-	}
+	// The partition bound in left is stored by DDL in normalized literal form,
+	// but right comes from the user-supplied storage_class rule, so it must
+	// never be spliced into the expression unquoted.
+	right = quoteStorageClassLessThanValue(right)
 	cmp, err := parseAndEvalBoolExpr(ctx, left, right, colInfo, tbInfo)
 	if err != nil {
 		msg := fmt.Sprintf("invalid 'less_than' value: %s", right)
@@ -701,8 +702,45 @@ func compareInt64(left, right int64) int {
 	}
 }
 
+// quoteStorageClassLessThanValue returns value as a single-quoted SQL string
+// literal. A value that already is a well-formed single-quoted literal, such
+// as '2' or 'o”reilly', is kept as is, preserving the meaning of rules that
+// quote their boundary. Any other value is a raw boundary and is escaped,
+// including one that merely starts and ends with a quote, such as
+// 'a' < 'b' or 'o'reilly': splicing those into an expression verbatim would
+// parse them as SQL instead of comparing them as strings.
+func quoteStorageClassLessThanValue(value string) string {
+	if isSingleQuotedPartitionValue(value) {
+		return value
+	}
+	return driver.WrapInSingleQuotes(value)
+}
+
+// isSingleQuotedPartitionValue reports whether value is one well-formed
+// single-quoted SQL string literal: it starts and ends with a quote and every
+// quote or backslash inside is escaped, so the literal cannot end early and
+// leak the rest of the value into the surrounding expression.
 func isSingleQuotedPartitionValue(value string) bool {
-	return len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\''
+	if len(value) < 2 || value[0] != '\'' || value[len(value)-1] != '\'' {
+		return false
+	}
+	inner := value[1 : len(value)-1]
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\\':
+			// A trailing backslash would escape the closing quote.
+			if i == len(inner)-1 {
+				return false
+			}
+			i++
+		case '\'':
+			if i == len(inner)-1 || inner[i+1] != '\'' {
+				return false
+			}
+			i++
+		}
+	}
+	return true
 }
 
 func partitionValueLessThanOrEqual(tbInfo *model.TableInfo, left, right string) (bool, error) {
