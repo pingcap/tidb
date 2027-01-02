@@ -225,18 +225,44 @@ func (c *Constant) Clone() Expression {
 	return &con
 }
 
+// isExprUnsigned reports whether e's runtime type carries mysql.UnsignedFlag without allocating a FieldType.
+func isExprUnsigned(ctx EvalContext, e Expression) bool {
+	if c, ok := e.(*Constant); ok && c.ParamMarker != nil {
+		dt, err := c.ParamMarker.GetUserVar(ctx)
+		intest.AssertNoError(err, "fail to get param")
+		if err != nil {
+			logutil.BgLogger().Warn("fail to get param", zap.Error(err))
+			return false
+		}
+		switch dt.Kind() {
+		case types.KindUint64, types.KindBinaryLiteral, types.KindMysqlBit:
+			return true
+		case types.KindNull, types.KindInt64, types.KindFloat32, types.KindFloat64,
+			types.KindString, types.KindBytes, types.KindMysqlDecimal,
+			types.KindMysqlTime, types.KindMysqlDuration, types.KindMysqlJSON,
+			types.KindMysqlEnum, types.KindMysqlSet:
+			return false
+		default:
+			var tp types.FieldType
+			types.InferParamTypeFromDatum(&dt, &tp)
+			return mysql.HasUnsignedFlag(tp.GetFlag())
+		}
+	}
+	return mysql.HasUnsignedFlag(e.GetType(ctx).GetFlag())
+}
+
 // GetType implements Expression interface.
 func (c *Constant) GetType(ctx EvalContext) *types.FieldType {
 	if c.ParamMarker != nil {
 		// GetType() may be called in multi-threaded context, e.g, in building inner executors of IndexJoin,
 		// so it should avoid data race. We achieve this by returning different FieldType pointer for each call.
-		tp := types.NewFieldType(mysql.TypeUnspecified)
 		dt, err := c.ParamMarker.GetUserVar(ctx)
 		intest.AssertNoError(err, "fail to get param")
 		if err != nil {
 			logutil.BgLogger().Warn("fail to get param", zap.Error(err))
 			return nil
 		}
+		tp := types.NewFieldType(mysql.TypeUnspecified)
 		types.InferParamTypeFromDatum(&dt, tp)
 		return tp
 	}
@@ -363,6 +389,26 @@ func (c *Constant) EvalInt(ctx EvalContext, row chunk.Row) (int64, bool, error) 
 	if !lazy {
 		dt = c.Value
 	}
+	if c.ParamMarker != nil {
+		if dt.IsNull() {
+			return 0, true, nil
+		}
+		switch dt.Kind() {
+		case types.KindInt64, types.KindUint64:
+			return dt.GetInt64(), false, nil
+		case types.KindBinaryLiteral:
+			val, err := dt.GetBinaryLiteral().ToInt(typeCtx(ctx))
+			return int64(val), err != nil, err
+		case types.KindString, types.KindMysqlEnum, types.KindMysqlSet:
+			res, err := dt.ToInt64(typeCtx(ctx))
+			return res, false, err
+		case types.KindMysqlBit:
+			uintVal, err := dt.GetBinaryLiteral().ToInt(typeCtx(ctx))
+			return int64(uintVal), false, err
+		default:
+			return dt.GetInt64(), false, nil
+		}
+	}
 	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
 		return 0, true, nil
 	} else if dt.Kind() == types.KindBinaryLiteral {
@@ -387,6 +433,20 @@ func (c *Constant) EvalReal(ctx EvalContext, row chunk.Row) (float64, bool, erro
 	if !lazy {
 		dt = c.Value
 	}
+	if c.ParamMarker != nil {
+		if dt.IsNull() {
+			return 0, true, nil
+		}
+		switch dt.Kind() {
+		case types.KindFloat64:
+			return dt.GetFloat64(), false, nil
+		case types.KindBinaryLiteral, types.KindString, types.KindMysqlEnum, types.KindMysqlSet:
+			res, err := dt.ToFloat64(typeCtx(ctx))
+			return res, false, err
+		default:
+			return dt.GetFloat64(), false, nil
+		}
+	}
 	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
 		return 0, true, nil
 	}
@@ -406,7 +466,7 @@ func (c *Constant) EvalString(ctx EvalContext, row chunk.Row) (string, bool, err
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if dt.IsNull() || (c.ParamMarker == nil && c.GetType(ctx).GetType() == mysql.TypeNull) {
 		return "", true, nil
 	}
 	res, err := dt.ToString()
@@ -422,7 +482,7 @@ func (c *Constant) EvalDecimal(ctx EvalContext, row chunk.Row) (*types.MyDecimal
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if dt.IsNull() || (c.ParamMarker == nil && c.GetType(ctx).GetType() == mysql.TypeNull) {
 		return nil, true, nil
 	}
 	res, err := dt.ToDecimal(typeCtx(ctx))
@@ -438,8 +498,20 @@ func (c *Constant) EvalDecimal(ctx EvalContext, row chunk.Row) (*types.MyDecimal
 func (c *Constant) adjustDecimal(ctx EvalContext, d *types.MyDecimal) error {
 	// Decimal Value's precision and frac may be modified during plan building.
 	_, frac := d.PrecisionAndFrac()
-	if frac < c.GetType(ctx).GetDecimal() {
-		return d.Round(d, c.GetType(ctx).GetDecimal(), types.ModeHalfUp)
+	var targetDec int
+	if c.ParamMarker != nil {
+		dt, err := c.ParamMarker.GetUserVar(ctx)
+		if err != nil {
+			return err
+		}
+		var tp types.FieldType
+		types.InferParamTypeFromDatum(&dt, &tp)
+		targetDec = tp.GetDecimal()
+	} else {
+		targetDec = c.GetType(ctx).GetDecimal()
+	}
+	if frac < targetDec {
+		return d.Round(d, targetDec, types.ModeHalfUp)
 	}
 	return nil
 }
@@ -453,7 +525,7 @@ func (c *Constant) EvalTime(ctx EvalContext, row chunk.Row) (val types.Time, isN
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if dt.IsNull() || (c.ParamMarker == nil && c.GetType(ctx).GetType() == mysql.TypeNull) {
 		return types.ZeroTime, true, nil
 	}
 	return dt.GetMysqlTime(), false, nil
@@ -468,7 +540,7 @@ func (c *Constant) EvalDuration(ctx EvalContext, row chunk.Row) (val types.Durat
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if dt.IsNull() || (c.ParamMarker == nil && c.GetType(ctx).GetType() == mysql.TypeNull) {
 		return types.Duration{}, true, nil
 	}
 	return dt.GetMysqlDuration(), false, nil
@@ -483,7 +555,7 @@ func (c *Constant) EvalJSON(ctx EvalContext, row chunk.Row) (types.BinaryJSON, b
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if dt.IsNull() || (c.ParamMarker == nil && c.GetType(ctx).GetType() == mysql.TypeNull) {
 		return types.BinaryJSON{}, true, nil
 	}
 	return dt.GetMysqlJSON(), false, nil
@@ -498,7 +570,7 @@ func (c *Constant) EvalVectorFloat32(ctx EvalContext, row chunk.Row) (types.Vect
 	if !lazy {
 		dt = c.Value
 	}
-	if c.GetType(ctx).GetType() == mysql.TypeNull || dt.IsNull() {
+	if dt.IsNull() || (c.ParamMarker == nil && c.GetType(ctx).GetType() == mysql.TypeNull) {
 		return types.ZeroVectorFloat32, true, nil
 	}
 	return dt.GetVectorFloat32(), false, nil

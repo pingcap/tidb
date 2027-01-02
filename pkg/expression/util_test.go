@@ -16,10 +16,14 @@ package expression
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"math"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/pingcap/tidb/pkg/param"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/cascades/base"
@@ -27,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -1111,4 +1116,133 @@ func TestLockFunctionsKeepEveryEvaluation(t *testing.T) {
 	}
 	plus := func() Expression { return build(ast.Plus, NewOne(), &Column{UniqueID: 1, RetType: tp}) }
 	require.Len(t, RemoveDupExprs([]Expression{plus(), plus()}), 1)
+}
+
+func TestExecBinaryParamWithCache(t *testing.T) {
+	ctx := mock.NewContext()
+	defer ctx.Close()
+	sessVars := ctx.GetSessionVars()
+
+	var u16 [2]byte
+	binary.LittleEndian.PutUint16(u16[:], 1234)
+	var u32 [4]byte
+	binary.LittleEndian.PutUint32(u32[:], 0x12345678)
+	var f32 [4]byte
+	binary.LittleEndian.PutUint32(f32[:], math.Float32bits(1.25))
+	var f64 [8]byte
+	binary.LittleEndian.PutUint64(f64[:], math.Float64bits(2.75))
+	var i64 [8]byte
+	binary.LittleEndian.PutUint64(i64[:], uint64(^uint64(41)))
+	var u64 [8]byte
+	binary.LittleEndian.PutUint64(u64[:], ^uint64(5))
+	var dt4 [4]byte
+	binary.LittleEndian.PutUint16(dt4[:2], 2026)
+	dt4[2] = 12
+	dt4[3] = 15
+	var dur8 [8]byte
+	binary.LittleEndian.PutUint32(dur8[1:5], 2)
+	dur8[5] = 3
+	dur8[6] = 4
+	dur8[7] = 5
+
+	assertParity := func(bp []param.BinaryParam) {
+		want, wantErr := ExecBinaryParam(sessVars.StmtCtx.TypeCtx(), bp)
+		require.NoError(t, wantErr)
+		got, usedCache, gotErr := ExecBinaryParamWithCache(sessVars, bp)
+		require.NoError(t, gotErr)
+		require.True(t, usedCache)
+		require.Len(t, got, len(want))
+		for i := range want {
+			gc := got[i].(*Constant)
+			wc := want[i].(*Constant)
+			require.Equal(t, wc.RetType, gc.RetType)
+			require.Equal(t, wc.Value.Kind(), gc.Value.Kind())
+			cmp, err := gc.Value.Compare(sessVars.StmtCtx.TypeCtx(), &wc.Value, collate.GetBinaryCollator())
+			require.NoError(t, err)
+			require.Zero(t, cmp)
+		}
+		ResetBinaryParamCache(sessVars, len(got))
+	}
+
+	// Pass 1: unsigned scalars, decimals, date/duration, blob, varchar.
+	pass1 := []param.BinaryParam{
+		{Tp: mysql.TypeLonglong, IsUnsigned: true, Val: u64[:]},
+		{Tp: mysql.TypeDouble, Val: f64[:]},
+		{Tp: mysql.TypeVarchar, Val: []byte("tpcc-customer")},
+		{Tp: mysql.TypeNewDecimal, Val: []byte("98.76")},
+		{Tp: mysql.TypeDate, Val: dt4[:]},
+		{Tp: mysql.TypeDuration, Val: dur8[:]},
+		{Tp: mysql.TypeBlob, Val: []byte{0xde, 0xad, 0xbe, 0xef}},
+		{Tp: mysql.TypeFloat, Val: f32[:]},
+	}
+	assertParity(pass1)
+
+	// Pass 2: signed / null / zero-length reuses the same cached slots to ensure no stale FieldType flags or collations leak.
+	pass2 := []param.BinaryParam{
+		{Tp: mysql.TypeLonglong, IsUnsigned: false, Val: i64[:]},
+		{Tp: mysql.TypeNull, IsNull: true},
+		{Tp: mysql.TypeTiny, IsUnsigned: false, Val: []byte{0xfe}},
+		{Tp: mysql.TypeShort, IsUnsigned: true, Val: u16[:]},
+		{Tp: mysql.TypeLong, IsUnsigned: false, Val: u32[:]},
+		{Tp: mysql.TypeNewDecimal, Val: []byte("0.00")},
+		{Tp: mysql.TypeVarchar, IsNull: true},
+		{Tp: mysql.TypeBlob, IsNull: true},
+	}
+	assertParity(pass2)
+
+	// Verify ResetBinaryParamCache cleared all slot references.
+	buf := sessVars.BinaryParamCache.(*binaryParamBuf)
+	for i := range buf.params {
+		require.Nil(t, buf.params[i])
+		require.True(t, buf.consts[i].Value.IsNull())
+		require.Nil(t, buf.consts[i].RetType)
+		require.Equal(t, byte(0), buf.fts[i].GetType())
+	}
+	require.Equal(t, 0, buf.dirtyLen)
+
+	// Verify fallback above MaxCachedBinaryParams does not use or bloat session cache.
+	capBefore := cap(buf.consts)
+	oversize := make([]param.BinaryParam, MaxCachedBinaryParams+5)
+	for i := range oversize {
+		oversize[i] = param.BinaryParam{Tp: mysql.TypeLong, Val: u32[:]}
+	}
+	gotOver, usedOver, err := ExecBinaryParamWithCache(sessVars, oversize)
+	require.NoError(t, err)
+	require.False(t, usedOver)
+	require.Len(t, gotOver, MaxCachedBinaryParams+5)
+	require.Equal(t, capBefore, cap(buf.consts))
+
+	// Zero-allocation verification for both n <= 8 (4) and n > 8 (20).
+	smallParams := []param.BinaryParam{
+		{Tp: mysql.TypeLonglong, Val: i64[:]},
+		{Tp: mysql.TypeLonglong, IsUnsigned: true, Val: u64[:]},
+		{Tp: mysql.TypeDouble, Val: f64[:]},
+		{Tp: mysql.TypeNull, IsNull: true},
+	}
+	mediumParams := make([]param.BinaryParam, 20)
+	for i := range mediumParams {
+		mediumParams[i] = smallParams[i%len(smallParams)]
+	}
+	// Warm buffer capacity to 20 outside AllocsPerRun.
+	warmArgs, used, err := ExecBinaryParamWithCache(sessVars, mediumParams)
+	require.NoError(t, err)
+	require.True(t, used)
+	ResetBinaryParamCache(sessVars, len(warmArgs))
+
+	for _, batch := range [][]param.BinaryParam{smallParams, mediumParams} {
+		require.Equal(t, float64(0), testing.AllocsPerRun(50, func() {
+			args, ok, err := ExecBinaryParamWithCache(sessVars, batch)
+			if err != nil || !ok || len(args) != len(batch) {
+				t.Fatal("unexpected ExecBinaryParamWithCache failure")
+			}
+			ResetBinaryParamCache(sessVars, len(args))
+		}))
+	}
+
+	exprSize := unsafe.Sizeof(Expression(nil))
+	constSize := unsafe.Sizeof(Constant{})
+	ftSize := unsafe.Sizeof(types.FieldType{})
+	slotSize := exprSize + constSize + ftSize
+	t.Logf("BinaryParamCache sizes: Expression=%dB Constant=%dB FieldType=%dB slot=%dB maxWorstCase(%d)=%dB",
+		exprSize, constSize, ftSize, slotSize, MaxCachedBinaryParams, int(slotSize)*MaxCachedBinaryParams)
 }

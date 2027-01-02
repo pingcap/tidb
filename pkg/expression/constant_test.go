@@ -16,6 +16,7 @@ package expression
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"testing"
@@ -609,4 +610,187 @@ func TestConstantHashEquals(t *testing.T) {
 	cst2.Hash64(hasher2)
 	require.NotEqual(t, hasher1.Sum64(), hasher2.Sum64())
 	require.False(t, cst1.Equals(cst2))
+}
+
+func TestParamMarkerEvalAndUnsignedZeroAlloc(t *testing.T) {
+	ctx := mock.NewContext()
+	defer ctx.Close()
+
+	bitVal, err := types.ParseBitStr("b'101'")
+	require.NoError(t, err)
+	enumVal, err := types.ParseEnum([]string{"a", "b"}, "b", "")
+	require.NoError(t, err)
+	setVal, err := types.ParseSet([]string{"x", "y"}, "x,y", "")
+	require.NoError(t, err)
+	decVal := types.NewDecFromStringForTest("12.34")
+
+	cases := []struct {
+		name      string
+		dt        types.Datum
+		checkDec  bool
+		checkReal bool
+	}{
+		{name: "null", dt: types.NewDatum(nil), checkDec: true, checkReal: true},
+		{name: "int64", dt: types.NewIntDatum(-42), checkDec: true, checkReal: true},
+		{name: "uint64", dt: types.NewUintDatum(^uint64(0) - 5), checkDec: true, checkReal: true},
+		{name: "float64", dt: types.NewFloat64Datum(3.5), checkDec: true, checkReal: true},
+		{name: "string", dt: types.NewStringDatum("123"), checkDec: true, checkReal: true},
+		{name: "bytes", dt: types.NewBytesDatum([]byte("456"))},
+		{name: "binary_literal", dt: types.NewBinaryLiteralDatum(types.BinaryLiteral{0x01, 0x02}), checkReal: true},
+		{name: "mysql_bit", dt: types.NewMysqlBitDatum(bitVal), checkReal: true},
+		{name: "mysql_enum", dt: types.NewMysqlEnumDatum(enumVal), checkReal: true},
+		{name: "mysql_set", dt: types.NewMysqlSetDatum(setVal, ""), checkReal: true},
+		{name: "decimal", dt: types.NewDecimalDatum(decVal), checkDec: true, checkReal: true},
+	}
+
+	conParam := &Constant{ParamMarker: &ParamMarker{order: 0}, RetType: types.NewFieldType(mysql.TypeUnspecified)}
+	conNeg := &Constant{Value: types.NewIntDatum(-1), RetType: newIntFieldType()}
+	conZero := &Constant{Value: types.NewIntDatum(0), RetType: newIntFieldType()}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx.GetSessionVars().PlanCacheParams.Reset()
+			ctx.GetSessionVars().PlanCacheParams.Append(tc.dt)
+
+			litFT := types.NewFieldType(mysql.TypeUnspecified)
+			types.InferParamTypeFromDatum(&tc.dt, litFT)
+			conLit := &Constant{Value: tc.dt, RetType: litFT}
+
+			require.Equal(t, mysql.HasUnsignedFlag(conParam.GetType(ctx).GetFlag()), isExprUnsigned(ctx, conParam))
+			require.Equal(t, mysql.HasUnsignedFlag(litFT.GetFlag()), isExprUnsigned(ctx, conParam))
+
+			viP, nullP, errP := conParam.EvalInt(ctx, chunk.Row{})
+			viL, nullL, errL := conLit.EvalInt(ctx, chunk.Row{})
+			require.Equal(t, errL == nil, errP == nil)
+			require.Equal(t, nullL, nullP)
+			if errL == nil {
+				require.Equal(t, viL, viP)
+			}
+
+			vsP, nullSP, errSP := conParam.EvalString(ctx, chunk.Row{})
+			vsL, nullSL, errSL := conLit.EvalString(ctx, chunk.Row{})
+			require.Equal(t, errSL == nil, errSP == nil)
+			require.Equal(t, nullSL, nullSP)
+			if errSL == nil {
+				require.Equal(t, vsL, vsP)
+			}
+
+			if tc.checkReal {
+				vrP, nullRP, errRP := conParam.EvalReal(ctx, chunk.Row{})
+				vrL, nullRL, errRL := conLit.EvalReal(ctx, chunk.Row{})
+				require.Equal(t, errRL == nil, errRP == nil)
+				require.Equal(t, nullRL, nullRP)
+				if errRL == nil {
+					if math.IsNaN(vrL) {
+						require.True(t, math.IsNaN(vrP))
+					} else {
+						require.Equal(t, vrL, vrP)
+					}
+				}
+			}
+
+			if tc.checkDec {
+				vdP, nullDP, errDP := conParam.EvalDecimal(ctx, chunk.Row{})
+				vdL, nullDL, errDL := conLit.EvalDecimal(ctx, chunk.Row{})
+				require.Equal(t, errDL == nil, errDP == nil)
+				require.Equal(t, nullDL, nullDP)
+				if errDL == nil && !nullDL {
+					require.Zero(t, vdL.Compare(vdP))
+				}
+			}
+
+			cmpP, cmpNullP, cmpErrP := CompareInt(ctx, conParam, conNeg, chunk.Row{}, chunk.Row{})
+			cmpL, cmpNullL, cmpErrL := CompareInt(ctx, conLit, conNeg, chunk.Row{}, chunk.Row{})
+			require.Equal(t, cmpErrL == nil, cmpErrP == nil)
+			require.Equal(t, cmpNullL, cmpNullP)
+			require.Equal(t, cmpL, cmpP)
+
+			// isConstantBinaryLiteral intentionally classifies literal binary constants as ETInt while ParamMarker is unresolved (ETReal).
+			if tc.name != "binary_literal" {
+				plusFnP, errPlusP := (&arithmeticPlusFunctionClass{baseFunctionClass: baseFunctionClass{ast.Plus, 2, 2}}).getFunction(ctx, []Expression{conParam, conZero})
+				plusFnL, errPlusL := (&arithmeticPlusFunctionClass{baseFunctionClass: baseFunctionClass{ast.Plus, 2, 2}}).getFunction(ctx, []Expression{conLit, conZero})
+				require.NoError(t, errPlusP)
+				require.NoError(t, errPlusL)
+				require.Equal(t, plusFnL.getRetTp().EvalType(), plusFnP.getRetTp().EvalType())
+				switch plusFnL.getRetTp().EvalType() {
+				case types.ETInt:
+					pvP, pNullP, pErrP := plusFnP.evalInt(ctx, chunk.Row{})
+					pvL, pNullL, pErrL := plusFnL.evalInt(ctx, chunk.Row{})
+					require.Equal(t, pErrL == nil, pErrP == nil)
+					require.Equal(t, pNullL, pNullP)
+					if pErrL == nil {
+						require.Equal(t, pvL, pvP)
+					}
+				case types.ETReal:
+					pvP, pNullP, pErrP := plusFnP.evalReal(ctx, chunk.Row{})
+					pvL, pNullL, pErrL := plusFnL.evalReal(ctx, chunk.Row{})
+					require.Equal(t, pErrL == nil, pErrP == nil)
+					require.Equal(t, pNullL, pNullP)
+					if pErrL == nil {
+						require.Equal(t, pvL, pvP)
+					}
+				case types.ETDecimal:
+					pvP, pNullP, pErrP := plusFnP.evalDecimal(ctx, chunk.Row{})
+					pvL, pNullL, pErrL := plusFnL.evalDecimal(ctx, chunk.Row{})
+					require.Equal(t, pErrL == nil, pErrP == nil)
+					require.Equal(t, pNullL, pNullP)
+					if pErrL == nil && !pNullL {
+						require.Zero(t, pvL.Compare(pvP))
+					}
+				}
+			}
+		})
+	}
+
+	var empty chunk.Row
+	ctx.GetSessionVars().StmtCtx.EnablePlanCache()
+	ctx.GetSessionVars().PlanCacheParams.Reset()
+	ctx.GetSessionVars().PlanCacheParams.Append(types.NewIntDatum(123))
+	plusIntP, err := (&arithmeticPlusFunctionClass{baseFunctionClass: baseFunctionClass{ast.Plus, 2, 2}}).getFunction(ctx, []Expression{conParam, conZero})
+	require.NoError(t, err)
+	eqIntP, err := funcs[ast.EQ].getFunction(ctx, []Expression{conParam, conZero})
+	require.NoError(t, err)
+	require.NotNil(t, conParam.ParamMarker)
+
+	for _, dt := range []types.Datum{types.NewIntDatum(123), types.NewUintDatum(456)} {
+		ctx.GetSessionVars().PlanCacheParams.Reset()
+		ctx.GetSessionVars().PlanCacheParams.Append(dt)
+
+		require.Equal(t, float64(0), testing.AllocsPerRun(50, func() {
+			v, isNull, err := conParam.EvalInt(ctx, empty)
+			if err != nil || isNull || v == 0 {
+				t.Fatal("unexpected result")
+			}
+		}))
+		require.Equal(t, float64(0), testing.AllocsPerRun(50, func() {
+			_ = isExprUnsigned(ctx, conParam)
+		}))
+		require.Equal(t, float64(0), testing.AllocsPerRun(50, func() {
+			_, _, err := CompareInt(ctx, conParam, conNeg, empty, empty)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}))
+		require.Equal(t, float64(0), testing.AllocsPerRun(50, func() {
+			v, isNull, err := plusIntP.evalInt(ctx, empty)
+			if err != nil || isNull || v == 0 {
+				t.Fatal("unexpected result")
+			}
+		}))
+		require.Equal(t, float64(0), testing.AllocsPerRun(50, func() {
+			v, isNull, err := eqIntP.evalInt(ctx, empty)
+			if err != nil || isNull || v != 0 {
+				t.Fatal("unexpected result")
+			}
+		}))
+	}
+
+	ctx.GetSessionVars().PlanCacheParams.Reset()
+	ctx.GetSessionVars().PlanCacheParams.Append(types.NewFloat64Datum(3.5))
+	require.Equal(t, float64(0), testing.AllocsPerRun(50, func() {
+		v, isNull, err := conParam.EvalReal(ctx, empty)
+		if err != nil || isNull || v == 0 {
+			t.Fatal("unexpected result")
+		}
+	}))
 }
