@@ -211,6 +211,103 @@ func TestTTLInfoClone(t *testing.T) {
 	require.Equal(t, true, ttlInfo.Enable)
 }
 
+<<<<<<< HEAD
+=======
+func TestStorageClassTransitionsJSONIncludesAfterSeconds(t *testing.T) {
+	for _, seconds := range []uint{0, 17} {
+		rules := []StorageClassTransitRule{{Tier: StorageClassTierIA, AfterDays: 30, AfterSeconds: seconds}}
+		for _, metadata := range []any{
+			TableInfo{StorageClassTransitions: rules},
+			PartitionDefinition{StorageClassTransitions: rules},
+		} {
+			data, err := json.Marshal(metadata)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &fields))
+			// CSE requires after_seconds to be present even for days-only rules.
+			expected := fmt.Sprintf(`[{"tier":"IA","after_days":30,"after_seconds":%d}]`, seconds)
+			require.JSONEq(t, expected, string(fields["storage_class_transitions"]))
+		}
+	}
+}
+
+func TestTableInfoCloneStorageClassTransitions(t *testing.T) {
+	tblInfo := &TableInfo{
+		StorageClassTransitions: []StorageClassTransitRule{{Tier: StorageClassTierIA, AfterDays: 30}},
+		Partition: &PartitionInfo{Definitions: []PartitionDefinition{{
+			ID:                      1,
+			StorageClassTransitions: []StorageClassTransitRule{{Tier: StorageClassTierIA, AfterDays: 7}},
+		}}},
+	}
+
+	cloned := tblInfo.Clone()
+	cloned.StorageClassTransitions[0].Tier = StorageClassTierStandard
+	cloned.Partition.Definitions[0].StorageClassTransitions[0].Tier = StorageClassTierStandard
+
+	require.Equal(t, StorageClassTierIA, tblInfo.StorageClassTransitions[0].Tier)
+	require.Equal(t, StorageClassTierIA, tblInfo.Partition.Definitions[0].StorageClassTransitions[0].Tier)
+}
+
+func TestTableInfoCloneConstraints(t *testing.T) {
+	require.Nil(t, (&TableInfo{}).Clone().Constraints)
+
+	tblInfo := &TableInfo{
+		Name: ast.NewCIStr("base"),
+		Constraints: []*ConstraintInfo{
+			{
+				ID:             1,
+				Name:           ast.NewCIStr("base_chk_1"),
+				Table:          ast.NewCIStr("base"),
+				ConstraintCols: []ast.CIStr{ast.NewCIStr("a")},
+				Enforced:       true,
+				ExprString:     "a > 0",
+				State:          StatePublic,
+			},
+			nil,
+		},
+	}
+
+	cloned := tblInfo.Clone()
+	require.Len(t, cloned.Constraints, 2)
+	require.Nil(t, cloned.Constraints[1])
+	require.NotSame(t, tblInfo.Constraints[0], cloned.Constraints[0])
+
+	cloned.Constraints[0].Name = ast.NewCIStr("renamed_chk")
+	cloned.Constraints[0].Table = ast.NewCIStr("other")
+	cloned.Constraints[0].Enforced = false
+	cloned.Constraints[0].ConstraintCols[0] = ast.NewCIStr("b")
+
+	require.Equal(t, "base_chk_1", tblInfo.Constraints[0].Name.O)
+	require.Equal(t, "base", tblInfo.Constraints[0].Table.O)
+	require.True(t, tblInfo.Constraints[0].Enforced)
+	require.Equal(t, "a", tblInfo.Constraints[0].ConstraintCols[0].O)
+}
+
+func TestMaterializedViewInfoClone(t *testing.T) {
+	info := &MaterializedViewInfo{
+		BaseTableIDs:                    []int64{1, 2},
+		SQLContent:                      "select 1",
+		DefinitionSQLMode:               mysql.ModeANSIQuotes,
+		RefreshScheduleSQLMode:          mysql.ModePipesAsConcat,
+		DefinitionDivPrecisionIncrement: 4,
+		DefinitionTimeZone:              TimeZoneLocation{Name: "UTC"},
+	}
+	_, err := info.DefinitionTimeZone.GetLocation()
+	require.NoError(t, err)
+
+	clone := info.Clone()
+	require.Equal(t, info.BaseTableIDs, clone.BaseTableIDs)
+	require.Equal(t, info.SQLContent, clone.SQLContent)
+	require.Equal(t, info.DefinitionSQLMode, clone.DefinitionSQLMode)
+	require.Equal(t, info.RefreshScheduleSQLMode, clone.RefreshScheduleSQLMode)
+	require.Equal(t, info.DefinitionDivPrecisionIncrement, clone.DefinitionDivPrecisionIncrement)
+	require.Equal(t, info.DefinitionTimeZone.Name, clone.DefinitionTimeZone.Name)
+	location, err := clone.DefinitionTimeZone.GetLocation()
+	require.NoError(t, err)
+	require.Equal(t, "UTC", location.String())
+}
+
+>>>>>>> aa5d79d1e0b (ddl, model: isolate metadata copied by CREATE TABLE LIKE from source InfoSchema (#74564))
 func TestTTLJobInterval(t *testing.T) {
 	ttlInfo := &TTLInfo{}
 
