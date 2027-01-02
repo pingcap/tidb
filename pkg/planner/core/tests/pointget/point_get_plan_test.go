@@ -31,6 +31,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGroupedSelectByPrimaryKey(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key clustered)")
+	tk.MustExec("insert into t values (1)")
+
+	const grouped = "select id from t where id = 1 group by id, rand() with rollup"
+	tk.MustQuery(grouped).Sort().Check(testkit.Rows("1", "1", "<nil>"))
+	tk.MustHavePlan(grouped, "Expand")
+	tk.MustHavePlan("select id from t where id = 1", "Point_Get")
+
+	const withFoundRows = "select sql_calc_found_rows id from t where id = 1 group by id, rand() with rollup"
+	for _, mode := range []string{"ON", "WARN"} {
+		tk.MustExec("set tidb_enable_noop_functions = " + mode)
+		tk.MustQuery(withFoundRows).Sort().Check(testkit.Rows("1", "1", "<nil>"))
+		tk.MustQuery("select found_rows()").Check(testkit.Rows("3"))
+	}
+}
+
 func TestPointGetPlanCache(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		t.Skip("Please run the TestPointGetPlanCacheForNextGen")
