@@ -9,12 +9,21 @@ go_test(
         "main_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 3,
+=======
+    shard_count = 5,
+>>>>>>> 41c153b5895 (ddl: align HASH exchange validation with routing and enforce BIT lengths (#74071))
     deps = [
         "//pkg/config",
         "//pkg/config/kerneltype",
         "//pkg/ddl",
         "//pkg/errno",
+<<<<<<< HEAD
+=======
+        "//pkg/kv",
+        "//pkg/parser/auth",
+>>>>>>> 41c153b5895 (ddl: align HASH exchange validation with routing and enforce BIT lengths (#74071))
         "//pkg/testkit",
         "//pkg/testkit/external",
         "//pkg/testkit/testfailpoint",
