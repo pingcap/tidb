@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	h "github.com/pingcap/tidb/pkg/util/hint"
 )
 
@@ -96,6 +97,15 @@ func GenHintsFromPhysicalPlan(p base.Plan) []*ast.TableOptimizerHint {
 	return GenHintsFromFlatPlan(flat)
 }
 
+// adaptivePlanSetVarHint is the hint a plan with a helper needs to be reproduced: the helper
+// only exists with tidb_enable_adaptive_plan on.
+func adaptivePlanSetVarHint() *ast.TableOptimizerHint {
+	return &ast.TableOptimizerHint{
+		HintName: ast.NewCIStr("set_var"),
+		HintData: ast.HintSetVar{VarName: vardef.TiDBEnableAdaptivePlan, Value: vardef.On},
+	}
+}
+
 func genHintsFromSingle(p base.PhysicalPlan, nodeType h.NodeType, storeType kv.StoreType, res []*ast.TableOptimizerHint) []*ast.TableOptimizerHint {
 	qbName, err := h.GenerateQBName(nodeType, p.QueryBlockOffset())
 	if err != nil {
@@ -141,6 +151,9 @@ func genHintsFromSingle(p base.PhysicalPlan, nodeType h.NodeType, storeType kv.S
 			}
 		}
 	case *physicalop.PhysicalIndexLookUpReader:
+		if pp.Helper != nil {
+			res = append(res, adaptivePlanSetVarHint())
+		}
 		index := pp.IndexPlans[0].(*physicalop.PhysicalIndexScan)
 		res = append(res, &ast.TableOptimizerHint{
 			QBName:   qbName,
@@ -297,6 +310,9 @@ func genHintsFromSingle(p base.PhysicalPlan, nodeType h.NodeType, storeType kv.S
 			}
 		}
 	case *physicalop.PhysicalIndexJoin:
+		if pp.HelperPlan != nil {
+			res = append(res, adaptivePlanSetVarHint())
+		}
 		hint := genJoinMethodHintForSinglePhysicalJoin(
 			p.SCtx(),
 			h.HintINLJ,
@@ -310,6 +326,9 @@ func genHintsFromSingle(p base.PhysicalPlan, nodeType h.NodeType, storeType kv.S
 			res = append(res, hint)
 		}
 	case *physicalop.PhysicalIndexMergeJoin:
+		if pp.HelperPlan != nil {
+			res = append(res, adaptivePlanSetVarHint())
+		}
 		hint := genJoinMethodHintForSinglePhysicalJoin(
 			p.SCtx(),
 			h.HintINLMJ,
@@ -323,6 +342,9 @@ func genHintsFromSingle(p base.PhysicalPlan, nodeType h.NodeType, storeType kv.S
 			res = append(res, hint)
 		}
 	case *physicalop.PhysicalIndexHashJoin:
+		if pp.HelperPlan != nil {
+			res = append(res, adaptivePlanSetVarHint())
+		}
 		hint := genJoinMethodHintForSinglePhysicalJoin(
 			p.SCtx(),
 			h.HintINLHJ,
