@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/intset"
 )
 
@@ -68,7 +69,7 @@ func (a *SkewDistinctAggRewriter) rewriteSkewDistinctAgg(agg *logicalop.LogicalA
 		if nDistinct > 1 {
 			return nil
 		}
-		if !a.isQualifiedAgg(aggFunc) {
+		if !a.isQualifiedAgg(agg.SCtx().GetExprCtx().GetEvalCtx(), aggFunc) {
 			return nil
 		}
 	}
@@ -245,7 +246,7 @@ func (a *SkewDistinctAggRewriter) rewriteSkewDistinctAgg(agg *logicalop.LogicalA
 	return proj
 }
 
-func (*SkewDistinctAggRewriter) isQualifiedAgg(aggFunc *aggregation.AggFuncDesc) bool {
+func (*SkewDistinctAggRewriter) isQualifiedAgg(evalCtx expression.EvalContext, aggFunc *aggregation.AggFuncDesc) bool {
 	if aggFunc.Mode != aggregation.CompleteMode {
 		return false
 	}
@@ -262,15 +263,35 @@ func (*SkewDistinctAggRewriter) isQualifiedAgg(aggFunc *aggregation.AggFuncDesc)
 	}
 
 	switch aggFunc.Name {
-	case ast.AggFuncFirstRow, ast.AggFuncCount, ast.AggFuncSum, ast.AggFuncMax, ast.AggFuncMin:
+	case ast.AggFuncFirstRow, ast.AggFuncCount, ast.AggFuncMax, ast.AggFuncMin:
 		return true
+	case ast.AggFuncSum:
+		return !aggFunc.HasDistinct || distinctArgsGroupByNumericValue(evalCtx, aggFunc)
 	case ast.AggFuncBitAnd, ast.AggFuncBitOr, ast.AggFuncBitXor:
 		return false
 	case ast.AggFuncAvg:
-		return aggFunc.HasDistinct
+		return aggFunc.HasDistinct && distinctArgsGroupByNumericValue(evalCtx, aggFunc)
 	default:
 		return false
 	}
+}
+
+// distinctArgsGroupByNumericValue reports whether grouping by the raw arguments
+// of a SUM/AVG(DISTINCT) deduplicates them the same way as their numeric values.
+// The rewrite moves the DISTINCT into the GROUP BY of the bottom aggregate, which
+// compares the raw values, while SUM/AVG deduplicate the values converted to
+// numbers. For strings, JSON, temporal types and so on the two can differ, e.g.
+// '1' and '1.0' are different group keys but the same number, so the rewrite is
+// only allowed when the arguments are already int, real or decimal.
+func distinctArgsGroupByNumericValue(evalCtx expression.EvalContext, aggFunc *aggregation.AggFuncDesc) bool {
+	for _, arg := range aggFunc.Args {
+		switch arg.GetType(evalCtx).EvalType() {
+		case types.ETInt, types.ETReal, types.ETDecimal:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Optimize implements base.LogicalOptRule.<0th> interface.

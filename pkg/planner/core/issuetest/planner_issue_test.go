@@ -1333,3 +1333,57 @@ func TestIssue73346(t *testing.T) {
 	analyze("i")
 	require.Contains(t, plan(large), "Batch_Point_Get root table:i")
 }
+
+func TestIssue74137(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t(id int primary key, g int, s varchar(10), j json, i int)")
+	tk.MustExec(`insert into t values
+		(1, 1, '1', '2.0', 1), (2, 1, '1.0', '"2.0"', 1), (3, 1, '3', '3', 3),
+		(4, 2, '5', null, 5), (5, 2, ' 5', null, 5), (6, 2, '5 ', null, null)`)
+	queries := []string{
+		"select g, sum(distinct s), count(*) from t group by g order by g",
+		"select g, avg(distinct s), count(*) from t group by g order by g",
+		"select g, sum(distinct j), count(*) from t group by g order by g",
+		"select g, avg(distinct j), count(*) from t group by g order by g",
+		"select g, count(distinct s), count(*) from t group by g order by g",
+		"select g, sum(distinct i), avg(i), count(*) from t group by g order by g",
+		"select g, avg(distinct i), count(*) from t group by g order by g",
+	}
+	expected := [][]string{
+		{"1 4 3", "2 5 3"},
+		{"1 2 3", "2 5 3"},
+		{"1 5 3", "2 <nil> 3"},
+		{"1 2.5 3", "2 <nil> 3"},
+		{"1 3 3", "2 2 3"},
+		{"1 4 1.6667 3", "2 5 5.0000 3"},
+		{"1 2.0000 3", "2 5.0000 3"},
+	}
+	for _, skew := range []int{0, 1} {
+		tk.MustExec(fmt.Sprintf("set session tidb_opt_skew_distinct_agg = %d", skew))
+		for i, q := range queries {
+			tk.MustQuery(q).Check(testkit.Rows(expected[i]...))
+		}
+	}
+
+	// tidb_opt_skew_distinct_agg is still 1 here. A rewritten plan has no
+	// distinct aggregate left, and a lower aggregate grouped by (g, arg).
+	plan := func(sql string) string {
+		return fmt.Sprint(tk.MustQuery("explain format='brief' " + sql).Rows())
+	}
+	// SUM/AVG(DISTINCT) on string or JSON arguments must not be rewritten.
+	require.Contains(t, plan("select g, sum(distinct s) from t group by g"), "funcs:sum(distinct ")
+	require.Contains(t, plan("select g, avg(distinct s) from t group by g"), "funcs:avg(distinct ")
+	require.Contains(t, plan("select g, sum(distinct j) from t group by g"), "funcs:sum(distinct ")
+	// COUNT(DISTINCT) on strings and SUM/AVG(DISTINCT) on numbers are still rewritten.
+	for _, tc := range []struct{ sql, groupBy string }{
+		{"select g, count(distinct s) from t group by g", "group by:test.t.g, test.t.s"},
+		{"select g, sum(distinct i) from t group by g", "group by:test.t.g, test.t.i"},
+		{"select g, avg(distinct i) from t group by g", "group by:test.t.g, test.t.i"},
+	} {
+		p := plan(tc.sql)
+		require.NotContains(t, p, "distinct", tc.sql)
+		require.Contains(t, p, tc.groupBy, tc.sql)
+	}
+}
