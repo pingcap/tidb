@@ -633,6 +633,7 @@ func TestConv(t *testing.T) {
 		require.NoError(t, err)
 		tp := f.GetType(ctx)
 		require.Equal(t, mysql.TypeVarString, tp.GetType())
+		require.Equal(t, 65, tp.GetFlen())
 		require.Equal(t, charset.CharsetUTF8MB4, tp.GetCharset())
 		require.Equal(t, charset.CollationUTF8MB4, tp.GetCollate())
 		require.Equal(t, uint(0), tp.GetFlag())
