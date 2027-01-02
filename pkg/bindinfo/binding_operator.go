@@ -250,8 +250,8 @@ func (op *bindingOperator) GCBinding() (err error) {
 		}
 
 		// To make sure that all the deleted bind records have been acknowledged to all tidb,
-		// we only garbage collect those records with update_time before 10 leases.
-		updateTime := time.Now().Add(-(10 * Lease))
+		// we only garbage collect those records with update_time before gcRetentionLease leases.
+		updateTime := time.Now().Add(-(gcRetentionLease * Lease))
 		updateTimeStr := types.NewTime(types.FromGoTime(updateTime), mysql.TypeTimestamp, 6).String()
 		_, err = exec(sctx, `DELETE FROM mysql.bind_info WHERE status = 'deleted' and update_time < %?`, updateTimeStr)
 		return err

@@ -143,14 +143,53 @@ func GenerateBindingSQL(stmtNode ast.StmtNode, planHint string, defaultDB string
 }
 
 func readBindingsFromStorage(sPool util.DestroyableSessionPool, check func(*Binding) error, condition string, args ...any) (bindings []*Binding, err error) {
+	bindings, _, _, err = readBindingsFromStorageWithReconcile(sPool, check, nil, false, condition, args...)
+	return bindings, err
+}
+
+func readBindingsFromStorageWithReconcile(sPool util.DestroyableSessionPool, check func(*Binding) error, reuseCached func(*Binding) *Binding, fetchLiveDigests bool, condition string, args ...any) (bindings []*Binding, skippedMaxTime map[string]types.Time, liveDigests map[string]struct{}, err error) {
 	selectStmt := fmt.Sprintf(`SELECT original_sql, bind_sql, default_db, status, create_time,
        update_time, charset, collation, source, sql_digest, plan_digest FROM mysql.bind_info
        %s`, condition)
 
 	err = callWithSCtx(sPool, false, func(sctx sessionctx.Context) error {
-		rows, _, err := execRows(sctx, selectStmt, args...)
-		if err != nil {
-			return err
+		var rows, liveDigestRows []chunk.Row
+		if fetchLiveDigests {
+			if txnErr := func() (txnErr error) {
+				if _, err := exec(sctx, "BEGIN OPTIMISTIC"); err != nil {
+					return err
+				}
+				defer func() {
+					if _, rbErr := exec(sctx, "ROLLBACK"); rbErr != nil {
+						terror.Log(errors.Trace(rbErr))
+						if txnErr == nil {
+							txnErr = rbErr
+						}
+					}
+				}()
+				rows, _, txnErr = execRows(sctx, selectStmt, args...)
+				if txnErr == nil {
+					liveDigestRows, _, txnErr = execRows(sctx,
+						`SELECT DISTINCT sql_digest FROM mysql.bind_info WHERE status != %? AND original_sql != %?`,
+						StatusDeleted, BuiltinPseudoSQL4BindLock)
+				}
+				return txnErr
+			}(); txnErr != nil {
+				return txnErr
+			}
+			liveDigests = make(map[string]struct{}, len(liveDigestRows))
+			for _, row := range liveDigestRows {
+				digest := ""
+				if !row.IsNull(0) {
+					digest = row.GetString(0)
+				}
+				liveDigests[digest] = struct{}{}
+			}
+		} else {
+			var err error
+			if rows, _, err = execRows(sctx, selectStmt, args...); err != nil {
+				return err
+			}
 		}
 		bindings = make([]*Binding, 0, len(rows))
 		for _, row := range rows {
@@ -165,8 +204,20 @@ func readBindingsFromStorage(sPool util.DestroyableSessionPool, check func(*Bind
 					return err
 				}
 			}
+			if reuseCached != nil && binding.Status != StatusDeleted && binding.SQLDigest != "" {
+				if cached := reuseCached(binding); cached != nil {
+					bindings = append(bindings, cached)
+					continue
+				}
+			}
 			if hErr := prepareHints(sctx, binding); hErr != nil {
 				bindingLogger().Warn("failed to generate bind record from data row", zap.Error(hErr))
+				if skippedMaxTime == nil {
+					skippedMaxTime = make(map[string]types.Time)
+				}
+				if prev, ok := skippedMaxTime[binding.SQLDigest]; !ok || binding.UpdateTime.Compare(prev) > 0 {
+					skippedMaxTime[binding.SQLDigest] = binding.UpdateTime
+				}
 				continue
 			}
 			bindings = append(bindings, binding)

@@ -1805,7 +1805,7 @@ func (do *Domain) LoadBindingHandle() error {
 }
 
 // LoadBindingLoop loads bindings and periodically refreshes the cache. It only
-// starts the LoadFromStorageToCache path; unlike InitBindingHandle, it does not
+// starts the background binding sync path; unlike InitBindingHandle, it does not
 // start binding ownership, GC, or usage persistence.
 func (do *Domain) LoadBindingLoop() error {
 	if err := do.LoadBindingHandle(); err != nil {
@@ -1825,7 +1825,7 @@ func (do *Domain) LoadBindingLoop() error {
 				do.BindingHandle().Close()
 				return
 			case <-ticker.C:
-				if err := do.BindingHandle().LoadFromStorageToCache(false, false); err != nil {
+				if err := do.BindingHandle().SyncFromStorageToCache(); err != nil {
 					logutil.BgLogger().Warn("update bindinfo failed", zap.Error(err))
 				}
 			}
@@ -1857,7 +1857,7 @@ func (do *Domain) globalBindHandleWorkerLoop(owner owner.Manager) {
 				return
 			case <-bindWorkerTicker.C:
 				bindHandle := do.BindingHandle()
-				err := bindHandle.LoadFromStorageToCache(false, false)
+				err := bindHandle.SyncFromStorageToCache()
 				if err != nil {
 					logutil.BgLogger().Warn("update bindinfo failed", zap.Error(err))
 				}
