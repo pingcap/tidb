@@ -142,6 +142,25 @@ type PhysicalTableScan struct {
 
 	TableAsName *ast.CIStr `plan-cache-clone:"shallow"`
 
+	// PKFilterHinted is set when a pk_filter hint matches this table.
+	// PKFilterHintIndexes are the indexes the hint names, empty for all.
+	PKFilterHinted      bool
+	PKFilterHintIndexes []ast.CIStr `plan-cache-clone:"shallow"`
+	// PKProbePartialIndexes are the partial indexes a probe may read, see DataSource.PKProbePartialIndexes.
+	PKProbePartialIndexes []int64 `plan-cache-clone:"shallow"`
+	// PKProbeConds are all the conditions of the statement on the table, which
+	// every row read from it satisfies whatever the access path. Some of them
+	// are in no operator of the plan: an index join keeps the constants of
+	// its inner index range in the range itself.
+	PKProbeConds []expression.Expression
+	// PKRangeProbes, when set, make the executor bound the handle range of the
+	// scan before reading it. See PKRangeProbe.
+	PKRangeProbes []*PKRangeProbe
+	// PKRangeBound is the result of the probes of one execution of an MPP
+	// scan, whose key ranges are built in this package. The MPP gather sets it
+	// before the tasks are built and it is not part of the plan.
+	PKRangeBound *PKRangeBound `plan-cache-clone:"shallow"`
+
 	PhysicalTableID int64
 
 	RangeInfo string
@@ -247,6 +266,7 @@ func GetOriginalPhysicalTableScan(ds *logicalop.DataSource, prop *property.Physi
 		FilterCondition:                          slices.Clone(path.TableFilters),
 		ForcedLateMaterializationFilterColumnIDs: slices.Clone(ds.TiFlashLMFilterColumnIDs),
 	}.Init(ds.SCtx(), ds.QueryBlockOffset())
+	ts.SetPKFilterHints(ds)
 	ts.SetSchema(ds.Schema().Clone())
 	if path.FTSQueryInfo != nil {
 		handle, err := ds.BuildHandleRanges()
@@ -367,6 +387,18 @@ func (p *PhysicalTableScan) Clone(newCtx base.PlanContext) (base.PhysicalPlan, e
 		}
 	}
 	return clonedScan, nil
+}
+
+// SetPKFilterHints records the pk_filter hints that match the table of ds.
+func (p *PhysicalTableScan) SetPKFilterHints(ds *logicalop.DataSource) {
+	p.PKProbePartialIndexes = ds.PKProbePartialIndexes
+	if len(ds.PkFilterHints) > 0 || ds.SCtx().GetSessionVars().AllowGeneratePKFilter {
+		p.PKProbeConds = ds.PushedDownConds
+	}
+	for _, hint := range ds.PkFilterHints {
+		p.PKFilterHinted = true
+		p.PKFilterHintIndexes = append(p.PKFilterHintIndexes, hint.IndexHint.IndexNames...)
+	}
 }
 
 // ExtractCorrelatedCols implements op.PhysicalPlan interface.
@@ -573,6 +605,9 @@ func (p *PhysicalTableScan) OperatorInfo(normalized bool) string {
 			// This branch is not needed in fact, we add this to prevent test result changes under planner/cascades/
 			buffer.WriteString(", stats:pseudo")
 		}
+	}
+	if !normalized {
+		buffer.WriteString(explainPKRangeProbes(p.PKRangeProbes))
 	}
 	if p.StoreType == kv.TiFlash && p.Table.GetPartitionInfo() != nil && p.IsMPPOrBatchCop && p.SCtx().GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
 		buffer.WriteString(", PartitionTableScan:true")

@@ -4174,6 +4174,11 @@ func (b *executorBuilder) buildIndexLookUpJoin(v *physicalop.PhysicalIndexJoin) 
 		Finished:              &atomic.Value{},
 		AdaptiveLimitEligible: v.GetChildReqProps(1 - v.InnerChildIdx).NeedKeepOrder(),
 	}
+	if e.OuterKeyBounds, err = newOuterKeyBounds(b, v); err != nil {
+		b.err = err
+		return nil
+	}
+	e.OuterKeyBoundEmptyEndsJoin = v.JoinType == base.InnerJoin || v.JoinType == base.SemiJoin
 	colsFromChildren := v.Schema().Columns
 	if v.JoinType == base.LeftOuterSemiJoin || v.JoinType == base.AntiLeftOuterSemiJoin {
 		colsFromChildren = colsFromChildren[:len(colsFromChildren)-1]
@@ -4216,6 +4221,66 @@ func (b *executorBuilder) buildIndexLookUpJoin(v *physicalop.PhysicalIndexJoin) 
 
 	e.JoinResult = exec.TryNewCacheChunk(e)
 	executor_metrics.ExecutorCounterIndexLookUpJoin.Inc()
+	if v.HelperPlan != nil && v.CompareFilters == nil && !hasPrefixCol {
+		// PROTOTYPE: the helper result replaces the inner rows, so its rows are laid out as the
+		// inner plan's rows. The two plans may read different indexes and so carry different
+		// columns (a covering partial index does not return the column its predicate tests).
+		// An inner column the helper lacks is filled with NULL, which is safe only when the
+		// join does not read it: it was needed below the join, by a filter the helper plan
+		// applies in its own way.
+		usedByJoin := make(map[int64]struct{})
+		for _, col := range v.Schema().Columns {
+			usedByJoin[col.UniqueID] = struct{}{}
+		}
+		for _, col := range expression.ExtractColumnsFromExpressions(slices.Concat(v.OtherConditions, v.LeftConditions, v.RightConditions), nil) {
+			usedByJoin[col.UniqueID] = struct{}{}
+		}
+		for _, col := range slices.Concat(v.InnerJoinKeys, v.InnerHashKeys) {
+			usedByJoin[col.UniqueID] = struct{}{}
+		}
+		helperSchema := v.HelperPlan.Schema()
+		colMap := make([]int, innerPlan.Schema().Len())
+		sameLayout, usable := helperSchema.Len() == innerPlan.Schema().Len(), true
+		for i, col := range innerPlan.Schema().Columns {
+			colMap[i] = helperSchema.ColumnIndex(col)
+			sameLayout = sameLayout && colMap[i] == i
+			if _, used := usedByJoin[col.UniqueID]; used && colMap[i] < 0 {
+				usable = false
+			}
+		}
+		if usable {
+			e.HelperExec = b.build(v.HelperPlan)
+			e.HelperLazy, e.HelperInnerRows = v.HelperLazy, v.HelperInnerRows
+			e.HelperEmptyEndsJoin = v.JoinType == base.InnerJoin
+			if b.err != nil {
+				return nil
+			}
+			if !sameLayout {
+				e.HelperColMap = colMap
+			}
+		}
+		sameLayout = usable
+		// The fallback output replaces this join's output, so it needs the same layout.
+		if sameLayout && v.FallbackPlan != nil && v.FallbackPlan.Schema().Len() == v.Schema().Len() {
+			sortCols := make([]int, 0, len(v.HelperSortCols))
+			for i, col := range v.Schema().Columns {
+				sameLayout = sameLayout && v.FallbackPlan.Schema().Columns[i].UniqueID == col.UniqueID
+			}
+			for _, col := range v.HelperSortCols {
+				idx := v.Schema().ColumnIndex(col)
+				sameLayout = sameLayout && idx >= 0
+				sortCols = append(sortCols, idx)
+			}
+			if sameLayout {
+				e.FallbackExec = b.build(v.FallbackPlan)
+				if b.err != nil {
+					return nil
+				}
+				e.FallbackSortCols, e.FallbackSortDesc = sortCols, v.HelperSortDesc
+				e.FallbackExpectedCnt, e.FallbackOuterRows = v.HelperExpectedCnt, v.HelperOuterRows
+			}
+		}
+	}
 	return e
 }
 
@@ -4457,6 +4522,18 @@ func (b *executorBuilder) buildMPPGather(v *physicalop.PhysicalTableReader) exec
 
 	var isSingleDataSource bool
 	tableScans := v.GetTableScans()
+	for _, ts := range tableScans {
+		// A plan from the session plan cache still carries the bound of its last execution.
+		ts.PKRangeBound = nil
+		prober, err := newPKRangeProber(b, ts.PKRangeProbes, ts.Table)
+		if err != nil {
+			b.err = err
+			return nil
+		}
+		if prober != nil {
+			gather.pkRangeProbers = append(gather.pkRangeProbers, mppPKRangeProber{scan: ts, prober: prober})
+		}
+	}
 	if len(tableScans) == 1 {
 		isSingleDataSource = true
 	}
@@ -4566,6 +4643,11 @@ func (b *executorBuilder) buildTableReader(v *physicalop.PhysicalTableReader) ex
 	ret.groupedRanges = ts.GroupedRanges
 	ret.groupByColIdxs = ts.GroupByColIdxs
 	sctx.TableIDs = append(sctx.TableIDs, ts.Table.ID)
+
+	if ret.pkRangeProber, err = newPKRangeProber(b, ts.PKRangeProbes, ts.Table); err != nil {
+		b.err = err
+		return nil
+	}
 
 	if !b.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
 		return ret
@@ -5199,7 +5281,42 @@ func buildNoRangeIndexLookUpReader(b *executorBuilder, v *physicalop.PhysicalInd
 	if e.table.Meta().TempTableType != model.TempTableNone {
 		e.dummy = true
 	}
+	if h := v.Helper; h != nil && e.keepOrder && !e.dummy && v.PushedLimit == nil && !v.IndexLookUpPushDown &&
+		indexLookUpHelperTablePlansOK(v.TablePlans) && !b.sctx.HasDirtyContent(tbl.Meta().ID) {
+		// PROTOTYPE: the helper reads committed data only, and the fallback reruns the table
+		// plan on other handles, so the table side may only scan and filter.
+		reader := b.build(h.Plan)
+		if b.err != nil {
+			return nil, b.err
+		}
+		sortColIdxs := h.SortColIdxs
+		if !h.Fallback {
+			// Without the sort columns the executor never switches to the fallback.
+			sortColIdxs = nil
+		}
+		e.helper = &indexLookUpHelper{
+			reader:      reader,
+			sortColIdxs: sortColIdxs,
+			sortDesc:    h.SortDesc,
+			expectedCnt: h.ExpectedCnt,
+			indexRows:   h.IndexRows,
+			startAfter:  h.StartAfter,
+
+			quotaTracker: b.sctx.GetSessionVars().MemTracker,
+		}
+	}
 	return e, nil
+}
+
+func indexLookUpHelperTablePlansOK(plans []base.PhysicalPlan) bool {
+	for _, p := range plans {
+		switch p.(type) {
+		case *physicalop.PhysicalTableScan, *physicalop.PhysicalSelection:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (b *executorBuilder) buildIndexLookUpReader(v *physicalop.PhysicalIndexLookUpReader) exec.Executor {
@@ -5224,6 +5341,14 @@ func (b *executorBuilder) buildIndexLookUpReader(v *physicalop.PhysicalIndexLook
 
 	ret.ranges = is.Ranges
 	executor_metrics.ExecutorCounterIndexLookUpExecutor.Inc()
+
+	if !v.IndexLookUpPushDown {
+		// With the lookup pushed down, TiKV reads the rows and the handles never get here.
+		if ret.pkRangeProber, err = newPKRangeProber(b, v.PKRangeProbes, ts.Table); err != nil {
+			b.err = err
+			return nil
+		}
+	}
 
 	sctx := b.sctx.GetSessionVars().StmtCtx
 	sctx.IndexNames = append(sctx.IndexNames, is.Table.Name.O+":"+is.Index.Name.O)

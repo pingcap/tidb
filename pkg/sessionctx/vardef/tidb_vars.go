@@ -57,6 +57,11 @@ const (
 	// TiDBOptDeriveTopN is used to enable/disable the optimizer rule of deriving topN.
 	TiDBOptDeriveTopN = "tidb_opt_derive_topn"
 
+	// TiDBOptGeneratePKFilter enables PK range probes: when a scan starts, the executor reads the first and the last
+	// entry that another index holds for the equality conditions of the query, and skips the rows outside them.
+	// The plan and its cost are not affected. The pk_filter hint enables the probes for one table.
+	TiDBOptGeneratePKFilter = "tidb_opt_generate_pk_filter"
+
 	// TiDBOptCartesianBCJ is used to disable/enable broadcast cartesian join in MPP mode
 	TiDBOptCartesianBCJ = "tidb_opt_broadcast_cartesian_join"
 
@@ -515,6 +520,12 @@ const (
 
 	// TiDBEnableAdaptiveLimitScan enables statement-local adaptive admission for early-stop LIMIT scans.
 	TiDBEnableAdaptiveLimitScan = "tidb_enable_adaptive_limit_scan"
+
+	// TiDBEnableAdaptivePlan lets an operator whose cost depends on an uncertain estimate
+	// carry a second way to produce its result and move to it at run time: an index join
+	// or an ordered index lookup starts a helper scan and can use its result instead of
+	// the per-row lookups, or fall back to a filter-first plan.
+	TiDBEnableAdaptivePlan = "tidb_enable_adaptive_plan"
 
 	// TiDBIndexSerialScanConcurrency is used for controlling the concurrency of index scan operation
 	// when we need to keep the data output order the same as the order of index data.
@@ -1585,6 +1596,7 @@ const (
 	DefIndexLookupConcurrency           = ConcurrencyUnset
 	DefIndexLookupJoinConcurrency       = ConcurrencyUnset
 	DefTiDBEnableAdaptiveLimitScan      = false
+	DefTiDBEnableAdaptivePlan           = false
 	DefTiDBAnalyzeSampledNDVThreshold   = 0
 	DefIndexSerialScanConcurrency       = 1
 	DefIndexJoinBatchSize               = 25000
@@ -1606,6 +1618,7 @@ const (
 	DefSkipASCIICheck                   = false
 	DefOptAggPushDown                   = false
 	DefOptDeriveTopN                    = false
+	DefOptGeneratePKFilter              = false
 	DefOptCartesianBCJ                  = 1
 	DefOptMPPOuterJoinFixedBuildSide    = false
 	DefOptWriteRowID                    = false

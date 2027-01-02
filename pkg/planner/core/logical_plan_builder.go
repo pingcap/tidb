@@ -5381,7 +5381,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		return nil, plannererrors.ErrPartitionClauseOnNonpartitioned
 	}
 
-	possiblePaths, err := getPossibleAccessPaths(b.ctx, b.TableHints(), tn.IndexHints, tbl, dbName, tblName, b.isForUpdateRead, b.optFlag&rule.FlagPartitionProcessor > 0)
+	possiblePaths, hintPrunedPaths, err := getPossibleAndHintPrunedAccessPaths(b.ctx, b.TableHints(), tn.IndexHints, tbl, dbName, tblName, b.isForUpdateRead, b.optFlag&rule.FlagPartitionProcessor > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -5533,6 +5533,42 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 			}
 		}
 	}
+	// extract the PkFilterHint
+	var pkFilterHints []h.HintedIndex
+	if hints := b.TableHints(); hints != nil {
+		for i, hint := range hints.PkFilterHintList {
+			if hint.TblName.L == "" && hint.DBName.L == "" {
+				// Form 3: pk_filter() — matches all DataSources.
+				hints.PkFilterHintList[i].Matched = true
+				pkFilterHints = append(pkFilterHints, hint)
+				continue
+			}
+			if hint.Match(dbName, tblName) {
+				hints.PkFilterHintList[i].Matched = true
+				// check whether the index names in PkFilterHint are valid.
+				// The indexes are checked against the table rather than the
+				// access paths: index hints such as use_index(t, primary)
+				// remove paths, but the probes read the index regardless.
+				// A clustered primary key is the table itself.
+				invalidIdxNames := make([]string, 0, len(hint.IndexHint.IndexNames))
+				for _, idxName := range hint.IndexHint.IndexNames {
+					idx := tableInfo.FindIndexByName(idxName.L)
+					if idx == nil || idx.State != model.StatePublic || (idx.Primary && tableInfo.HasClusteredIndex()) ||
+						(idxName.L == "primary" && tableInfo.PKIsHandle) {
+						invalidIdxNames = append(invalidIdxNames, idxName.String())
+					}
+				}
+				if len(invalidIdxNames) == 0 {
+					pkFilterHints = append(pkFilterHints, hint)
+				} else {
+					// Append warning if there are invalid index names.
+					errMsg := fmt.Sprintf("pk_filter(%s) is inapplicable, check whether the indexes (%s) exist.",
+						hint.IndexString(), strings.Join(invalidIdxNames, ", "))
+					b.ctx.GetSessionVars().StmtCtx.SetHintWarning(errMsg)
+				}
+			}
+		}
+	}
 	allPaths := make([]*util.AccessPath, len(possiblePaths))
 	copy(allPaths, possiblePaths)
 
@@ -5546,8 +5582,10 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		AstIndexHints:          tn.IndexHints,
 		IndexHints:             b.TableHints().IndexHintList,
 		IndexMergeHints:        indexMergeHints,
+		PkFilterHints:          pkFilterHints,
 		PossibleAccessPaths:    possiblePaths,
 		AllPossibleAccessPaths: allPaths,
+		HintPrunedPaths:        hintPrunedPaths,
 		Columns:                make([]*model.ColumnInfo, 0, countCnt),
 		PartitionNames:         tn.PartitionNames,
 		TblCols:                make([]*expression.Column, 0, countCnt),

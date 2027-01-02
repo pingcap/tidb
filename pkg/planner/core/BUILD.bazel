@@ -39,6 +39,7 @@ go_library(
         "on_duplicate_expr_key.go",
         "optimizer.go",
         "pb_to_plan.go",
+        "pk_range_probe.go",
         "plan.go",
         "plan_cache.go",
         "plan_cache_instance.go",

@@ -34,6 +34,8 @@ var isHintUpdatableVerified = map[string]struct{}{
 	// This var is used during the planner's preprocess phase. Need to fix its behavior.
 	// "tidb_read_staleness":                              {},
 	"tidb_enable_paging":                              {},
+	"tidb_enable_adaptive_plan":                       {},
+	"tidb_opt_generate_pk_filter":                     {},
 	"tidb_read_consistency":                           {},
 	"tidb_distsql_scan_concurrency":                   {},
 	"tidb_query_cop_store_limit":                      {},

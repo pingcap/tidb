@@ -992,6 +992,9 @@ type SessionVars struct {
 	// AllowDeriveTopN is used to enable/disable derived TopN optimization.
 	AllowDeriveTopN bool
 
+	// AllowGeneratePKFilter enables PK range probes, see vardef.TiDBOptGeneratePKFilter.
+	AllowGeneratePKFilter bool
+
 	// AllowCartesianBCJ means allow broadcast CARTESIAN join, 0 means not allow, 1 means allow broadcast CARTESIAN join
 	// but the table size should under the broadcast threshold, 2 means allow broadcast CARTESIAN join even if the table
 	// size exceeds the broadcast threshold
@@ -1529,6 +1532,9 @@ type SessionVars struct {
 
 	// EnableAdaptiveLimitScan enables statement-local adaptive admission for early-stop LIMIT scans.
 	EnableAdaptiveLimitScan bool
+
+	// EnableAdaptivePlan enables helper scans and run-time plan switches, see vardef.TiDBEnableAdaptivePlan.
+	EnableAdaptivePlan bool
 
 	// EnableAsyncCommit indicates whether to enable the async commit feature.
 	EnableAsyncCommit bool
@@ -2532,6 +2538,7 @@ func NewSessionVars(hctx HookContext) *SessionVars {
 		TxnScope:                         kv.NewDefaultTxnScopeVar(),
 		EnabledRateLimitAction:           vardef.DefTiDBEnableRateLimitAction,
 		EnableAdaptiveLimitScan:          vardef.DefTiDBEnableAdaptiveLimitScan,
+		EnableAdaptivePlan:               vardef.DefTiDBEnableAdaptivePlan,
 		EnableAsyncCommit:                vardef.DefTiDBEnableAsyncCommit,
 		Enable1PC:                        vardef.DefTiDBEnable1PC,
 		GuaranteeLinearizability:         vardef.DefTiDBGuaranteeLinearizability,

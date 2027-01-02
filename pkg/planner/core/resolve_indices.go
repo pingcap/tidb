@@ -131,6 +131,21 @@ func resolveIndices4PhysicalIndexLookUpReader(pp base.PhysicalPlan) (err error) 
 		}
 		p.CommonHandleCols[i] = newCol.(*expression.Column)
 	}
+	if h := p.Helper; h != nil {
+		// The helper plan is not a child, so the recursive resolution does not reach it.
+		if err = h.Plan.ResolveIndices(); err != nil {
+			return err
+		}
+		h.SortColIdxs = make([]int, 0, len(h.SortCols))
+		for _, col := range h.SortCols {
+			idx := p.Schema().ColumnIndex(col)
+			if idx < 0 {
+				h.SortColIdxs = nil
+				break
+			}
+			h.SortColIdxs = append(h.SortColIdxs, idx)
+		}
+	}
 	return
 }
 

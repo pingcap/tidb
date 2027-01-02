@@ -82,6 +82,10 @@ const (
 	TpMViewDeltaMergeAggRuntimeStats
 	// TpMViewCompleteDeltaApplyRuntimeStats is the type for MV complete delta apply.
 	TpMViewCompleteDeltaApplyRuntimeStats
+	// TpPKRangeProbeRuntimeStats is the type for a table reader's PK range probes.
+	TpPKRangeProbeRuntimeStats
+	// TpJoinKeyProbeRuntimeStats is the type for an index join's join key probes.
+	TpJoinKeyProbeRuntimeStats
 )
 
 // RuntimeStats is used to express the executor runtime information.
