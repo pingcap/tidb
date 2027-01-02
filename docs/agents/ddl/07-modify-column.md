@@ -127,6 +127,35 @@ Reorg meta (`job.ReorgMeta`) persists:
 - `Stage` (modify-column stage machine): `pkg/meta/model/reorg.go`
 - `AnalyzeState` (optional analyze after reorg)
 
+### Legacy full-reorg recovery
+
+Jobs created before staged reorg can reach `StateWriteReorganization` with
+`job.ReorgMeta.Stage == ReorgStageNone`. While `AnalyzeState` is still
+`AnalyzeStateNone`, `pkg/ddl/modify_column.go:doModifyColumnTypeWithData` recovers
+the stage using the existing snapshot and reorg handle:
+
+- The default stage is `ReorgStageModifyColumnUpdateColumn`. Recovery leaves
+  `job.SnapshotVer` and the stored handle intact, so a valid column-element
+  checkpoint resumes row rewriting from its saved range. If backfill has not
+  started (`SnapshotVer == 0`), the row phase initializes its usual checkpoint.
+- With a nonzero `SnapshotVer` and exactly one changing index, a checkpoint whose
+  element has `meta.IndexElementKey` and that index's ID selects
+  `ReorgStageModifyColumnRecreateIndex` directly, preserving the snapshot and
+  checkpoint range.
+- With multiple changing indexes, a legacy index checkpoint deliberately takes
+  the default row stage. `pkg/ddl/column.go:modifyTableColumn` skips row rewriting
+  when the saved element is an index; the completed row stage then clears
+  `SnapshotVer` and advances to `ReorgStageModifyColumnRecreateIndex`, restarting
+  all changing indexes from the beginning. The legacy worker built indexes
+  serially, while the current worker builds them together, so one legacy index's
+  checkpoint cannot safely represent progress for every changing index.
+
+Missing-stage recovery also sets `job.ReorgMeta.ReorgTp = ReorgTypeTxn`. This
+keeps legacy full reorg transactional, including before its first checkpoint
+when a multi-schema parent may have enabled `IsFastReorg` but `ReorgTp` is still
+unset. `pkg/ddl/index.go:pickBackfillType` retains this explicit mode instead of
+selecting ingest or transaction-merge backfill from those flags.
+
 ## Rolling back / cancellation (keep invariants)
 
 Rollback handling depends on the modify type:
