@@ -419,6 +419,20 @@ func TestTiFlashFTSIndexJoin(t *testing.T) {
 	testkit.SetTiFlashReplica(t, dom, "test", "file_chunks")
 
 	runFTSExplainCases(t, tk, "TestTiFlashFTSIndexJoin")
+
+	// The join can discard high-scoring chunks, so the scan must not truncate its matches.
+	plan := strings.Join(testdata.ConvertRowsToStrings(tk.MustQuery(`explain format='brief'
+		select f.path, c.body from files f join file_chunks c on f.file_id = c.file_id
+		where fts_match_word('hello', c.body)
+		order by fts_match_word('hello', c.body) desc limit 10`).Rows()), "\n")
+	require.Contains(t, plan, "_FTS_SCORE:desc")
+	require.Contains(t, plan, "->_FTS_SCORE")
+	require.NotContains(t, plan, "ftsIndex:top")
+
+	// Two aliases of the same table share physical column IDs but have distinct scores.
+	tk.MustContainErrMsg(`explain select a.chunk_id from file_chunks a join file_chunks b on a.file_id = b.file_id
+		where fts_match_word('hello', a.body)
+		order by fts_match_word('hello', b.body) desc limit 10`, "Unsupported 'FTS_MATCH_WORD()' usage")
 }
 
 // TestTiFlashFTSPredicateContracts checks that index coverage changes execution,
