@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/set"
+	"github.com/pingcap/tidb/pkg/util/stmtsummary"
 	"github.com/stretchr/testify/require"
 )
 
@@ -915,6 +916,83 @@ func TestExtractDigest(t *testing.T) {
 	} {
 		_, ok = extractDigest([]byte(bad))
 		require.False(t, ok, bad)
+	}
+}
+
+func TestAnonymousGrantAccountIsolation(t *testing.T) {
+	columns := []*model.ColumnInfo{
+		{Name: ast.NewCIStr(DigestStr)},
+		{Name: ast.NewCIStr(ExecCountStr)},
+	}
+	anonAny := &auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "",
+		AuthHostname: "%",
+	}
+	anonHost := &auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.2",
+		AuthUsername: "",
+		AuthHostname: "10.0.0.2",
+	}
+	namedAny := &auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "bob",
+		AuthHostname: "%",
+	}
+	namedHost := &auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "bob",
+		AuthHostname: "10.0.0.1",
+	}
+
+	for _, groupByUser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("group_by_user=%v", groupByUser), func(t *testing.T) {
+			ss := NewStmtSummary4Test(10)
+			defer ss.Close()
+			require.NoError(t, ss.SetGroupByUser(groupByUser))
+
+			infoAnon := GenerateStmtExecInfo4Test("digest_anon")
+			infoAnon.User = anonAny.Username
+			infoAnon.AuthAccount = stmtsummary.AuthAccountKey(anonAny)
+			ss.Add(infoAnon)
+
+			infoNamed := GenerateStmtExecInfo4Test("digest_named")
+			infoNamed.User = namedAny.Username
+			infoNamed.AuthAccount = stmtsummary.AuthAccountKey(namedAny)
+			ss.Add(infoNamed)
+
+			infoAnonOtherHost := GenerateStmtExecInfo4Test("digest_anon_host")
+			infoAnonOtherHost.User = anonHost.Username
+			infoAnonOtherHost.AuthAccount = stmtsummary.AuthAccountKey(anonHost)
+			ss.Add(infoAnonOtherHost)
+
+			// Anonymous ''@'%' sees only digest_anon.
+			rows := NewMemReader(ss, columns, "", time.UTC, anonAny, false, nil, nil).Rows()
+			require.Len(t, rows, 1)
+			require.Equal(t, "digest_anon", rows[0][0].GetString())
+
+			// Anonymous ''@'10.0.0.2' sees only digest_anon_host.
+			rows = NewMemReader(ss, columns, "", time.UTC, anonHost, false, nil, nil).Rows()
+			require.Len(t, rows, 1)
+			require.Equal(t, "digest_anon_host", rows[0][0].GetString())
+
+			// Named 'bob'@'%' sees only digest_named.
+			rows = NewMemReader(ss, columns, "", time.UTC, namedAny, false, nil, nil).Rows()
+			require.Len(t, rows, 1)
+			require.Equal(t, "digest_named", rows[0][0].GetString())
+
+			// Named 'bob'@'10.0.0.1' sees nothing.
+			rows = NewMemReader(ss, columns, "", time.UTC, namedHost, false, nil, nil).Rows()
+			require.Empty(t, rows)
+
+			// PROCESS privilege sees all 3 rows.
+			rows = NewMemReader(ss, columns, "", time.UTC, namedHost, true, nil, nil).Rows()
+			require.Len(t, rows, 3)
+		})
 	}
 }
 

@@ -62,6 +62,7 @@ func newStmtSummaryByDigestEvictedElement(beginTime int64, endTime int64) *stmtS
 			endTime:   endTime,
 			stmtSummaryStats: stmtSummaryStats{
 				authUsers:    make(map[string]struct{}),
+				authAccounts: make(map[string]struct{}),
 				minLatency:   time.Duration(math.MaxInt64),
 				backoffTypes: make(map[string]int),
 				firstSeen:    time.Unix(endTime, 0),
@@ -248,6 +249,14 @@ func addInfo(addTo *stmtSummaryByDigestElement, addWith *stmtSummaryByDigestElem
 	// user
 	for user := range addWith.authUsers {
 		addTo.authUsers[user] = struct{}{}
+	}
+	if len(addWith.authAccounts) > 0 {
+		if addTo.authAccounts == nil {
+			addTo.authAccounts = make(map[string]struct{}, len(addWith.authAccounts))
+		}
+		for account := range addWith.authAccounts {
+			addTo.authAccounts[account] = struct{}{}
+		}
 	}
 
 	// execCount and sumWarnings

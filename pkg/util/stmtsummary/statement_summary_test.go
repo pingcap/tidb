@@ -2199,3 +2199,120 @@ func TestAddStatementPlanEncodeError(t *testing.T) {
 	require.Equal(t, int64(1), elem.execCount)
 	ssbd.Unlock()
 }
+
+func TestAuthAccountKeyAndAnonymousGrantIsolation(t *testing.T) {
+	require.Equal(t, "", AuthAccountKey(nil))
+	require.Equal(t, "", AuthAccountKey(&auth.UserIdentity{}))
+	require.Equal(t, "0:@%", AuthAccountKey(&auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "",
+		AuthHostname: "%",
+	}))
+	require.Equal(t, "0:@10.0.0.2", AuthAccountKey(&auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.2",
+		AuthUsername: "",
+		AuthHostname: "10.0.0.2",
+	}))
+	require.Equal(t, "3:bob@%", AuthAccountKey(&auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "bob",
+		AuthHostname: "%",
+	}))
+	require.Equal(t, "3:bob@example.com", AuthAccountKey(&auth.UserIdentity{
+		Username: "bob",
+		Hostname: "Example.COM",
+	}))
+
+	anonAny := &auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "",
+		AuthHostname: "%",
+	}
+	anonHost := &auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.2",
+		AuthUsername: "",
+		AuthHostname: "10.0.0.2",
+	}
+	namedAny := &auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "bob",
+		AuthHostname: "%",
+	}
+	namedHost := &auth.UserIdentity{
+		Username:     "bob",
+		Hostname:     "10.0.0.1",
+		AuthUsername: "bob",
+		AuthHostname: "10.0.0.1",
+	}
+
+	for _, groupByUser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("group_by_user=%v", groupByUser), func(t *testing.T) {
+			ssMap := newStmtSummaryByDigestMap()
+			require.NoError(t, ssMap.SetGroupByUser(groupByUser))
+
+			infoAnon := generateAnyExecInfo()
+			infoAnon.Digest = "digest_anon"
+			infoAnon.User = anonAny.Username
+			infoAnon.AuthAccount = AuthAccountKey(anonAny)
+			ssMap.AddStatement(infoAnon)
+
+			infoNamed := generateAnyExecInfo()
+			infoNamed.Digest = "digest_named"
+			infoNamed.User = namedAny.Username
+			infoNamed.AuthAccount = AuthAccountKey(namedAny)
+			ssMap.AddStatement(infoNamed)
+
+			infoAnonOtherHost := generateAnyExecInfo()
+			infoAnonOtherHost.Digest = "digest_anon_host"
+			infoAnonOtherHost.User = anonHost.Username
+			infoAnonOtherHost.AuthAccount = AuthAccountKey(anonHost)
+			ssMap.AddStatement(infoAnonOtherHost)
+
+			reader := newStmtSummaryReaderForTest(ssMap)
+
+			// Anonymous ''@'%' sees only its own row in both current and history views.
+			reader.user = anonAny
+			reader.hasProcessPriv = false
+			curRows := reader.GetStmtSummaryCurrentRows()
+			require.Len(t, curRows, 1)
+			require.Equal(t, "digest_anon", curRows[0][4].GetString())
+			histRows := reader.GetStmtSummaryHistoryRows()
+			require.Len(t, histRows, 1)
+			require.Equal(t, "digest_anon", histRows[0][4].GetString())
+
+			// Different anonymous host ''@'10.0.0.2' sees only its own row.
+			reader.user = anonHost
+			curRows = reader.GetStmtSummaryCurrentRows()
+			require.Len(t, curRows, 1)
+			require.Equal(t, "digest_anon_host", curRows[0][4].GetString())
+			histRows = reader.GetStmtSummaryHistoryRows()
+			require.Len(t, histRows, 1)
+			require.Equal(t, "digest_anon_host", histRows[0][4].GetString())
+
+			// Named 'bob'@'%' sees only its own row, not anonymous ''@'%'.
+			reader.user = namedAny
+			curRows = reader.GetStmtSummaryCurrentRows()
+			require.Len(t, curRows, 1)
+			require.Equal(t, "digest_named", curRows[0][4].GetString())
+			histRows = reader.GetStmtSummaryHistoryRows()
+			require.Len(t, histRows, 1)
+			require.Equal(t, "digest_named", histRows[0][4].GetString())
+
+			// Named 'bob'@'10.0.0.1' has no statements and sees zero rows.
+			reader.user = namedHost
+			require.Len(t, reader.GetStmtSummaryCurrentRows(), 0)
+			require.Len(t, reader.GetStmtSummaryHistoryRows(), 0)
+
+			// PROCESS privilege sees all 3 rows.
+			reader.hasProcessPriv = true
+			require.Len(t, reader.GetStmtSummaryCurrentRows(), 3)
+			require.Len(t, reader.GetStmtSummaryHistoryRows(), 3)
+		})
+	}
+}
