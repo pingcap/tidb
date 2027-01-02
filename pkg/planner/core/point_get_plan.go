@@ -282,11 +282,13 @@ func newBatchPointGetPlan(
 		}
 		// TODO: not sure is there any function to reuse
 		matched := true
+		usedIndexCols := make([]bool, len(idxInfo.Columns))
 		for whereColIndex, innerCol := range whereColNames {
 			var found bool
 			for i, col := range idxInfo.Columns {
-				if innerCol == col.Name.L {
+				if innerCol == col.Name.L && !usedIndexCols[i] {
 					permutations[whereColIndex] = i
+					usedIndexCols[i] = true
 					found = true
 					break
 				}
