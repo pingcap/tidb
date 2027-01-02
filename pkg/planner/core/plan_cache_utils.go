@@ -453,6 +453,8 @@ func newPlanCacheKeyWithMatchedBinding(
 	hashLen += 7
 	// Skip Scan enablement.
 	hashLen++
+	// PK range probes enablement.
+	hashLen++
 
 	hash := make([]byte, 0, hashLen)
 	// hashInitCap is not used, just for test purposes
@@ -510,6 +512,8 @@ func newPlanCacheKeyWithMatchedBinding(
 
 	// tidb_max_keys_read disables index lookup push-down when the plan is built.
 	hash = append(hash, bool2Byte(vars.MaxKeysRead > 0))
+	// PK range probes are attached to the plan when it is built.
+	hash = append(hash, bool2Byte(vars.AllowGeneratePKFilter))
 
 	if hasOnDuplicate {
 		// This variable affects INSERT ... ON DUPLICATE KEY UPDATE expression sharing

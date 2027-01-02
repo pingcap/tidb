@@ -2799,6 +2799,23 @@ func (b *executorBuilder) getSnapshot() (kv.Snapshot, error) {
 	return snapshot, nil
 }
 
+// newPKRangeProbeSnapshot returns a snapshot of its own for a pkRangeProber, at
+// the timestamp the statement reads. The prober changes options that the
+// other readers of a shared snapshot must not see: it reads two entries per
+// index, so it fetches them in batches of two, and it binds the statement's
+// context to the iterators.
+func (b *executorBuilder) newPKRangeProbeSnapshot() (kv.Snapshot, error) {
+	ts, err := b.getSnapshotTS()
+	if err != nil {
+		return nil, err
+	}
+	snapshot := b.sctx.GetStore().GetSnapshot(kv.Version{Ver: ts})
+	snapshot.SetOption(kv.ReplicaRead, b.sctx.GetSessionVars().GetReplicaRead())
+	InitSnapshotWithSessCtx(snapshot, b.sctx, &b.readReplicaScope)
+	snapshot.SetOption(kv.ScanBatchSize, 2)
+	return snapshot, nil
+}
+
 // InitSnapshotWithSessCtx initialize snapshot using session context
 func InitSnapshotWithSessCtx(snapshot kv.Snapshot, ctx sessionctx.Context, txnReplicaReadTypePtr *string) {
 	sessVars := ctx.GetSessionVars()
@@ -4566,6 +4583,29 @@ func (b *executorBuilder) buildTableReader(v *physicalop.PhysicalTableReader) ex
 	ret.groupedRanges = ts.GroupedRanges
 	ret.groupByColIdxs = ts.GroupByColIdxs
 	sctx.TableIDs = append(sctx.TableIDs, ts.Table.ID)
+
+	// The prober reads a snapshot, without the transaction's own writes, so
+	// it's skipped for a dirty table. It's also skipped for a read that
+	// reuses an earlier timestamp and relies on the scan to report newer
+	// commits (tidb_rc_read_check_ts): a bounded scan can't report the ones
+	// outside its bounds. A weak consistency read (tidb_read_consistency)
+	// is skipped as well: its scan doesn't wait for locks, and the prober
+	// would. These are checked here, not in the planner, so that they also
+	// hold for a cached plan.
+	stmtCtx := b.sctx.GetSessionVars().StmtCtx
+	if len(v.PKRangeProbes) > 0 && ts.Table.GetPartitionInfo() == nil && !b.sctx.GetPlanCtx().HasDirtyContent(ts.Table.ID) &&
+		!stmtCtx.RCCheckTS && !stmtCtx.WeakConsistency {
+		snapshot, err := b.newPKRangeProbeSnapshot()
+		if err != nil {
+			b.err = err
+			return nil
+		}
+		ret.pkRangeProber = &pkRangeProber{
+			probes:   v.PKRangeProbes,
+			snapshot: snapshot,
+			tableID:  getPhysicalTableID(ret.table),
+		}
+	}
 
 	if !b.sctx.GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {
 		return ret

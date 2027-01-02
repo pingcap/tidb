@@ -142,6 +142,13 @@ type PhysicalTableScan struct {
 
 	TableAsName *ast.CIStr `plan-cache-clone:"shallow"`
 
+	// PKFilterHinted is set when a pk_filter hint matches this table.
+	// PKFilterHintIndexes are the indexes the hint names, empty for all.
+	PKFilterHinted      bool
+	PKFilterHintIndexes []ast.CIStr `plan-cache-clone:"shallow"`
+	// PKProbePartialIndexes are the partial indexes a probe may read, see DataSource.PKProbePartialIndexes.
+	PKProbePartialIndexes []int64 `plan-cache-clone:"shallow"`
+
 	PhysicalTableID int64
 
 	RangeInfo string
@@ -247,6 +254,11 @@ func GetOriginalPhysicalTableScan(ds *logicalop.DataSource, prop *property.Physi
 		FilterCondition:                          slices.Clone(path.TableFilters),
 		ForcedLateMaterializationFilterColumnIDs: slices.Clone(ds.TiFlashLMFilterColumnIDs),
 	}.Init(ds.SCtx(), ds.QueryBlockOffset())
+	ts.PKProbePartialIndexes = ds.PKProbePartialIndexes
+	for _, hint := range ds.PkFilterHints {
+		ts.PKFilterHinted = true
+		ts.PKFilterHintIndexes = append(ts.PKFilterHintIndexes, hint.IndexHint.IndexNames...)
+	}
 	ts.SetSchema(ds.Schema().Clone())
 	if path.FTSQueryInfo != nil {
 		handle, err := ds.BuildHandleRanges()
