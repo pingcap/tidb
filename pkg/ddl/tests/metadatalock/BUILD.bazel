@@ -8,12 +8,17 @@ go_test(
         "mdl_test.go",
     ],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 37,
+=======
+    shard_count = 46,
+>>>>>>> fd418040e3b (*: include internal sessions in MDL checks for user tables (#72149))
     deps = [
         "//pkg/config",
         "//pkg/ddl",
         "//pkg/ddl/ingest/testutil",
         "//pkg/errno",
+        "//pkg/kv",
         "//pkg/meta/model",
         "//pkg/server",
         "//pkg/testkit",
