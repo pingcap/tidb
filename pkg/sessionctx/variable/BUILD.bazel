@@ -116,9 +116,14 @@ go_test(
         "//pkg/config/kerneltype",
         "//pkg/executor",
         "//pkg/executor/join/joinversion",
+        "//pkg/infoschema/issyncer/mdldef",
         "//pkg/kv",
+<<<<<<< HEAD
         "//pkg/parser",
         "//pkg/parser/auth",
+=======
+        "//pkg/meta/model",
+>>>>>>> fd418040e3b (*: include internal sessions in MDL checks for user tables (#72149))
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "//pkg/planner/core",
@@ -140,7 +145,10 @@ go_test(
         "@com_github_pingcap_failpoint//:failpoint",
         "@com_github_stretchr_testify//require",
         "@com_github_tikv_client_go_v2//oracle",
+<<<<<<< HEAD
         "@com_github_tikv_client_go_v2//util",
+=======
+>>>>>>> fd418040e3b (*: include internal sessions in MDL checks for user tables (#72149))
         "@io_opencensus_go//stats/view",
         "@org_uber_go_goleak//:goleak",
     ],
