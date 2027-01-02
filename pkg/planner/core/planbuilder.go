@@ -1829,7 +1829,7 @@ func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLock
 		vars := b.ctx.GetSessionVars()
 		vars.StmtCtx.SetForcePlanCache(false)
 		vars.StmtCtx.SetSkipPlanCache("FOR SHARE in a view")
-		if err := checkForShareMode(vars); err != nil {
+		if err := checkForShareMode(vars, lock.LockType); err != nil {
 			return nil, err
 		}
 	}

@@ -673,24 +673,42 @@ func testSelectLockModes(t *testing.T) {
 	tk.MustExec("drop table if exists t")
 	tk.MustExec("create table t (id int primary key)")
 	defer tk.MustExec("drop table t")
+	tk.MustExec("insert into t values (1)")
 	for _, noop := range []string{"OFF", "ON", "WARN"} {
 		tk.MustExec("set session tidb_enable_noop_functions = " + noop)
 		for _, suffix := range []string{"for update skip locked", "for share skip locked"} {
-			tk.MustGetErrCode("select * from t where id = 7 "+suffix, mysql.ErrNotSupportedYet)
-			tk.MustGetErrCode("select * from t "+suffix, mysql.ErrNotSupportedYet)
-			tk.MustGetErrCode("prepare s from 'select * from t "+suffix+"'", mysql.ErrNotSupportedYet)
-			tk.MustGetErrCode("create view v as select * from t "+suffix, mysql.ErrNotSupportedYet)
+			tk.MustQuery("select * from t where id = 1 " + suffix).Check(testkit.Rows("1"))
+			tk.MustQuery("select * from t " + suffix).Check(testkit.Rows("1"))
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+			tk.MustExec("prepare s from 'select * from t " + suffix + "'")
+			tk.MustQuery("execute s").Check(testkit.Rows("1"))
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+			tk.MustExec("create view v as select * from t " + suffix)
+			tk.MustQuery("select * from v").Check(testkit.Rows("1"))
+			tk.MustExec("drop view v")
 		}
 	}
 	tk.MustExec("set tidb_enable_noop_functions=off")
-	tk.MustExec("insert into t values (1)")
 	tk.MustContainErrMsg("select * from t for share", "tidb_enable_noop_functions alone does not lock rows")
 	if kerneltype.IsNextGen() {
 		tk.MustGetErrCode("set tidb_enable_select_for_share = ON", mysql.ErrWrongValueForVar)
 		return
 	}
 	tk.MustQuery("select @@tidb_enable_select_for_share").Check(testkit.Rows("0"))
+	// A prepared statement may need both checks after a mode change.
+	tk.MustExec("set tidb_enable_noop_functions=on")
+	tk.MustExec("prepare mixed from 'select * from t where id in (select id from t for share skip locked) for share'")
+	tk.MustExec("set tidb_enable_noop_functions=off")
+	tk.MustContainErrMsg("execute mixed", "LOCK IN SHARE MODE")
+	tk.MustExec("prepare s from 'select * from t for share skip locked'")
+	tk.MustQuery("execute s").Check(testkit.Rows("1"))
 	tk.MustExec("set tidb_enable_select_for_share = ON")
+	tk.MustContainErrMsg("execute mixed", "SKIP LOCKED")
+	tk.MustGetErrCode("execute s", mysql.ErrNotSupportedYet)
+	tk.MustGetErrCode("select * from t where id = 1 for share skip locked", mysql.ErrNotSupportedYet)
+	tk.MustGetErrCode("prepare s from 'select * from t for share skip locked'", mysql.ErrNotSupportedYet)
+	tk.MustGetErrCode("create view v as select * from t for share skip locked", mysql.ErrNotSupportedYet)
+	tk.MustQuery("select * from t for update skip locked").Check(testkit.Rows("1"))
 
 	// Prepare under the native mode; each execution must use the current mode.
 	tk.MustExec("prepare s from 'select id from t where id = 1 for share'")
