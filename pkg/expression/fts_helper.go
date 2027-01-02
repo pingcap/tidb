@@ -323,14 +323,12 @@ func DecodeFTSQueryClause(expr tipb.Expr) (QueryClause, error) {
 	return clause, nil
 }
 
-// FTSQueryPBMatchesScoringExpr reports whether candidate is the sole scoring
-// expression in root. Logical-AND nodes are traversed recursively so nested
-// CNF branches can contain the scoring expression. Non-matching sibling
-// branches are marked as filters, and the result is true only for exactly one
-// match.
+// FTSQueryPBMatchesScoringExpr reports whether candidate matches at least one
+// conjunct in the optimized query. All matching occurrences reachable through
+// AND nodes contribute to the score. Other branches are marked as filters.
 func FTSQueryPBMatchesScoringExpr(root *tipb.Expr, candidate tipb.Expr) bool {
 	matchCount, ok := matchFTSQueryPBAndMarkFilters(root, &candidate)
-	return ok && matchCount == 1
+	return ok && matchCount > 0
 }
 
 func matchFTSQueryPBAndMarkFilters(root, candidate *tipb.Expr) (int, bool) {

@@ -59,6 +59,8 @@ func runFTSExplainCases(t *testing.T, tk *testkit.TestKit, caseName string) {
 	}
 }
 
+const unresolvedFTSWhereErr = "[planner:1221]All FTS_MATCH_WORD() predicates in WHERE must be fully executable by a single full-text index."
+
 func TestTiFlashFTSIndexWhere(t *testing.T) {
 	setupStarterFTSTest(t)
 	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess", `return(1)`))
@@ -96,6 +98,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		}{
 			{"select count(*) from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select * from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
+			{"select id from t1 where " + match + " and fts_match_word('second', title)", tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
 		} {
@@ -119,6 +122,28 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			require.Equal(t, tc.want == tipb.FTSQueryType_FTSQueryTypeWithScore, hasScore, tc.sql)
 		}
 	})
+	t.Run("score one conjunct of a full-text AND", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		const a = "fts_match_word('hello', title)"
+		const b = "fts_match_word('world', title)"
+		const from = " from t1 where " + a + " and " + b
+		const scoreA = "(hello IN test.t1.title AND filter(world IN test.t1.title))->_FTS_SCORE"
+		const scoreB = "(filter(hello IN test.t1.title) AND world IN test.t1.title)->_FTS_SCORE"
+		for _, tc := range []struct {
+			sql  string
+			want string
+		}{
+			{"select " + a + from, scoreA},
+			{"select " + a + ", " + a + from, scoreA},
+			{"select id" + from + " order by " + b + " desc limit 1", "top1 " + scoreB},
+			{"select " + a + from + " order by " + a + " desc limit 1", "top1 " + scoreA},
+		} {
+			tk.MustQuery("explain format='brief' " + tc.sql).CheckContain("ftsIndex:" + tc.want)
+		}
+		const mismatch = "in SELECT must match the one in WHERE"
+		tk.MustContainErrMsg("explain select "+a+", "+b+from, mismatch)
+		tk.MustContainErrMsg("explain select "+a+from+" order by "+b+" desc limit 1", mismatch)
+	})
 	tk.MustExec(`create table t_multi(
 		id int primary key, a text, b text collate utf8mb4_bin, c text, d text collate utf8mb4_0900_bin,
 		fulltext key ft_multi(
@@ -129,6 +154,140 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
+	t.Run("WHERE errors take precedence over score diagnostics", func(t *testing.T) {
+		const title = "fts_match_word('hello', title)"
+		const apple = "fts_match_word('apple', a with parser standard)"
+		const berry = "fts_match_word('berry', b with parser ngram)"
+		for _, tc := range []struct{ name, score, from, want string }{
+			// RAND() leaves the entire OR, including the second match, in a selection.
+			{"residual OR", apple, " from t_multi where " + apple + " and (" + berry + " or rand() < 0.5)", unresolvedFTSWhereErr},
+			// The two separate full-text indexes cannot cover both matches together.
+			{"separate indexes", title, " from t1 where " + title + " and fts_match_word('world', body)", unresolvedFTSWhereErr},
+			{"missing parser", apple, " from t_multi where " + apple + " and fts_match_word('berry', b with parser standard)",
+				"[planner:1221]full-text index ft_multi does not provide parser STANDARD_V1 for column test.t_multi.b"},
+		} {
+			for _, query := range []struct{ name, sql string }{
+				{"filter", "select id" + tc.from},
+				{"projection", "select " + tc.score + tc.from},
+				{"ordering", "select id" + tc.from + " order by " + tc.score + " desc limit 1"},
+				{"alias", "select " + tc.score + " as score" + tc.from + " order by score desc limit 1"},
+			} {
+				t.Run(tc.name+"/"+query.name, func(t *testing.T) {
+					tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+					tk.MustGetErrMsg("explain "+query.sql, tc.want)
+				})
+			}
+		}
+	})
+	t.Run("score equivalent full-text conjuncts retained by the optimizer", func(t *testing.T) {
+		const a = "fts_match_word('apple', a)"
+		const match = "apple IN test.t_multi.a"
+		const both = "(" + match + " AND " + match + ")"
+		for _, tc := range []struct{ name, rhs, tree string }{
+			{"deduplicated conjunct", a, match},
+			{"repeated OR branch", "(" + a + " or " + a + ")", both},
+			{"double negation", "not not " + a, both},
+			{"explicit default parser", "fts_match_word('apple', a with parser standard)", both},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+				from := " from t_multi where " + a + " and " + tc.rhs
+				score := tc.tree + "->_FTS_SCORE"
+				tk.MustQuery("explain format='brief' select " + a + from).CheckContain("ftsIndex:" + score)
+				tk.MustQuery("explain format='brief' select " + a + " as score" + from +
+					" order by score desc limit 1").CheckContain("ftsIndex:top1 " + score)
+			})
+		}
+	})
+	t.Run("boolean predicates on a multi-column index", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		const (
+			a      = "fts_match_word('apple', a with parser standard)"
+			b      = "fts_match_word('berry', b with parser ngram)"
+			c      = "fts_match_word('citrus', a)"
+			d      = "fts_match_word('date', b with parser ngram)"
+			both   = a + " and " + b
+			tenant = "d = 'tenant'"
+		)
+		abbreviate := strings.NewReplacer(
+			"apple IN test.t_multi.a", "A",
+			"berry IN test.t_multi.b", "B",
+			"citrus IN test.t_multi.a", "C",
+			"date IN test.t_multi.b", "D",
+			"filter(tenant IN test.t_multi.d)", "T",
+			"filter(abcd wxyz IN test.t_multi.b)", "LIKE",
+		)
+		const query = "explain format='brief' select id from t_multi where "
+		const matchAndDisjunction = a + " and (" + b + " or " + c + ")"
+		const twoDisjunctions = "(" + a + " or " + b + ") and (" + c + " or " + d + ")"
+		for _, tc := range []struct{ predicate, tree string }{
+			{twoDisjunctions, "((A OR B) AND (C OR D))"},
+			{"(" + a + " or not " + b + ") and (" + c + " or not " + d + ")", "((A OR NOT(B)) AND (C OR NOT(D)))"},
+			{a + " and (" + b + " or " + b + ")", "(A AND B)"},
+			{a + " and " + a + " and " + tenant + " and " + tenant, "(A AND T)"},
+			{a + " and not (" + b + " and " + c + ")", "(A AND (NOT(B) OR NOT(C)))"},
+			{a + " and not (" + b + " or " + c + ")", "(A AND (NOT(B) AND NOT(C)))"},
+			{a + " and not (" + b + " and not " + c + ")", "(A AND (NOT(B) OR C))"},
+			{tenant + " and " + both, "(T AND (A AND B))"},
+			{a + " and (" + b + " or " + tenant + ")", "(A AND (B OR T))"},
+			{"(" + a + " or " + tenant + ") and " + b, "((A OR T) AND B)"},
+		} {
+			plan := tk.MustQuery(query + tc.predicate).String()
+			require.Contains(t, abbreviate.Replace(plan), "ftsIndex:"+tc.tree, tc.predicate)
+		}
+		tk.MustQuery(query + both + " and false").CheckContain("TableDual")
+		tk.MustContainErrMsg(query+"not ("+a+" or "+b+")", "pure-negative")
+		// A lossy LIKE cannot be rechecked independently of the other OR branch.
+		tk.MustContainErrMsg(query+a+" and ("+b+" or b like 'abcd%wxyz')", "matching current TiFlash full-text index path")
+
+		// The same word occurs on two columns. Only the middle conjunct supplies the score.
+		const appleOnB = "fts_match_word('apple', b with parser ngram)"
+		tk.MustQuery("explain format='brief' select " + appleOnB + " from t_multi where " +
+			a + " and " + appleOnB + " and " + c + " order by " + appleOnB + " desc limit 10").
+			CheckContain("ftsIndex:top10 (filter(apple IN test.t_multi.a) AND (apple IN test.t_multi.b AND filter(citrus IN test.t_multi.a)))->_FTS_SCORE")
+
+		// The score alias ranks by A alone, even when both B and C match.
+		scorePlan := tk.MustQuery("explain format='brief' select id, " + a + " as score from t_multi where " +
+			matchAndDisjunction + " order by score desc limit 10").String()
+		require.Contains(t, abbreviate.Replace(scorePlan), "ftsIndex:top10 (A AND filter((B OR C)))->_FTS_SCORE")
+		require.Contains(t, scorePlan, "_FTS_SCORE:desc, offset:0, count:10")
+
+		// A match inside OR cannot supply an individual score in either clause.
+		for _, tc := range []struct {
+			predicate string
+			nested    []string
+		}{
+			{matchAndDisjunction, []string{b, c}},
+			{twoDisjunctions, []string{a, b, c, d}},
+		} {
+			for _, match := range tc.nested {
+				tk.MustContainErrMsg("explain select "+match+" from t_multi where "+tc.predicate,
+					"'FTS_MATCH_WORD()' in SELECT must match the one in WHERE")
+				tk.MustContainErrMsg(query+tc.predicate+" order by "+match+" desc limit 10",
+					"'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE")
+			}
+		}
+
+		// Only A scores. All filters must be applied before limiting the candidates.
+		const rank = " order by " + a + " desc limit 10"
+		for _, tc := range []struct{ clause, tree, restriction string }{
+			{both + " order by " + a + " desc limit 7 offset 3", "top10 (A AND filter(B))", ""},
+			{both + " and " + tenant + rank, "top10 (A AND filter((filter(B) AND T)))", ""},
+			{matchAndDisjunction + rank, "top10 (A AND filter((B OR C)))", ""},
+			{a + " and not (" + b + " or " + tenant + ")" + rank, "(A AND filter(NOT(B)))", `ne(test.t_multi.d, "tenant")`},
+			{both + " and id > 5" + rank, "(A AND filter(B))", "range:(5,+inf]"},
+			{both + " and length(c) > 5" + rank, "(A AND filter(B))", "gt(length(test.t_multi.c), 5)"},
+			{both + " and b like 'abcd%wxyz'" + rank, "(A AND filter((filter(B) AND LIKE)))", `like(test.t_multi.b, "abcd%wxyz"`},
+			{both + " order by " + a + " asc limit 10", "(A AND filter(B))", ""},
+			{both + " order by " + a + " desc, id limit 10", "(A AND filter(B))", ""},
+		} {
+			plan := tk.MustQuery(query + tc.clause).String()
+			require.Contains(t, abbreviate.Replace(plan), "ftsIndex:"+tc.tree+"->_FTS_SCORE", tc.clause)
+			if tc.restriction != "" {
+				require.Contains(t, plan, tc.restriction, tc.clause)
+			}
+		}
+	})
 	// An explicit COLLATE can override the column's bytewise equality.
 	for _, predicate := range []string{
 		"d = 'ABC' collate utf8mb4_general_ci",
@@ -212,8 +371,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 	}{
 		{"select * from t1 where fts_match_word('hello', title) or id=1", "does not cover column"},
 		{"select * from t1 where not fts_match_word('hello', title)", "scored pure-negative FTS match expression is not supported"},
+		{"select * from t1 where not fts_match_word('hello', title) and not fts_match_word('world', title)", "scored pure-negative FTS match expression is not supported"},
 		{"select * from t1 where fts_match_word('hello', title)=1", "matching current TiFlash full-text index path"},
-		{"select * from t1 where fts_match_word('hello', title) and fts_match_word('world', title)", "must be used alone"},
 		{"select count(*) from t1 group by fts_match_word('hello', title)", "GROUP BY"},
 		{"select sum(fts_match_word('hello', title)) from t1", "aggregate function arguments"},
 		{"select sum(fts_match_word('hello', title)) over () from t1", "requires a matching 'FTS_MATCH_WORD()' in WHERE"},
@@ -505,6 +664,10 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 				require.Empty(t, path.IndexFilters)
 				require.Equal(t, path.CountAfterAccess, path.CountAfterIndex, "a fused inverted query is one access stage")
 				require.Equal(t, ds.StatsInfo().RowCount, path.CountAfterAccess, "all predicates are covered by access")
+				// Without an index binding, the same predicates cannot run as table filters.
+				unbound := logicalop.DataSource{AllConds: ds.AllConds}.Init(ds.SCtx(), 0)
+				_, _, err := (&core.FullTextIndexResolverRejectRemaining{}).Optimize(ctx, unbound)
+				require.EqualError(t, err, unresolvedFTSWhereErr)
 				checked = true
 			}
 			for _, child := range plan.Children() {

@@ -1058,7 +1058,8 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.Equal(t, 2, selected.removableCondIndexes.Len())
 		require.Equal(t, 2, selected.coveredCondIndexes.Len())
 		require.Equal(t, 1, selected.additionalCoveredConditionCount())
-		requiredClause := selected.bindings[selected.requiredRebuilt[0].(*expression.ScalarFunction)]
+		require.Len(t, selected.rebuiltConds, 2)
+		requiredClause := selected.bindings[selected.rebuiltConds[0].(*expression.ScalarFunction)]
 		require.NotNil(t, requiredClause)
 		require.Equal(t, string(ast.FullTextParserTypeMultilingualV1), requiredClause.Fields[0].IndexField)
 
@@ -1088,6 +1089,10 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.True(t, selected.matchedCondIndexes.Has(1))
 		require.Equal(t, 2, selected.coveredCondIndexes.Len())
 		require.Equal(t, paths, ds.PossibleAccessPaths)
+
+		ds.AllConds = ds.PushedDownConds
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, ds.PushedDownConds, pathA.AccessConds)
 	})
 
 	for _, testCase := range []struct {
@@ -1190,18 +1195,35 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		})
 	}
 
-	t.Run("distinct direct predicates consume neither", func(t *testing.T) {
-		ds, canonical, columnInfo := newDataSource()
+	t.Run("distinct direct predicates form one AND query", func(t *testing.T) {
+		ds, canonical, _ := newDataSource()
 		second := newFTSExpr(ds, "world")
 		ds.AllConds = append(ds.AllConds, second)
 		ds.PushedDownConds = append(ds.PushedDownConds, second)
 
 		require.NoError(t, resolveFTS(ds))
-		require.Len(t, ds.AllConds, 2)
-		require.Len(t, ds.PushedDownConds, 2)
-		require.Nil(t, ds.FTSQueryInfo())
-		require.Equal(t, []*util.AccessPath{canonical}, ds.PossibleAccessPaths)
-		require.Equal(t, []*model.ColumnInfo{columnInfo}, ds.Columns)
+		info := ds.FTSQueryInfo()
+		require.NotNil(t, info)
+		require.Equal(t, tipb.ScalarFuncSig_FTSMatchExpression, info.QueryFunc)
+		require.Len(t, info.MatchExpr, 1)
+		root := info.MatchExpr[0]
+		require.Equal(t, tipb.ScalarFuncSig_LogicalAnd, root.Sig)
+		require.Len(t, root.Children, 2)
+		for i, word := range []string{"hello", "world"} {
+			clause, err := expression.DecodeFTSQueryClause(*root.Children[i])
+			require.NoError(t, err)
+			require.Equal(t, word, clause.Query)
+			require.Equal(t, expression.FtsScoreModeInherit, clause.ScoreMode)
+		}
+		requireExpressionSliceIdentity(t, ds.PushedDownConds, canonical.AccessConds)
+
+		// Repeating predicate pushdown must reuse the query and its single score column.
+		require.NoError(t, resolveFTS(ds))
+		require.Same(t, info, ds.FTSQueryInfo())
+		requireExpressionSliceIdentity(t, ds.AllConds, canonical.AccessConds)
+		require.Empty(t, canonical.TableFilters)
+		require.Len(t, ds.Columns, 2)
+		require.Equal(t, model.VirtualColFTSScoreID, ds.Columns[1].ID)
 	})
 
 	t.Run("data sources resolve independently", func(t *testing.T) {
