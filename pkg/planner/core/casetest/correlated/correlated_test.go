@@ -187,6 +187,36 @@ func TestWrongDecorrelate(t *testing.T) {
 			tk.MustQuery("select count(*) from t o where (" + ca.condition + ") and ((o.c1 in(select 1 from t)) or true)").Check(testkit.Rows(ca.count))
 		}
 	})
+	t.Run("aggregate defaults on empty input", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t1(a int)")
+		tk.MustExec("create table t2(a int, b int)")
+		tk.MustExec("insert into t1 values(1),(2)")
+		tk.MustExec("insert into t2 values(1,10)")
+		for _, ca := range []struct{ expr, suffix, matched, unmatched string }{
+			{"approx_count_distinct(t2.b)", "", "1", "0"},
+			{"approx_count_distinct(t2.b)+1", "", "2", "1"},
+			{"approx_count_distinct(t2.b)", "having approx_count_distinct(t2.b)=0", "<nil>", "0"},
+			{"approx_count_distinct(t2.b)", "having approx_count_distinct(t2.b)>0", "1", "<nil>"},
+			{"max_count(t2.b)", "", "1", "0"},
+			{"min_count(t2.b)", "", "1", "0"},
+			{"count(t2.b)", "", "1", "0"},
+			{"bit_or(t2.b)", "", "10", "0"},
+			{"bit_xor(t2.b)", "", "10", "0"},
+			{"bit_and(t2.b)", "", "10", "18446744073709551615"},
+			{"sum(t2.b)", "", "10", "<nil>"},
+		} {
+			for _, hint := range []string{"", "/*+ NO_DECORRELATE() */ "} {
+				query := "select t1.a, (select " + hint + ca.expr + " from t2 where t2.a=t1.a " + ca.suffix + ") from t1 order by t1.a"
+				tk.MustQuery(query).Check(testkit.Rows("1 "+ca.matched, "2 "+ca.unmatched))
+			}
+		}
+		for _, ca := range []struct{ groupBy, unmatched string }{{"", "0"}, {" group by t2.a", "<nil>"}} {
+			tk.MustQuery("select t1.a, x.c from t1 left join lateral (select approx_count_distinct(t2.b) c from t2 where t2.a=t1.a" + ca.groupBy + ") x on true order by t1.a").Check(testkit.Rows("1 1", "2 "+ca.unmatched))
+		}
+	})
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")

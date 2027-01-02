@@ -16,7 +16,6 @@ package core
 
 import (
 	"context"
-	"math"
 
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
@@ -29,7 +28,6 @@ import (
 	ruleutil "github.com/pingcap/tidb/pkg/planner/core/rule/util"
 	"github.com/pingcap/tidb/pkg/planner/util"
 	"github.com/pingcap/tidb/pkg/planner/util/coreusage"
-	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
 
@@ -122,13 +120,8 @@ type DecorrelateSolver struct{}
 func (*DecorrelateSolver) aggDefaultValueMap(agg *logicalop.LogicalAggregation) map[int]*expression.Constant {
 	defaultValueMap := make(map[int]*expression.Constant, len(agg.AggFuncs))
 	for i, f := range agg.AggFuncs {
-		switch f.Name {
-		case ast.AggFuncBitOr, ast.AggFuncBitXor, ast.AggFuncCount:
-			defaultValueMap[i] = expression.NewZero()
-		case ast.AggFuncBitAnd:
-			tp := types.NewFieldType(mysql.TypeLonglong)
-			tp.AddFlag(mysql.UnsignedFlag)
-			defaultValueMap[i] = &expression.Constant{Value: types.NewUintDatum(math.MaxUint64), RetType: tp}
+		if v := f.GetDefaultValue(); !v.IsNull() {
+			defaultValueMap[i] = &expression.Constant{Value: v, RetType: f.RetTp.DeepCopy()}
 		}
 	}
 	return defaultValueMap
