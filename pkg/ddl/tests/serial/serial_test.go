@@ -139,6 +139,15 @@ func TestCreateTableWithLike(t *testing.T) {
 	require.True(t, tbl2Info.PKIsHandle)
 	require.True(t, mysql.HasNotNullFlag(tbl2Info.Columns[0].GetFlag()))
 
+	// A signed BIGINT with five shard bits has 58 incremental bits. Only two IDs
+	// remain at the source base, but the new table must start at one.
+	const incMask int64 = 1<<58 - 1
+	tk.MustExec(fmt.Sprintf("create table ar (id bigint primary key auto_random(5)) auto_random_base = %d", incMask-1))
+	tk.MustExec("create table ar_like like ar")
+	tk.MustExec("insert into ar_like values (), (), ()")
+	tk.MustQuery(fmt.Sprintf("select id & %d from ar_like order by 1", incMask)).Check(testkit.Rows("1", "2", "3"))
+	require.Equal(t, incMask-1, external.GetTableByName(t, tk, "ctwl_db", "ar").Meta().AutoRandID)
+
 	// for different databases
 	tk.MustExec("create database ctwl_db1")
 	tk.MustExec("use ctwl_db1")
