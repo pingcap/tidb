@@ -116,45 +116,44 @@ func (*FullTextIndexResolverTopN) onEnterDataSource(v *FullTextIndexPlanVisitor,
 		return false, nil
 	}
 
-	parent0 := v.getParent(0)
-	if parent0 == nil {
-		return false, nil
+	topNDepth := 0
+	if _, ok := v.getParent(0).(*logicalop.LogicalSelection); ok {
+		topNDepth++
 	}
-	var planSelection *logicalop.LogicalSelection
-	var planTopN *logicalop.LogicalTopN
-	if selection, ok := parent0.(*logicalop.LogicalSelection); ok {
-		planSelection = selection
-		parent1 := v.getParent(1)
-		if parent1 == nil {
+	join, _ := v.getParent(topNDepth).(*logicalop.LogicalJoin)
+	if join != nil {
+		if join.JoinType != base.InnerJoin {
 			return false, nil
 		}
-		var ok bool
-		planTopN, ok = parent1.(*logicalop.LogicalTopN)
-		if !ok {
-			return false, nil
-		}
-	} else {
-		var ok bool
-		planTopN, ok = parent0.(*logicalop.LogicalTopN)
-		if !ok {
-			return false, nil
-		}
+		topNDepth++
 	}
-	if len(planTopN.ByItems) == 0 {
+	planTopN, ok := v.getParent(topNDepth).(*logicalop.LogicalTopN)
+	if !ok || len(planTopN.ByItems) == 0 {
 		return false, nil
 	}
 
-	if expression.InterpretFullTextSearchExpr(planTopN.ByItems[0].Expr) == nil {
+	orderExpr := planTopN.ByItems[0].Expr
+	if expression.InterpretFullTextSearchExpr(orderExpr) == nil {
+		return false, nil
+	}
+	// In a self-join both sides have the same physical column IDs.
+	if join != nil && !expression.ExprFromSchema(orderExpr, ds.Schema()) {
 		return false, nil
 	}
 	queryInfo := ds.FTSQueryInfo()
-	if !ftsScoreExprMatchesDataSource(ds, planTopN.ByItems[0].Expr) {
+	if !ftsScoreExprMatchesDataSource(ds, orderExpr) {
 		return false, plannererrors.ErrWrongUsage.FastGen("'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE")
 	}
 
-	planTopN.ByItems[0].Expr = ds.Schema().Columns[len(ds.Schema().Columns)-1]
+	scoreColumn := ds.Schema().Columns[len(ds.Schema().Columns)-1]
+	if join != nil && !join.Schema().Contains(scoreColumn) {
+		// Preserve the hidden sort key when join reordering restores the output schema.
+		join.Schema().Append(scoreColumn)
+	}
+	planTopN.ByItems[0].Expr = scoreColumn
 	queryInfo.QueryType = tipb.FTSQueryType_FTSQueryTypeWithScore
-	if planSelection == nil && planTopN.ByItems[0].Desc && len(planTopN.ByItems) == 1 {
+	// A selection or join may discard the highest-scoring rows.
+	if topNDepth == 0 && planTopN.ByItems[0].Desc && len(planTopN.ByItems) == 1 {
 		// Record the candidate bound. Physical scan construction checks the final
 		// table filters and handle restrictions before applying it to the index.
 		topK := planTopN.Offset + planTopN.Count
